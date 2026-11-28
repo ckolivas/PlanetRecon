@@ -34,7 +34,7 @@ from scipy.ndimage import binary_erosion, gaussian_filter
 
 # Threads for the final combination's transforms and weighted sums (run once per stack).
 WORKERS = min(32, os.cpu_count() or 1)
-BAND_CHUNK = 8  # Weighted ring stacks formed together (one matrix product per chunk).
+BAND_CHUNK = 16  # Weighted ring stacks formed together (one matrix product, one read of the bins, per chunk).
 
 BINS = 16
 MIN_BIN_FRAMES = 20  # Each rank bin keeps at least ten frames of each half.
@@ -78,6 +78,38 @@ def band_filters(shape):
     return filters
 
 
+class Bands:
+    """``band_filters`` in compact form: a frequency lies in band ``lower`` with weight ``low`` and in
+    ``lower + 1`` with ``1 - low`` (the raised-cosine bands overlap only in neighbours), so per-band
+    sums and filters need no (bands, h, w) stack (6.6 GB for a 16-megapixel frame)."""
+
+    def __init__(self, shape, real=False):
+        """Bands over the (h, w) frequency plane, or with ``real`` over rfft2's half plane (h, w // 2 + 1)."""
+        fy = np.fft.fftfreq(shape[0])[:, None]
+        fx = (np.fft.rfftfreq(shape[1]) if real else np.fft.fftfreq(shape[1]))[None, :]
+        c = np.asarray(BAND_CENTRES)
+        r = np.minimum(np.hypot(fy, fx), c[-1])
+        lower = np.clip(np.searchsorted(c, r, side='right') - 1, 0, len(c) - 1)
+        top = lower == len(c) - 1
+        span = c[np.minimum(lower + 1, len(c) - 1)] - c[lower]
+        t = np.where(top, 0., (r - c[lower]) / np.where(top, 1., span))
+        self.lower = lower.ravel()
+        self.low = np.where(top, 1., np.cos(.5 * np.pi * t) ** 2).ravel()
+        self.high = np.where(top, 0., np.sin(.5 * np.pi * t) ** 2).ravel()
+        self.count, self.shape = len(c), (len(fy), fx.shape[1])
+
+    def sums(self, values):
+        """Per band, the filter-weighted sum of ``values`` (h, w): sum over pixels of f_b * values."""
+        v = np.asarray(values, dtype=np.float64).ravel()
+        n = self.count
+        return (np.bincount(self.lower, self.low * v, minlength=n)
+                + np.bincount(np.minimum(self.lower + 1, n - 1), self.high * v, minlength=n))
+
+    def filter(self, b):
+        """Band ``b``'s filter (h, w)."""
+        return (np.where(self.lower == b, self.low, 0.) + np.where(self.lower + 1 == b, self.high, 0.)).reshape(self.shape)
+
+
 def luminance(image):
     return image @ np.array([.25, .5, .25]) if image.ndim == 3 else image
 
@@ -114,11 +146,12 @@ def measure(bin_accum, bin_weight):
     full_a, full_w = a.sum(1), w.sum(1)
     total_accum, total_weight = full_a.sum(0), full_w.sum(0)
     taper = window(_normalise(total_accum, total_weight))
-    filters = band_filters(taper.shape)
+    bands = Bands(taper.shape)
     spectrum = _spectra(taper)
     used = taper > 0
     D = np.array([[np.sum(luminance(w[k, h]) * taper) for h in (0, 1)] for k in range(len(a))]) / np.sum(taper)
-    K, B = len(a), len(filters)
+    K, B = len(a), bands.count
+    area = bands.sums(np.ones(taper.shape))
     T, V = np.full((K, B), np.nan), np.full((K, B), np.nan)
     for k in range(K):
         if not all((luminance(w[k, h])[used] > 0).all() for h in (0, 1)):
@@ -128,11 +161,10 @@ def measure(bin_accum, bin_weight):
         power = np.abs(other) ** 2
         cross = np.real(own * np.conj(other))
         split = np.abs(spectrum(_normalise(a[k, 0], w[k, 0])) - spectrum(_normalise(a[k, 1], w[k, 1]))) ** 2
-        for b, f in enumerate(filters):
-            T[k, b] = np.sum(f * cross) / max(np.sum(f * power), 1e-300)
-            # Half variances scale as 1/D_h; the full bin's is c / (D0 + D1).
-            c = (np.sum(f * split) / np.sum(f)) / (1 / D[k, 0] + 1 / D[k, 1])
-            V[k, b] = c / D[k].sum()
+        T[k] = bands.sums(cross) / np.maximum(bands.sums(power), 1e-300)
+        # Half variances scale as 1/D_h; the full bin's is c / (D0 + D1).
+        c = (bands.sums(split) / area) / (1 / D[k, 0] + 1 / D[k, 1])
+        V[k] = c / D[k].sum()
     return T, V, D.sum(1)
 
 
@@ -189,26 +221,61 @@ def weights(T, V, D, power):
     return W
 
 
+def _row_bands(work, rows):
+    """Run ``work(slice)`` over bands of rows on up to WORKERS threads (NumPy releases the GIL)."""
+    from concurrent.futures import ThreadPoolExecutor
+    bounds = np.linspace(0, rows, min(WORKERS, max(1, rows // 64)) + 1).astype(int)
+    if len(bounds) == 2:
+        work(slice(0, rows))
+        return
+    pool = _POOL.get('rows')
+    if pool is None:
+        pool = _POOL['rows'] = ThreadPoolExecutor(max_workers=WORKERS, thread_name_prefix='planetrecon-fourier')
+    list(pool.map(lambda k: work(slice(bounds[k], bounds[k + 1])), range(len(bounds) - 1)))
+
+
+_POOL = {}
+
+
 def combine(bin_accum, bin_weight, W, half=None):
     """Ordinary stack plus each band's weighted-bin difference from it; one half with ``half``."""
     a, w = halves(bin_accum, bin_weight)
     a, w = (a.sum(1), w.sum(1)) if half is None else (a[:, half], w[:, half])
     accum, weight = a.sum(0), w.sum(0)
     base = _normalise(accum, weight)
-    filters = band_filters(base.shape)
+    bands = Bands(base.shape, real=True)  # Real images: half spectra (rfft2), half the work.
     out = base.copy()
     # Equal weights reproduce the ordinary stack.
-    varying = [b for b in range(len(filters)) if not np.allclose(W[:, b], W[0, b], rtol=1e-12, atol=0.)]
+    varying = [b for b in range(bands.count) if not np.allclose(W[:, b], W[0, b], rtol=1e-12, atol=0.)]
+    if not varying:
+        return np.where(weight > 0, out, 0.)
     flat_a, flat_w = a.reshape(len(a), -1), w.reshape(len(w), -1)
+    valid = weight > 0
+    difference = np.empty_like(base)
+    # The filtered spectra add up before one inverse transform (the transform is linear).
+    total = None
     for start in range(0, len(varying), BAND_CHUNK):
         chunk = varying[start:start + BAND_CHUNK]
         num, den = W[:, chunk].T @ flat_a, W[:, chunk].T @ flat_w
         for j, b in enumerate(chunk):
-            band = _normalise(num[j].reshape(base.shape), den[j].reshape(base.shape))
-            difference = np.where(weight > 0, band - base, 0.)
-            f = filters[b][..., None] if difference.ndim == 3 else filters[b]
-            out += np.real(sfft.ifft2(sfft.fft2(difference, axes=(0, 1), workers=WORKERS) * f, axes=(0, 1),
-                                      workers=WORKERS))
+            n, d = num[j].reshape(base.shape), den[j].reshape(base.shape)
+
+            def rows(part):
+                # where(weight > 0, normalise(n, d) - base, 0) for these rows, into the reused buffer.
+                out = difference[part]
+                out.fill(0.)
+                np.divide(n[part], d[part], out=out, where=d[part] > 0)
+                out -= base[part]
+                out[~valid[part]] = 0.
+            _row_bands(rows, base.shape[0])
+            f = bands.filter(b)
+            term = sfft.rfft2(difference, axes=(0, 1), workers=WORKERS)
+            term *= f[..., None] if difference.ndim == 3 else f
+            if total is None:
+                total = term
+            else:
+                total += term
+    out += sfft.irfft2(total, s=base.shape[:2], axes=(0, 1), workers=WORKERS)
     return np.where(weight > 0, out, 0.)
 
 
@@ -222,7 +289,8 @@ def ring_snr(bin_accum, bin_weight, W):
     spectrum = _spectra(taper)
     f0, f1 = spectrum(first), spectrum(second)
     cross, p0, p1 = np.real(f0 * np.conj(f1)), np.abs(f0) ** 2, np.abs(f1) ** 2
-    frc = np.array([np.sum(f * cross) / np.sqrt(np.sum(f * p0) * np.sum(f * p1)) for f in band_filters(taper.shape)])
+    bands = Bands(taper.shape)
+    frc = bands.sums(cross) / np.sqrt(bands.sums(p0) * bands.sums(p1))
     return 2 * np.clip(frc, 0., 1 - 1e-12) / (1 - np.clip(frc, 0., 1 - 1e-12))
 
 

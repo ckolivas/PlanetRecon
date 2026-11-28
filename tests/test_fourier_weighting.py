@@ -266,3 +266,14 @@ def test_cuda_motion_model_fourier_matches_cpu(tmp_path, colour):
         gpu = stack_source(source, globe_config(device='gpu'))
     assert gpu.backend == 'cuda' and 'fourier_weighting' in gpu.provenance
     np.testing.assert_allclose(gpu.image, cpu.image, rtol=1e-5, atol=1e-5*np.abs(cpu.image).max())
+
+
+@pytest.mark.parametrize('shape', [(64, 80), (33, 50), (17, 128)])
+def test_compact_bands_equal_the_filter_stack(shape):
+    """Each frequency lies in at most two neighbouring bands: per-band sums and filters need no stack."""
+    filters = fourier_weights.band_filters(shape)
+    bands = fourier_weights.Bands(shape)
+    values = np.random.default_rng(3).normal(size=shape)
+    np.testing.assert_allclose(bands.sums(values), [np.sum(f * values) for f in filters], rtol=1e-12, atol=1e-12)
+    for b in range(len(filters)):
+        np.testing.assert_allclose(bands.filter(b), filters[b], rtol=0, atol=1e-15)

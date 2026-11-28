@@ -389,3 +389,20 @@ def test_belts_do_not_let_noise_choose_motion_along_them():
     lookup = matcher.trust_map()
     for centre, t in zip(copy.centres.tolist(), copy.trust):
         np.testing.assert_array_equal(t, lookup.get(tuple(centre), np.eye(2)))
+
+
+def test_grid_footprints_equal_the_dense_point_sum():
+    """Points share grid rows and columns: Gy^T C Gx has the dense (h, K) x (K, w) product's terms."""
+    from planetrecon.pipeline.ap_align import GridFootprints, _gaussians
+    rng = np.random.default_rng(8)
+    shape, spacing = (150, 210), 24
+    gy, gx = np.meshgrid(np.arange(12, shape[0], spacing), np.arange(12, shape[1], spacing), indexing='ij')
+    centres = np.column_stack([gy.ravel(), gx.ravel()])[rng.random(gy.size) < .75]
+    sigma = .6 * spacing
+    wy = _gaussians(np.arange(shape[0], dtype=float), centres[:, 0].astype(float), sigma)
+    wx = _gaussians(np.arange(shape[1], dtype=float), centres[:, 1].astype(float), sigma)
+    coefficients = rng.random((4, len(centres)))
+    dense = np.stack([(wy.T * c) @ wx for c in coefficients])
+    footprints = GridFootprints(centres, shape, sigma)
+    np.testing.assert_allclose(footprints(coefficients), dense, rtol=1e-13, atol=1e-13 * dense.max())
+    np.testing.assert_allclose(footprints(coefficients[1]), dense[1], rtol=1e-13, atol=1e-13 * dense.max())

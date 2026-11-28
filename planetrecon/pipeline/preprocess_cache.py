@@ -51,6 +51,7 @@ def _validation_key(source, config, calibration):
         'adapter': type(source).__name__, 'metadata': source.metadata().as_dict(),
         'reject_saturated': config.reject_saturated,
         'calibration': capture_provenance(source, config, calibration)['calibration'],
+        **({'target': 'surface'} if config.surface_target else {}),
     }, sort_keys=True))
 
 
@@ -105,6 +106,9 @@ def identity(source, config, calibration, should_cancel=None, on_progress=None, 
             'timestamp_scale_s': source.timestamp_scale_s(),
             'reject_saturated': config.reject_saturated,
             'calibration': capture_provenance(source, config, calibration)['calibration']}
+    if config.surface_target:
+        # Whole-frame screening measures different quantities; it never stands in for a silhouette screen.
+        result['target'] = 'surface'
     if legacy_identity is not None:
         legacy_identity.update(result, pixels_sha256=legacy)
     if hash_method != LEGACY_HASH_METHOD:
@@ -312,7 +316,9 @@ def _unhashed_identity(source, config, calibration):
             'units': source.metadata().units,
             'timestamps_sha256': None if times is None else hashlib.sha256(np.ascontiguousarray(times).tobytes()).hexdigest(),
             'timestamp_scale_s': source.timestamp_scale_s(), 'reject_saturated': config.reject_saturated,
-            'calibration': capture_provenance(source, config, calibration)['calibration']}
+            'calibration': capture_provenance(source, config, calibration)['calibration'],
+            # Absent from silhouette screens: compared with .get(), so either mode detects the other.
+            'target': 'surface' if config.surface_target else None}
 
 
 def load_cache(source, config, calibration=None, *, path=None, should_cancel=None, on_progress=None,

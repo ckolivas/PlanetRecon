@@ -318,7 +318,7 @@ def _stack_source(
             state_identity['local_template_boundary'] = 'normalised support; best-frame fill'
         if n_bins:
             state_identity['fourier_bins'] = n_bins
-        if config.moon_stacking:
+        if config.moon_stacking and not config.surface_target:
             from planetrecon.pipeline.moons import VERSION as MOON_VERSION
             state_identity['moon_stacking_version'] = MOON_VERSION
     if resume_from is not None:
@@ -506,7 +506,14 @@ def _stack_source(
                 'blending': 'normalised Gaussian footprints (sigma 0.6 x spacing); global selection outside points',
             }
         snapshot_provenance['registration'] += ' + alignment points'
+        resident = None
         if backend.name == 'cuda':
+            resident = _device_sums_fit((h, w), 3 if rgb else 1, n_bins, memory_report)
+            if not resident['fits']:
+                # Large frames (e.g. a 16-megapixel lunar surface with rank bins): registration stays on
+                # CUDA, and each frame is added to the host sums, which are authoritative anyway.
+                detail['cuda_execution'].update(accumulation=resident['reason'])
+        if backend.name == 'cuda' and resident['fits']:
             from planetrecon.backends.torch_ap import DeviceSums
             if local_selection is not None:
                 blend = local_selection.blend_tensors()
@@ -527,6 +534,9 @@ def _stack_source(
     pending_moons = {}
     if not config.moon_stacking:
         snapshot_provenance['moons'] = {'enabled': False}
+    elif config.surface_target:
+        # Craters and peaks are compact bright sources too; there is no planet beside the moons.
+        snapshot_provenance['moons'] = {'enabled': True, 'skipped': 'the surface fills the frame'}
     elif selection is None or reference is None:
         snapshot_provenance['moons'] = {'enabled': True, 'skipped': 'needs preprocessing to choose a reference'}
     else:
@@ -748,6 +758,30 @@ def _stack_source(
                     pending_moons[index] = (followed[k], score)
         return set(indices), (indices, contributions.reshape(len(rows), h * w, -1), pairs)
 
+    pinned = {}
+
+    def host_maps(index):
+        """This frame's selection map and [(bin, map)] from the device into reused page-locked buffers.
+
+        The per-frame path adds each frame before forming the next, so the buffers are free again;
+        forming a 16-megapixel frame's 16 bin maps on the host took 1.3 s, on the device 0.07 s.
+        """
+        import torch
+        needed = 1 + (len(local_selection.bin_selections(index)[0]) if n_bins else 0)
+        buffer = pinned.get('maps')
+        if buffer is None or buffer.shape[0] < needed:
+            # The selection map and this frame's rank bins (each frame falls in a bin's one half).
+            buffer = pinned['maps'] = torch.empty((needed, h, w), dtype=torch.float64, pin_memory=True)
+        buffer[0].copy_(local_selection.weights_tensor(index))
+        order = []
+        if n_bins:
+            # A few maps at a time keep the device's working set small beside the frame.
+            for j, (b, m) in enumerate(local_selection.bin_weights_tensor(index, chunk=2), 1):
+                buffer[j].copy_(m)
+                order.append(b)
+        host = buffer.numpy()
+        return host[0], [(b, host[j + 1]) for j, b in enumerate(order)]
+
     def process_frame(item):
         nonlocal reference, reference_index
         index, raw = item
@@ -760,8 +794,17 @@ def _stack_source(
             return None
         demosaiced = (demosaic(calibrated)
                       if colour_registration and backend.name != 'cuda' else None)
-        plane = (_alignment_plane(demosaiced,'RGB') if demosaiced is not None
-                 else alignment_plane(calibrated, color))
+        if demosaiced is not None:
+            plane = _alignment_plane(demosaiced, 'RGB')
+        elif colour_registration and backend.name == 'cuda':
+            # The device's colour registration plane (as the grouped CUDA path uses), not a host demosaic.
+            try:
+                plane = backend.registration_plane(calibrated, color).cpu().numpy()
+            except RuntimeError as exc:
+                cpu_fallback(exc)
+                plane = alignment_plane(calibrated, color)
+        else:
+            plane = alignment_plane(calibrated, color)
         if reference is None:
             reference = plane
             reference_index = int(index)
@@ -808,6 +851,13 @@ def _stack_source(
         if projected is None and local_matcher is not None:
             projected = cpu_backproject(calibrated, shift, color)
         if projected is not None:
+            if local_selection is not None and backend.name == 'cuda':
+                # Host sums with CUDA registration (frames too large for device sums): the blended
+                # footprints come from the device, into reused pinned buffers (see _host_maps).
+                maps = host_maps(index)
+                bins = ([(2*b + fourier_weights.half(index), np.multiply(m, score, out=m)) for b, m in maps[1]]
+                        if n_bins else None)
+                return (np.multiply(maps[0], score, out=maps[0]), *projected, bins)
             bins = [(2*b + fourier_weights.half(index), score * m) for b, m in local_selection.bin_weights(index)] if n_bins else None
             if local_selection is not None:
                 # Per-pixel blend of the alignment points that selected this frame.
@@ -833,14 +883,10 @@ def _stack_source(
         if projected is None:
             return
         score, add, wt, demo, support, *bins = projected
-        scale = score[..., None] if np.ndim(score) == 2 and add.ndim == 3 else score
-        if main:
-            accum[...] += scale * add
-            weight[...] += scale * wt
+        terms = [(accum, score, add), (weight, score, wt)] if main else []
         for b, m in (bins[0] or []) if bins else []:
-            m = m[..., None] if add.ndim == 3 else m
-            bin_accum[b] += m * add
-            bin_weight[b] += m * wt
+            terms += [(bin_accum[b], m, add), (bin_weight[b], m, wt)]
+        _add_products(terms, config.threads)
 
     from planetrecon.pipeline.cpu_pool import CPUFramePool
     with CPUFramePool(config, shape, n-next_index, enabled=backend.name == 'cpu',
@@ -1027,6 +1073,74 @@ def _stack_source(
 
 GROUP_FRAMES = 8  # Most frames matched, resampled and accumulated together on CUDA.
 GROUP_BUDGET_BYTES = 1 << 30
+
+
+# Host sums below this many values per frame are added on the calling thread.
+PARALLEL_ADD_VALUES = 1 << 22
+ADD_SUBBAND_BYTES = 1 << 18
+_ADD_POOL = {}
+
+
+def _add_products(terms, threads):
+    """``target += scale * value`` for each (target, scale, value), in place. ``scale`` is a
+    scalar or an (h, w) map (broadcast over colour channels).
+
+    Large frames (a 16-megapixel lunar surface with 16 rank bins adds about 1.6e9 products
+    per frame) are split into bands of rows across up to ``threads`` threads (NumPy releases
+    the GIL), each multiplying into a small scratch band, not a full-frame temporary.
+    Every element's arithmetic is the same as ``target += scale * value``.
+    """
+    if not terms:
+        return
+    rows = terms[0][0].shape[0]
+    size = terms[0][0].size
+
+    def factor(scale, value, rows):
+        # A scalar or a per-pixel (h, w) map, against (h, w[, C]) values.
+        if np.ndim(scale):
+            part = scale[rows]
+        else:
+            return scale
+        return part[..., None] if value.ndim == 3 and part.ndim == 2 else part
+    workers = max(1, min(int(threads), rows, size // PARALLEL_ADD_VALUES))
+    if workers == 1:
+        everything = slice(None)
+        for target, scale, value in terms:
+            target += factor(scale, value, everything) * value
+        return
+    from concurrent.futures import ThreadPoolExecutor
+    pool = _ADD_POOL.get(workers)
+    if pool is None:
+        pool = _ADD_POOL[workers] = ThreadPoolExecutor(max_workers=workers, thread_name_prefix='planetrecon-add')
+    bounds = np.linspace(0, rows, workers + 1).astype(int)
+
+    # Cache-sized sub-bands: a frame's values (shared by all its terms) are read from memory once.
+    step = max(1, ADD_SUBBAND_BYTES // max(1, terms[0][0][:1].nbytes))
+
+    def band(lo, hi):
+        for top in range(lo, hi, step):
+            rows = slice(top, min(hi, top + step))
+            for target, scale, value in terms:
+                target[rows] += np.multiply(factor(scale, value, rows), value[rows])
+    list(pool.map(lambda k: band(bounds[k], bounds[k + 1]), range(workers)))
+
+
+def _device_sums_fit(shape, channels, n_bins, memory_report):
+    """Whether alignment points' resident CUDA sums (ordinary plus every rank bin, float64) fit
+    in half of the free device memory, or of the CUDA allocation budget; a report either way."""
+    import torch
+    h, w = shape
+    needed = (n_bins + 1) * h * w * 2 * channels * 8
+    room = torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()
+    limit = (memory_report or {}).get('effective_bytes')
+    if limit:
+        room = min(room, int(limit) - torch.cuda.memory_allocated())
+    fits = needed <= room // 2
+    gib = lambda value: f'{value / 2**30:.1f} GiB'
+    reason = (None if fits else
+              f'host sums: the resident sums ({gib(needed)} for {n_bins} rank-bin slots) exceed half of the '
+              f'{gib(room)} available on the device; registration stays on CUDA')
+    return {'fits': fits, 'bytes': needed, 'available_bytes': int(room), 'reason': reason}
 
 
 def _group_frames(pixels, contribution_channels, memory_report):

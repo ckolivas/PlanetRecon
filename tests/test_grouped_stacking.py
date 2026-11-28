@@ -203,3 +203,22 @@ def test_grouped_reference_matches_frame_by_frame_references(group):
     assert reads[:13] == reads[-13:] == sorted(indices.tolist()) and len(reads) == 39
     np.testing.assert_allclose(grouped, per_frame, rtol=0, atol=1e-9 * ref.max())
     np.testing.assert_allclose(grouped, expected, rtol=0, atol=1e-4 * ref.max())
+
+
+def test_sums_too_large_for_the_device_accumulate_on_the_host(tmp_path, monkeypatch):
+    """Registration stays on CUDA; frames add to the host sums when resident device sums would not fit."""
+    cuda()
+    import planetrecon.pipeline.baseline as baseline
+    with SERSource(capture(tmp_path, color_id=8)) as source:
+        cfg = replace(points_config(), fourier_weighting=True, batch_frames=7, device='gpu')
+        preprocess_source(source, cfg)
+        resident = stack_source(source, cfg)
+        fit = baseline._device_sums_fit
+        monkeypatch.setattr(baseline, '_device_sums_fit',
+                            lambda *a: {**fit(*a), 'fits': False, 'reason': 'host sums: forced by the test'})
+        host = stack_source(source, cfg)
+    execution = host.provenance['local_alignment']['cuda_execution']
+    assert host.backend == 'cuda' and execution['accumulation'] == 'host sums: forced by the test'
+    assert 'frame_group' not in execution and host.n_used == resident.n_used
+    np.testing.assert_allclose(host.image, resident.image, rtol=1e-7, atol=1e-7 * resident.image.max())
+    np.testing.assert_allclose(host.coverage, resident.coverage, rtol=1e-7, atol=1e-9)

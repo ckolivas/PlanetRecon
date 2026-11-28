@@ -57,23 +57,51 @@ def noise_residual(plane):
     return convolve(plane, NOISE_OPERATOR, mode='nearest')
 
 
-def measure_frame(frame, color):
+def measure_frame(frame, color, surface=False):
     """Return the measurements named by MEASUREMENTS, and a status.
 
     The largest connected illuminated silhouette excludes detached moons and
     hot pixels. Principal axes follow rings/phase/roll; these are apparent
     dimensions, not an inferred physical equator or circular globe diameter.
+    With ``surface`` the target fills the frame (``measure_surface``).
     """
     plane, scale = measurement_plane(frame, color)
     smooth = gaussian_filter(plane, 1.0, mode='nearest')
-    return measure_filtered(smooth, scale, residual=noise_residual(plane))
+    return measure_filtered(smooth, scale, residual=noise_residual(plane), surface=surface)
 
 
-def measure_filtered(smooth, scale, laplacian=None, residual=None):
+def measure_surface(smooth, scale, laplacian=None, residual=None):
+    """Measurements for a surface that fills the frame (e.g. the Moon at high resolution).
+
+    There is no silhouette: a limb-finding threshold reaches the frame edge and every
+    frame would be a clipped target. Quality is the squared Laplacian over the whole
+    frame inside a one-pixel border; width and height are the frame's own (so no shape
+    outliers); there is no sky, so brightness is the mean level above zero and the
+    noise line is the frame's mean noise variance with no brightness slope.
+    """
+    missing = (np.nan,) * N_MEASUREMENTS
+    support = np.ones(smooth.shape, dtype=bool)
+    support[[0, -1], :] = False
+    support[:, [0, -1]] = False
+    values = smooth[support]
+    if not values.size or float(np.ptp(values)) <= np.finfo(float).eps * max(float(np.abs(values).max()), 1.):
+        return (*missing, 'no_target')
+    if laplacian is None:
+        laplacian = laplace(smooth, mode='nearest')
+    quality = float(np.mean(laplacian[support] ** 2))
+    level = float(np.mean(values))
+    offset = float(np.mean(residual[support] ** 2)) / 36 if residual is not None else np.nan
+    height, width = (np.array(smooth.shape, dtype=float) * scale)
+    return quality, float(width), float(height), 0., level, 0., 0., offset, 'ok'
+
+
+def measure_filtered(smooth, scale, laplacian=None, residual=None, surface=False):
     """Shared CPU silhouette decisions after CPU or CUDA filtering.
 
     ``residual`` is the unsmoothed plane under NOISE_OPERATOR.
     """
+    if surface:
+        return measure_surface(smooth, scale, laplacian, residual)
     missing = (np.nan,) * N_MEASUREMENTS
     border = np.concatenate((smooth[0], smooth[-1], smooth[1:-1, 0], smooth[1:-1, -1]))
     sky = float(np.median(border))
@@ -176,7 +204,7 @@ class FrameSelection:
         return int(indices[np.argmax(self.measurements[indices, 0])]) if indices.size else None
 
 
-def _measure_observation(raw, *, color, bit_depth, reject_saturated, calibration):
+def _measure_observation(raw, *, color, bit_depth, reject_saturated, calibration, surface=False):
     from planetrecon.pipeline.baseline import _saturated
     values, status = (np.nan,)*N_MEASUREMENTS, 'invalid'
     if np.isfinite(raw).all():
@@ -188,7 +216,7 @@ def _measure_observation(raw, *, color, bit_depth, reject_saturated, calibration
                 if reject_saturated and info['saturated']:
                     status = 'saturated'
                 else:
-                    *values, status = measure_frame(calibrated, color)
+                    *values, status = measure_frame(calibrated, color, surface)
                     if status == 'ok' and not np.isfinite(values).all():
                         status = 'invalid'
     return values, status
@@ -274,7 +302,8 @@ def _measurement_batches(source, config, calibration, accelerator, execution, sh
             if config.reject_saturated and bit_depth is None and any(np.isfinite(raw).all() for raw in batch):
                 bit_depth = source.metadata().bit_depth
             measure = partial(_measure_observation, color=source.color_mode(), bit_depth=bit_depth,
-                              reject_saturated=config.reject_saturated, calibration=calibration)
+                              reject_saturated=config.reject_saturated, calibration=calibration,
+                              surface=config.surface_target)
             if gpu_pool is None:
                 yield indices, batch, measure, False
                 continue
@@ -286,7 +315,8 @@ def _measurement_batches(source, config, calibration, accelerator, execution, sh
                                       config.reject_saturated, should_cancel)
                       if accelerator is not None else None)
             pending = (indices, batch, measure, future,
-                       accelerator.measure if accelerator is not None else None)
+                       None if accelerator is None else
+                       partial(accelerator.measure, surface=True) if config.surface_target else accelerator.measure)
             if previous is not None:
                 yield previous
         if pending is not None and not (should_cancel and should_cancel()):
@@ -341,7 +371,8 @@ def screen_source(source, config, calibration=None, *, should_cancel=None, on_pr
     summary = {
         'method': 'Kraaikamp-style noise-robust squared Laplacian adaptation v1',
         'noise_filter': '2x2 area bin then Gaussian sigma=1 binned pixel',
-        'size_method': '15% contrast largest silhouette; principal-axis projected extents',
+        'size_method': ('surface fills the frame: whole-frame quality, no silhouette' if config.surface_target
+                        else '15% contrast largest silhouette; principal-axis projected extents'),
         'sigma': 2.0, 'std_ddof': 0, 'statistics': stats,
         'n_measured': processed, 'n_total': n, 'n_accepted': int(accepted.sum()),
         'n_rejected': int(processed - accepted.sum()), 'complete': not stopped,

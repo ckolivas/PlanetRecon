@@ -205,9 +205,10 @@ def main(argv: list[str] | None = None) -> int:
     )
     st.add_argument("--field-rate-deg-s", type=float, default=None)
     st.add_argument("--surface-rate-deg-s", type=float, default=None)
-    from planetrecon.geometry.rotation import PERIOD_DAYS
-    st.add_argument('--rotation-planet', choices=tuple(PERIOD_DAYS), default=None,
-                    help='use a published sidereal rotation preset unless a surface rate is supplied')
+    from planetrecon.geometry.rotation import PRESETS
+    st.add_argument('--rotation-planet', choices=PRESETS, default=None,
+                    help='use a published sidereal rotation preset unless a surface rate is supplied; '
+                         "'moon': the surface fills the frame (whole-frame screening, motion model none)")
     st.add_argument('--reverse-rotation', action='store_true', help='reverse the apparent direction of the planet preset')
     st.add_argument('--limb-darkening-power', type=float, default=None,
                     help='exponent p of the limb darkening mu**p compensated as globe light moves '

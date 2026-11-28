@@ -299,6 +299,9 @@ class MainWindow:
             edit = self.controls.fields[key]
             signal = edit.currentIndexChanged if isinstance(edit, QComboBox) else (edit.toggled if isinstance(edit, QCheckBox) else edit.textChanged)
             signal.connect(self._preprocessing_settings_changed)
+        # Surface presets screen the whole frame: switching to or from one changes the cache's meaning.
+        self.surface_target = self.controls.configuration_surface_target()
+        self.controls.fields['rotation_planet'].currentIndexChanged.connect(self._surface_target_changed)
         # The predicted motion arrows follow the Geometry settings.
         for key in ('geometry_mode', 'field_center_x', 'field_center_y', 'equatorial_radius_px', 'flattening',
                     'pole_pa_rad', 'sub_obs_lat_rad', 'sub_obs_lon0_rad', 'surface_rate_rad_s', 'field_rate_rad_s',
@@ -1025,6 +1028,12 @@ class MainWindow:
             self._preprocessing_settings_changed()
         else:
             self._capture_ready()
+
+    def _surface_target_changed(self, value=None):
+        surface = self.controls.configuration_surface_target()
+        if surface != self.surface_target:
+            self.surface_target = surface
+            self._preprocessing_settings_changed()
 
     def _preprocessing_settings_changed(self, value=None):
         if self.preprocessing_info.get('status') == 'ready':

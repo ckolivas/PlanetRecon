@@ -486,3 +486,36 @@ local-quality ranks can swap); the SNR estimate and the moons are unchanged.
 Grouping the reference build (both averages and both direction-trust
 calibrations) took it from 30 s to 9.2 s (1.35 ms per read frame), about 4.0
 minutes for the whole capture. The image moved by 4e-7 of its peak rms.
+
+## Large frames (lunar surfaces)
+
+A 16-megapixel frame (2026-04-27-1128_8-CK-L3-Moon, 4944 x 3284 RGGB, 8158 points) with
+Fourier weighting needs its ordinary sums and 32 rank-bin slots (16 bins, two halves) in
+float64: 24 GiB, against about 4.3 GiB free on a 12 GB card beside the desktop.
+
+- **Host sums when the device sums do not fit** (`baseline._device_sums_fit`): they must fit
+  in half the free device memory (or of the allocation budget). Otherwise registration,
+  alignment points and backprojection stay on CUDA and each frame is added to the host sums,
+  which are authoritative anyway; `cuda_execution.accumulation` says why. Previously the
+  allocation failed outright.
+- **Banded dense pulls.** The per-frame backprojection's coordinate, index and gather
+  temporaries are formed in bands of rows (`TorchBackend.PULL_BAND_BYTES`), not 2.5 GB at
+  once, with the same arithmetic per pixel.
+- **Separable footprints.** Points sit on a grid of rows and columns, so a frame's blended
+  footprints (its selection weight and each rank bin's map) are Gy^T C Gx with the point
+  coefficients scattered on that grid (`ap_align.GridFootprints`), the dense
+  (h x K) x (K x w) product's terms. With host sums and CUDA registration the maps are
+  formed on the device (two at a time, in blend precision as the device sums use) and copied
+  into reused page-locked buffers: 16 bin maps took 1.3 s per frame on the host (thin
+  matrix products and 2 GB of fresh memory), well under 0.1 s this way.
+- **Device registration plane** in the per-frame path (not a host demosaic): 0.38 s per
+  frame saved.
+- **Threaded host sums** (`baseline._add_products`): bands of rows across the configured
+  threads, in cache-sized sub-bands so a frame's values are read once for all of its terms,
+  without full-frame temporaries: 16 bins took 1.8 s, now 0.9 s. Each frame's bins still
+  read and write about 25 GB of float64 sums (the Gaussian blend footprints reach every
+  pixel), so memory bandwidth bounds this step.
+- **Fourier weighting** keeps its raised-cosine bands in compact form
+  (`fourier_weights.Bands`: each frequency's lower band and weight; the bands overlap only
+  in neighbours) instead of a (51, h, w) stack, 6.6 GB at this size; the weighted spectra
+  add up before one inverse transform.

@@ -100,6 +100,11 @@ def fit_projected_motion(reference, moving, center, radius, should_cancel=None):
 
 def discover_geometry(source, config, selection, calibration=None, should_cancel=None):
     from planetrecon.geometry.viewing import resolve_viewing
+    if config.surface_target:
+        from planetrecon.geometry.rotation import preset_label
+        return {'method': MOTION_METHOD, 'suggestions': {}, 'status': 'not_applicable', 'sample_indices': [],
+                'notes': [f'{preset_label(config.rotation_planet)}: the surface fills the frame, so there is no '
+                          'disc, limb or rotation to measure.']}
     # Discover viewing geometry without changing the chosen stacking mode;
     # a temporary surface mode would invalidate local-alignment settings.
     effective, viewing = resolve_viewing(source, config, strict=False, for_preprocessing=True)

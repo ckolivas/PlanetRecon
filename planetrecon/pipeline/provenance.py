@@ -37,7 +37,11 @@ def capture_provenance(source, config, calibration):
     from planetrecon.geometry.pose import capture_exposure
     result = {"exposure": capture_exposure(source, config.exposure_s), "config": config.to_dict(), "input_identity": identity,
             "calibration": cal, "calibration_mode": calibration.mode if calibration else "approximate-noise"}
-    if config.rotation_planet is not None:
+    if config.surface_target:
+        from planetrecon.geometry.rotation import preset_label
+        result['surface_target'] = {'preset': config.rotation_planet, 'label': preset_label(config.rotation_planet),
+                                    'screening': 'whole-frame sharpness; no silhouette, shape or rotation'}
+    elif config.rotation_planet is not None:
         from planetrecon.geometry.rotation import rotation_preset
         result['surface_rotation_preset'] = rotation_preset(config.rotation_planet,
             reverse=config.reverse_rotation, radius_px=config.equatorial_radius_px)

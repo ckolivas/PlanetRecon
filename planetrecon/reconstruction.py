@@ -85,11 +85,17 @@ class ReconstructionConfig:
     read_noise_e: float | None = None
     saturate_adu: float | None = None
 
+    @property
+    def surface_target(self) -> bool:
+        """The target's surface fills the frame (e.g. the Moon preset): no disc or limb."""
+        from planetrecon.geometry.rotation import is_surface_target
+        return is_surface_target(self.rotation_planet)
+
     def effective_surface_rate(self) -> float | None:
         """An explicit rate (including zero) overrides the optional planet preset."""
         if self.surface_rate_rad_s is not None:
             return self.surface_rate_rad_s
-        if self.rotation_planet is not None:
+        if self.rotation_planet is not None and not self.surface_target:
             from planetrecon.geometry.rotation import rotation_preset
             return rotation_preset(self.rotation_planet, reverse=self.reverse_rotation)['surface_rate_rad_s']
         return None
@@ -215,9 +221,12 @@ class ReconstructionConfig:
             raise ValueError("unknown crop")
         if self.geometry_mode not in ("none", "field", "surface", "combined", "saturn"):
             raise ValueError("unknown geometry_mode")
-        from planetrecon.geometry.rotation import PERIOD_DAYS
-        if self.rotation_planet is not None and self.rotation_planet not in PERIOD_DAYS:
+        from planetrecon.geometry.rotation import PRESETS, preset_label
+        if self.rotation_planet is not None and self.rotation_planet not in PRESETS:
             raise ValueError('unknown rotation_planet')
+        if self.surface_target and self.geometry_mode != 'none':
+            raise ValueError(f'{preset_label(self.rotation_planet)}: the surface fills the frame, so there is no '
+                             'disc to derotate; choose Motion model None')
         if type(self.reverse_rotation) is not bool:
             raise ValueError('reverse_rotation must be a bool')
         if type(self.freeze_mid_exposure) is not bool:

@@ -373,6 +373,10 @@ non-iterative selection:
 - Reject either apparent dimension **outside mean ± 2σ**.
 - Keep equality at the boundary and constant/single-frame populations.
 
+With the **Moon (surface fills frame)** preset (docs/rotation-presets.md) there is no
+silhouette: quality covers the whole frame, width and height are the frame's own and no
+frame is a clipped target.
+
 The finite/saturation, missing-target and clipped-target rejections happen
 before statistics. All three statistical tests use the same initial valid
 population. With few frames or many bad frames, two-sigma filtering has limited

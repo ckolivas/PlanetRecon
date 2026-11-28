@@ -43,6 +43,29 @@ Result metadata identifies preset use, source, signed period, reversal and the
 radius used for pixel scaling. Checkpoints bind those choices. Existing default
 jobs without a preset keep their previous checkpoint identities.
 
+## Surfaces that fill the frame (Moon)
+
+**Moon (surface fills frame)** is in the same list (`--rotation-planet moon`), and
+`Moon` or `Lunar` in the capture filename selects it. It is for close-ups whose surface
+reaches the frame edges, such as a large lunar phase or a crater field. It is not a
+rotation preset: the Moon turns 0.008 degrees a minute, and there is no limb to model.
+
+- **Screening** scores each frame by its squared Laplacian over the whole frame
+  (inside a one-pixel border) instead of a planet silhouette. Silhouette screening
+  rejects every such frame as a clipped target: on 2026-04-27-1128_8-CK-L3-Moon
+  (600 frames of 4944 x 3284) it kept none, the surface screen kept 588 (12 below the
+  quality cut), in 35 s on CUDA. Width and height are the frame's own, so there are no
+  shape outliers; there is no sky, so brightness is the mean level and the noise line has
+  no brightness slope.
+- **Motion model** is None (the GUI locks it); other models need a disc and are refused.
+  Geometry estimation is skipped and moons are not stacked separately (craters and
+  peaks are compact bright sources too).
+- **Alignment** is ordinary global registration plus alignment points, which follow the
+  surface detail.
+
+The preprocessing cache records the surface screen in its identity, so switching to or
+from this preset asks for Preprocess again; planet presets still share one screen.
+
 ## Optional planetary viewing latitude
 
 Leave **Planet-facing latitude override** blank for automatic geometry in Saturn

@@ -108,12 +108,12 @@ class CUDAScreening:
         return items
 
     @staticmethod
-    def measure(item):
+    def measure(item, surface=False):
         from planetrecon.pipeline.preprocess import N_MEASUREMENTS, measure_filtered
         smooth, laplacian, residual, code, scale = item
         values, status = (np.nan,)*N_MEASUREMENTS, 'invalid' if code == 2 else 'saturated'
         if code == 0:
-            *values, status = measure_filtered(smooth, scale, laplacian, residual)
+            *values, status = measure_filtered(smooth, scale, laplacian, residual, surface=surface)
             if status == 'ok' and not np.isfinite(values).all():
                 status = 'invalid'
         return values, status

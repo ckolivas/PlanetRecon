@@ -18,6 +18,21 @@ PERIOD_DAYS = {
 }
 
 
+# Targets whose surface fills the frame: no limb to find and no rotation to model within
+# a capture (the Moon turns 0.008 degrees a minute). They share the preset list so a
+# capture name can choose them; screening then scores the whole frame.
+SURFACE_TARGETS = {'moon': 'Moon (surface fills frame)'}
+PRESETS = (*PERIOD_DAYS, *SURFACE_TARGETS)
+
+
+def is_surface_target(planet):
+    return planet in SURFACE_TARGETS
+
+
+def preset_label(planet):
+    return SURFACE_TARGETS.get(planet, planet.title())
+
+
 def rotation_preset(planet, *, reverse=False, radius_px=None):
     period = PERIOD_DAYS[planet]
     rate = 2*math.pi / (period*86400) * (-1 if reverse else 1)
@@ -39,6 +54,7 @@ def planet_from_capture_name(path):
     capture conventions; e.g. 'Mar' could instead name a calendar month.
     """
     tokens = set(re.findall(r'[a-z]+', Path(path).stem.lower()))
-    aliases = {**{planet: planet for planet in PERIOD_DAYS}, 'jup': 'jupiter', 'sat': 'saturn'}
+    aliases = {**{planet: planet for planet in PERIOD_DAYS}, 'jup': 'jupiter', 'sat': 'saturn',
+               'moon': 'moon', 'lunar': 'moon'}
     matches = {aliases[token] for token in tokens if token in aliases}
     return next(iter(matches)) if len(matches) == 1 else None

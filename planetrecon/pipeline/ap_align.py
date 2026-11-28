@@ -577,6 +577,46 @@ class LocalQuality:
         return (energy / norm) / np.maximum((level / norm) ** 2, 1e-30)
 
 
+class GridFootprints:
+    """Sums of separable point footprints, sum_k c_k wy[k, y] wx[k, x], through the points' grid.
+
+    Points share centre rows and columns (they sit on a grid), so the sum is
+    Gy^T C Gx with C the coefficients scattered onto the grid of distinct rows and
+    columns: the same terms as the dense (h, K) x (K, w) product, without its cost
+    growing with the number of points (8158 points on a 16-megapixel lunar frame:
+    about 100 times fewer operations).
+    """
+
+    def __init__(self, centres, shape, sigma):
+        h, w = shape
+        rows, self.row = np.unique(np.asarray(centres[:, 0], dtype=float), return_inverse=True)
+        cols, self.col = np.unique(np.asarray(centres[:, 1], dtype=float), return_inverse=True)
+        self.gy = _gaussians(np.arange(h, dtype=float), rows, sigma)  # (rows, h)
+        self.gx = _gaussians(np.arange(w, dtype=float), cols, sigma)  # (cols, w)
+        self.grid = (len(rows), len(cols))
+
+    def __call__(self, coefficients):
+        """(..., K) per-point coefficients -> (..., h, w) footprint sums."""
+        coefficients = np.asarray(coefficients, dtype=np.float64)
+        grid = np.zeros((*coefficients.shape[:-1], *self.grid))
+        grid[..., self.row, self.col] = coefficients
+        return self.gy.T @ grid @ self.gx
+
+    def device(self, coefficients, dtype, device='cuda:0'):
+        """Device equivalent for (n, K) coefficients, summed in ``dtype``."""
+        import torch
+        cache = getattr(self, '_device', None)
+        if cache is None or cache[0].device != torch.device(device) or cache[0].dtype != dtype:
+            as_device = lambda a: torch.as_tensor(np.ascontiguousarray(a), device=device, dtype=dtype)
+            self._device = cache = (as_device(self.gy.T), as_device(self.gx),
+                                    torch.as_tensor(self.row, device=device), torch.as_tensor(self.col, device=device))
+        gyT, gx, row, col = cache
+        coefficients = torch.as_tensor(np.asarray(coefficients, dtype=np.float64), device=device, dtype=dtype)
+        grid = torch.zeros((coefficients.shape[0], *self.grid), device=device, dtype=dtype)
+        grid[:, row, col] = coefficients
+        return gyT @ grid @ gx
+
+
 class LocalSelection:
     """Per-AP best frames and their blended per-pixel weights."""
     def __init__(self, matcher, chosen, frames, global_mask, shifts=None, bins=None, global_bins=None):
@@ -592,7 +632,8 @@ class LocalSelection:
         sigma = .6 * matcher.spacing
         self.wy = _gaussians(ys, matcher.centres[:, 0].astype(float), sigma)
         self.wx = _gaussians(xs, matcher.centres[:, 1].astype(float), sigma)
-        total = self.wy.T @ self.wx
+        self.footprints = GridFootprints(matcher.centres, (h, w), sigma)
+        total = self.footprints(np.ones(len(matcher.centres)))
         cover = np.minimum(total / .5, 1.)
         self.scale = cover / np.maximum(total, 1e-12)
         self.rest = 1. - cover
@@ -612,7 +653,7 @@ class LocalSelection:
     def weights(self, index):
         k = self.row.get(int(index))
         selected = self.chosen[k].astype(float) if k is not None else np.zeros(self.wy.shape[0])
-        local = (self.wy.T * selected) @ self.wx * self.scale
+        local = self.footprints(selected) * self.scale
         return local + self.rest * float(self.global_mask[index])
 
     def _device_maps(self, selections, device):
@@ -624,19 +665,16 @@ class LocalSelection:
         import torch
         from planetrecon.backends import precision
         if getattr(self, '_device', None) is None or self._device[0].device != torch.device(device):
-            self._device = [torch.as_tensor(a, device=device, dtype=torch.float64)
-                            for a in (self.wy.T, self.wx, self.scale, self.rest)]
-        wyT, wx, scale, _ = self._device
-        dtype = precision.BLEND
-        selected = torch.as_tensor(np.asarray(selections, dtype=np.float64), device=device, dtype=dtype)
-        maps = (wyT.to(dtype)[None] * selected[:, None, :]) @ wx.to(dtype)
+            self._device = [torch.as_tensor(a, device=device, dtype=torch.float64) for a in (self.scale, self.rest)]
+        scale = self._device[0]
+        maps = self.footprints.device(np.asarray(selections, dtype=np.float64), precision.BLEND, device)
         return maps.to(torch.float64) * scale
 
     def weights_tensor(self, index, device='cuda:0'):
         """Device equivalent of ``weights``."""
         k = self.row.get(int(index))
         selected = self.chosen[k] if k is not None else np.zeros(self.wy.shape[0], bool)
-        return self._device_maps(selected[None], device)[0] + self._device[3] * float(self.global_mask[index])
+        return self._device_maps(selected[None], device)[0] + self._device[1] * float(self.global_mask[index])
 
     def bin_weights(self, index):
         """[(bin, per-pixel weight)] for one frame; the weights sum to ``weights(index)``."""
@@ -644,11 +682,12 @@ class LocalSelection:
         local = self.bins[k] if k is not None else np.full(self.wy.shape[0], -1)
         outside = int(self.global_bins[index]) if self.global_mask[index] else -1
         result = []
-        for b in sorted(set(local[local >= 0].tolist()) | ({outside} if outside >= 0 else set())):
-            weight = (self.wy.T * (local == b)) @ self.wx * self.scale
-            if b == outside:
-                weight = weight + self.rest
-            result.append((b, weight))
+        order = sorted(set(local[local >= 0].tolist()) | ({outside} if outside >= 0 else set()))
+        if not order:
+            return result
+        maps = self.footprints(np.stack([local == b for b in order])) * self.scale
+        for b, weight in zip(order, maps):
+            result.append((b, weight + self.rest if b == outside else weight))
         return result
 
     def pairs(self, index, main):
@@ -675,17 +714,26 @@ class LocalSelection:
         return (as_device(self.wy.T, precision.BLEND), as_device(self.wx, precision.BLEND),
                 as_device(self.scale.ravel(), torch.float64), as_device(self.rest.ravel(), torch.float64))
 
-    def bin_weights_tensor(self, index, device='cuda:0'):
-        """Device equivalent of ``bin_weights``."""
+    def bin_selections(self, index):
+        """A frame's rank bins: (bins, (bins, n_ap) point selections, the bin outside the points or -1)."""
         k = self.row.get(int(index))
         local = self.bins[k] if k is not None else np.full(self.wy.shape[0], -1)
         outside = int(self.global_bins[index]) if self.global_mask[index] else -1
         order = sorted(set(local[local >= 0].tolist()) | ({outside} if outside >= 0 else set()))
-        if not order:
-            return []
-        maps = self._device_maps(np.stack([local == b for b in order]), device)
-        rest = self._device[3]
-        return [(b, maps[j] + rest if b == outside else maps[j]) for j, b in enumerate(order)]
+        selections = np.stack([local == b for b in order]) if order else np.zeros((0, len(local)), bool)
+        return order, selections, outside
+
+    def bin_weights_tensor(self, index, device='cuda:0', *, chunk=None):
+        """Device equivalent of ``bin_weights``; with ``chunk``, an iterator forming that many maps at a time."""
+        order, selections, outside = self.bin_selections(index)
+
+        def maps():
+            for start in range(0, len(order), chunk or max(1, len(order))):
+                part = self._device_maps(selections[start:start + (chunk or len(order))], device)
+                rest = self._device[1]
+                for j, b in enumerate(order[start:start + len(part)]):
+                    yield b, part[j] + rest if b == outside else part[j]
+        return maps() if chunk else list(maps())
 
 
 def rank_bins(count, n_bins):

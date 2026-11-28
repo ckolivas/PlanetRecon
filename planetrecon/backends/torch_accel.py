@@ -131,6 +131,8 @@ class TorchBackend(Backend):
 
     # Stands for an all-ones (h, w) plane in ``_pull_many``: its pull is the support.
     SUPPORT = object()
+    # Device bytes of a dense pull's per-band temporaries.
+    PULL_BAND_BYTES = 1 << 27
 
     @classmethod
     def _pull_many(cls, images, shift_xy):
@@ -148,22 +150,28 @@ class TorchBackend(Backend):
                 raise ValueError('dense displacement must match the detector shape')
             if not bool(torch.isfinite(sx).all() & torch.isfinite(sy).all()):
                 raise ValueError('dense displacement must be finite')
-            y = torch.arange(h, device=image.device, dtype=torch.float64)[:, None] + sy
-            x = torch.arange(w, device=image.device, dtype=torch.float64)[None, :] + sx
-            iy, ix = torch.floor(y).long(), torch.floor(x).long()
-            fy, fx = y-iy, x-ix
             results = [torch.zeros((h, w), dtype=torch.float64, device=image.device) if value is cls.SUPPORT
                        else torch.zeros_like(value) for value in images]
-            for dy, wy in ((0, 1-fy), (1, fy)):
-                for dx, wx in ((0, 1-fx), (1, fx)):
-                    yy, xx = iy+dy, ix+dx
-                    weight = wy*wx*((yy >= 0) & (yy < h) & (xx >= 0) & (xx < w))
-                    yy, xx = yy.clamp(0, h-1), xx.clamp(0, w-1)
-                    for value, result in zip(images, results):
-                        if value is cls.SUPPORT:
-                            result += weight  # The pull of an all-ones plane.
-                        else:
-                            result += value[yy, xx]*(weight[..., None] if value.ndim == 3 else weight)
+            # Bands of rows bound the coordinate, index and gather temporaries (a 16-megapixel
+            # frame would otherwise need several GiB at once); each pixel's arithmetic is unchanged.
+            channels = max(value.shape[-1] if value is not cls.SUPPORT and value.ndim == 3 else 1 for value in images)
+            band = max(1, cls.PULL_BAND_BYTES // (w * 8 * (6 + channels)))
+            for top in range(0, h, band):
+                rows = slice(top, min(h, top + band))
+                y = torch.arange(rows.start, rows.stop, device=image.device, dtype=torch.float64)[:, None] + sy[rows]
+                x = torch.arange(w, device=image.device, dtype=torch.float64)[None, :] + sx[rows]
+                iy, ix = torch.floor(y).long(), torch.floor(x).long()
+                fy, fx = y-iy, x-ix
+                for dy, wy in ((0, 1-fy), (1, fy)):
+                    for dx, wx in ((0, 1-fx), (1, fx)):
+                        yy, xx = iy+dy, ix+dx
+                        weight = wy*wx*((yy >= 0) & (yy < h) & (xx >= 0) & (xx < w))
+                        yy, xx = yy.clamp(0, h-1), xx.clamp(0, w-1)
+                        for value, result in zip(images, results):
+                            if value is cls.SUPPORT:
+                                result[rows] += weight  # The pull of an all-ones plane.
+                            else:
+                                result[rows] += value[yy, xx]*(weight[..., None] if value.ndim == 3 else weight)
             return results
         images = [torch.ones((h, w), dtype=torch.float64, device=image.device) if value is cls.SUPPORT else value
                   for value in images]

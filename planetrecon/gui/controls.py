@@ -111,11 +111,11 @@ class ConfigControls(QTabWidget):
         self._choice(geo, 'motion_reference', 'Automatic motion reference', ['midpoint', 'best'])
         self.fields['motion_reference'].setItemText(0, 'Good frames near capture midpoint')
         self.fields['motion_reference'].setItemText(1, 'Best frames across capture')
-        from planetrecon.geometry.rotation import PERIOD_DAYS
-        self._choice(geo, 'rotation_planet', 'Planet rotation preset', [None, *PERIOD_DAYS])
+        from planetrecon.geometry.rotation import PRESETS, preset_label
+        self._choice(geo, 'rotation_planet', 'Planet rotation preset', [None, *PRESETS])
         self.fields['rotation_planet'].setItemText(0, 'Measured / manual rate')
-        for index, planet in enumerate(PERIOD_DAYS, 1):
-            self.fields['rotation_planet'].setItemText(index, planet.title())
+        for index, planet in enumerate(PRESETS, 1):
+            self.fields['rotation_planet'].setItemText(index, preset_label(planet))
         self.planet_identification_label = QLabel('A clear planet name in the capture filename selects its rotation preset. Manual choices are preserved.')
         self.planet_identification_label.setWordWrap(True)
         geo.addRow(self.planet_identification_label)
@@ -212,14 +212,30 @@ class ConfigControls(QTabWidget):
             chooser.setCurrentIndex(chooser.findData(planet))
         finally:
             self.setting_capture_planet = False
+        from planetrecon.geometry.rotation import is_surface_target, preset_label
         self.planet_identification_label.setText(
+            f'{preset_label(planet)} selected from the capture filename: frames are scored over the whole field.'
+            if is_surface_target(planet) else
             f'{planet.title()} preset selected from the capture filename; review the planet and apparent rotation direction.'
             if planet is not None else
             'Capture filename does not identify one planet. Select a planet preset or supply a measured/manual rate for surface motion.')
 
     def _rotation_changed(self, value=None):
-        from planetrecon.geometry.rotation import rotation_preset
+        from planetrecon.geometry.rotation import is_surface_target, preset_label, rotation_preset
         planet = self.fields['rotation_planet'].currentData()
+        surface = is_surface_target(planet)
+        mode = self.fields['geometry_mode']
+        if surface:
+            # A surface filling the frame has no disc to derotate: ordinary stacking only.
+            mode.setCurrentIndex(mode.findData('none'))
+        mode.setEnabled(not surface)
+        mode.setToolTip('The surface fills the frame: frames are aligned without a motion model.' if surface else '')
+        if surface:
+            self.fields['reverse_rotation'].setEnabled(False)
+            self.rotation_label.setText(
+                f'{preset_label(planet)}: frames are screened by sharpness over the whole field, with no limb, '
+                'shape or rotation; Motion model is None. Alignment points follow the surface detail.')
+            return
         if planet is not None and 'sub_obs_lat_rad' in self.geometry_auto:
             from planetrecon.reconstruction import ReconstructionConfig
             defaults = ReconstructionConfig()
@@ -387,6 +403,10 @@ class ConfigControls(QTabWidget):
         self.planet_choice_manual = bool(state.get('planet_choice_manual', False))
         self._show_pole_flip(state.get('pole_flipped') is True)
         self.capture_planet_path = None
+
+    def configuration_surface_target(self):
+        from planetrecon.geometry.rotation import is_surface_target
+        return is_surface_target(self.fields['rotation_planet'].currentData())
 
     def configuration(self):
         values = {}
