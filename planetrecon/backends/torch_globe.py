@@ -102,10 +102,11 @@ class TorchGlobeWarp:
         P = self.poses(src, ref)
         explicit = x is not None
         x, y = (self.x,self.y) if x is None else (x,y)
-        sx, sy = x-P([p.cx for p in P.srcs]), P([p.cy for p in P.srcs])-y
         static = np.array([not self.model.apply_surface or g.surface_rate_rad_s*(s.t_s-r.t_s) == 0
                            for s, r in zip(P.srcs, P.refs)])
         gain = gain and bool(self.ld_power)
+        if static.any() or self.fused is None:
+            sx, sy = x-P([p.cx for p in P.srcs]), P([p.cy for p in P.srcs])-y
         if static.any():
             angle = P.angles([r.field_angle_rad-s.field_angle_rad if self.model.apply_field else 0.
                               for s, r in zip(P.srcs, P.refs)])
@@ -195,6 +196,7 @@ class TorchGlobeWarp:
             row[K.RS:K.RS+9] = rs.reshape(-1)
             row[K.RR:K.RR+9] = body_to_obs_matrix(g.pole_pa_rad, g.sub_obs_lat_rad, g.sub_obs_lon(r.t_s)).reshape(-1)
         out = K.globe_map(torch.as_tensor(params, device=self.device), (self.h, self.w), g, x=x, y=y,
+                          dtype=getattr(self, '_map_precision', None), source_globe=getattr(self, '_source_globe', False),
                           field=field, limb_taper=limb_taper, ld_power=self.ld_power if gain else None)
         return tuple(o[0] for o in out) if P.single else out
 
@@ -223,7 +225,7 @@ class TorchGlobeWarp:
         (later channels are support, and 0 means the image is support).
         """
         image = self.tensor(image) if not isinstance(image,torch.Tensor) else image
-        x, y, valid, *gain = self.map(src, ref, gain=gain_channels != 0)
+        x, y, valid, *gain = self.prediction_map(src, ref, gain_channels != 0)
         lead = x.shape[:-2]
         def brightness(out):
             # ``out`` is (*lead, h*w or h, w, C); gain is (*lead, h, w).
@@ -250,6 +252,32 @@ class TorchGlobeWarp:
         out = brightness(out)
         shape = image.shape[len(lead):] if per_pose else image.shape
         return out.reshape(*lead, *shape)
+
+    def prediction_map(self, src, ref, gain):
+        """``map(src, ref, gain=gain)`` for rendering a prediction: float64, because it feeds
+        registration decisions. The fused kernel also returns the visible near-side globe at
+        each source pose, kept for ``last_source_globe``.
+        """
+        self._map_precision = torch.float64
+        self._source_globe = type(self).map is TorchGlobeWarp.map and not isinstance(src, FramePose)
+        self._last_source_globe = None
+        try:
+            out = self.map(src, ref, gain=gain)
+        finally:
+            self._map_precision = None
+            wanted, self._source_globe = self._source_globe, False
+        columns = 3 + bool(gain and self.ld_power)
+        if wanted and len(out) > columns:  # Every pose moved: the kernel's mask came back.
+            self._last_source_globe = (list(src), ref, out[columns])
+        return out[:columns]
+
+    def last_source_globe(self, poses, ref):
+        """The visible near-side globe pixels at ``poses`` from the last prediction rendered
+        against ``ref`` at exactly those poses, or None."""
+        last = getattr(self, '_last_source_globe', None)
+        if last is None or last[1] != ref or last[0] != list(poses):
+            return None
+        return last[2]
 
     def render(self, image, src, ref, *, gain_channels=None):
         return self.render_tensor(image, src, ref, gain_channels=gain_channels).cpu().numpy()

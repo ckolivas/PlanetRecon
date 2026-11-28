@@ -174,3 +174,33 @@ raw-frame globe/ring fit was unresolved, so those radii were supplied explicitly
 It is a functional check, not evidence of optimal geometry or better stacking
 quality. Inputs, resolved configuration, snapshots and exports are recorded in
 `out/motion-stack-integration/`, including `report.json`.
+
+## GPU performance of the globe models
+
+Profiled on a 1-in-20 subsample of 2021-09-13-1123_9-L-Jup (Combined, alignment points,
+Fourier weighting, 404 x 404 RGGB), two kernels took 56% of the GPU time:
+
+- **Rank-bin scatter.** With alignment points each frame falls in 16 Fourier rank bins,
+  with per-pixel weight maps (Gaussian blend footprints, so about 15.5 bins are nonzero
+  at every pixel). Each sample did 16 map loads and 32 float64 atomics per corner on top
+  of the main and demosaic sums: 18.2 ms per 8 frames. All of those weights apply at the
+  destination pixel, so each frame is now deposited once, unweighted, into staging rows
+  (2 atomics per corner), and one atomic-free pass weights it by every bin's map there
+  (`triton_warp._stage`, `_bins`). The main, demosaic and layer sums keep direct atomics:
+  they stay in L2, where staging them was slower. 18.2 -> 3.75 ms per 8 frames; the sums
+  differ only in the order of floating-point additions (3.8e-6 ADU rms on the subsample).
+- **Globe map.** Each frame is mapped three times (deposit, drift-tracking prediction,
+  alignment-point prediction), in float64, which consumer GPUs run at 1/64 of the float32
+  rate. The deposit map now enters the ellipsoid in float64 and does the rest in float32
+  (`backends.precision.GLOBE_MAP`); only the small spin displacement passes through
+  float32, so placement moves by about 1e-5 px rms (1.6e-4 px at most for a 600 px
+  globe) and the stack by 4.5e-6 ADU rms: 2.4 -> 0.6 ms per 8 frames. Prediction maps
+  stay float64: errors of 7e-6 px there flipped registration decisions in a synthetic
+  surface stack (0.1% of its peak), and they now also return each pose's visible globe
+  mask, which drift tracking used to rebuild from about 15 small device operations.
+
+The full capture (78,992 frames, Combined with alignment points and Fourier weighting)
+went from 549 s to 364 s, and differs from the earlier stack by 7.2e-5 ADU rms
+(signal mean 103). The rest of the time is shared with ordinary alignment-point stacking
+(proxy filters, correlations) and frame reading. Pinned, non-blocking uploads of the many
+small host arrays made it slower (pinning costs more than the stall it avoids).

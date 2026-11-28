@@ -40,6 +40,7 @@ def float64_registration(request, monkeypatch):
         return
     monkeypatch.setattr(precision, 'REGISTRATION', torch.float64)
     monkeypatch.setattr(precision, 'BLEND', torch.float64)
+    monkeypatch.setattr(precision, 'GLOBE_MAP', torch.float64)
 
 
 # Known failures, skipped by default (``--run-known-failures`` runs them). Keyed by

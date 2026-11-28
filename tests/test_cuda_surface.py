@@ -119,9 +119,10 @@ def test_unavailable_cuda_falls_back_to_surface_cpu(monkeypatch):
 
 @cuda
 @pytest.mark.parametrize('colour', ['mono', 'RGB', 'RGGB'])
-@pytest.mark.parametrize('chunked', [False, True])
+@pytest.mark.parametrize('chunked', [False, True, 'staged'])
 def test_fused_rank_bin_scatter_matches_per_bin_scatters(colour, chunked, monkeypatch):
-    """One pass adds every frame to its rank bins exactly as separate scatters per bin do."""
+    """Staging each frame once and weighting it by every bin's map at the destination adds
+    the frames to their rank bins as separate scatters per bin do."""
     shape, n, n_bins = (37, 43), 5, 6
     model = OblateGlobeModel(GlobeParams(15., .1, .3, -.2, .1, .05), apply_field=True, ld_power=.4)
     rng = np.random.default_rng(171)
@@ -142,7 +143,10 @@ def test_fused_rank_bin_scatter_matches_per_bin_scatters(colour, chunked, monkey
         accumulator.enable_bins(np.zeros((n_bins, *channels)), np.zeros((n_bins, *channels)))
         if fused:
             assert accumulator.fused is not None
-            if chunked:
+            if chunked == 'staged':
+                from planetrecon.backends import triton_warp
+                monkeypatch.setattr(triton_warp, 'STAGE_BYTES', 1)  # One frame per staging pass.
+            elif chunked:
                 monkeypatch.setattr(accumulator, 'BIN_TABLE', 2*6*shape[0]*shape[1]*8)  # Two frames per call.
         else:
             accumulator.fused = None
@@ -153,3 +157,43 @@ def test_fused_rank_bin_scatter_matches_per_bin_scatters(colour, chunked, monkey
         if a is not None:
             np.testing.assert_allclose(a, b, rtol=1e-12, atol=1e-12*np.abs(b).max())
     assert np.abs(results[0][-2]).sum(axis=tuple(range(1, results[0][-2].ndim))).min() > 0
+
+
+@cuda
+@pytest.mark.parametrize('taper', [None, .4])
+@pytest.mark.parametrize('radius, shape, rate, span', [(157.66, (404, 404), 1.7585e-4, 300.), (42., (128, 128), .1, 6.)])
+def test_float32_globe_map_moves_samples_by_microns_of_a_pixel(taper, radius, shape, rate, span):
+    """Deposits run the sphere intersection in float32 after a float64 ray entry: placement
+    within 2e-4 px of float64, the same valid samples and gains within 1e-5."""
+    from planetrecon.backends import triton_warp as K
+    model = OblateGlobeModel(GlobeParams(radius, flattening=.0649, pole_pa_rad=-2.1, sub_obs_lat_rad=.0116,
+                                         surface_rate_rad_s=rate), ld_power=.5)
+    warp = TorchGlobeWarp(shape, model)
+    poses = [FramePose(span * (k - 4) / 4, 1e-3 * k, shape[1] / 2 + .3, shape[0] / 2 - .2) for k in range(9)]
+    ref = FramePose(0., 0., shape[1] / 2, shape[0] / 2)
+    P = warp.poses(poses, ref)
+    maps = {}
+    for dtype in (torch.float64, torch.float32):
+        warp._map_precision = dtype
+        maps[dtype] = warp.fused_map(P, None, None, taper, gain=True)
+    (x64, y64, v64, g64), (x32, y32, v32, g32) = maps[torch.float64], maps[torch.float32]
+    assert torch.equal(v64, v32)
+    both = v64
+    assert torch.maximum((x64 - x32).abs(), (y64 - y32).abs())[both].max() < 2e-4
+    assert (g64 - g32).abs()[both].max() < 1e-5
+
+
+@cuda
+def test_tracker_reuses_the_prediction_kernels_globe_mask():
+    from planetrecon.backends.torch_surface import TorchSurfaceTracker
+    model = OblateGlobeModel(GlobeParams(42., flattening=.05, pole_pa_rad=.3, sub_obs_lat_rad=.1,
+                                         surface_rate_rad_s=.1), ld_power=.4)
+    warp = TorchGlobeWarp((128, 128), model)
+    anchor = FramePose(0., 0., 64., 64.)
+    tracker = TorchSurfaceTracker(warp, sphere(0), anchor)
+    poses = [FramePose(float(t), 0., 64. + .3 * t, 64.) for t in (1, 2, 4)]
+    warp.render_tensor(np.stack([sphere(0)] * 2, -1), poses, anchor, gain_channels=1)
+    cached = warp.last_source_globe(poses, anchor)
+    assert cached is not None and warp.last_source_globe(poses[:2], anchor) is None
+    warp._last_source_globe = None
+    np.testing.assert_array_equal(cached.cpu().numpy(), tracker.on_globe(poses).cpu().numpy())

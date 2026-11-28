@@ -8,6 +8,8 @@ returns to the host for the shared subpixel decision.
 """
 import numpy as np
 import torch
+
+from planetrecon.geometry.pose import FramePose
 import torch.nn.functional as F
 from scipy.fft import next_fast_len
 from scipy.ndimage import minimum_filter
@@ -126,6 +128,11 @@ class TorchSurfaceTracker:
 
     def on_globe(self, pose):
         """Visible near-side globe pixels at a frame pose, or a batch (geometry.globe.globe_hit)."""
+        if not isinstance(pose, FramePose):
+            # The prediction just rendered at these poses computed the same mask.
+            cached = self.warp.last_source_globe(pose, self.reference_pose)
+            if cached is not None:
+                return cached
         g = self.model.globe
         P = self.warp.poses(pose, pose)
         sx, sy = self.warp.x - P([p.cx for p in P.srcs]), P([p.cy for p in P.srcs]) - self.warp.y
