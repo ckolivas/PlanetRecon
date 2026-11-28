@@ -114,14 +114,60 @@ class TorchSaturnWarp(TorchGlobeWarp):
         mapped_info = ((self.classify(src,x,y,motion_only=True) if x is not None or info is None else info)
                        if needs_mask else None)
         out_x,out_y,valid,*rest = super().map(src,ref,limb_taper=LIMB_TAPER_MU,x=x,y=y,gain=gain)
-        out_x, out_y, rest = self.front_ring(src, ref, out_x, out_y, rest, x, y)
+        if self.fused is not None:
+            out_x, out_y, rest = self.fused_extras(src, ref, out_x, out_y, rest, x, y)
+        else:
+            out_x, out_y, rest = self.front_ring(src, ref, out_x, out_y, rest, x, y)
         if mapped_info is not None:
             valid &= ~mapped_info['invalid']
         if info is not None and needs_mask:
             valid &= ~info['invalid']
-        if self.model.ring_motion:
+        if self.fused is None and self.model.ring_motion:
             out_x, out_y = self.ring_motion(src, ref, out_x, out_y, x, y)
         return (out_x,out_y,valid,*rest)
+
+    def fused_extras(self, src, ref, out_x, out_y, rest, x=None, y=None):
+        """``front_ring`` then ``ring_motion`` as one kernel with one table of per-pose values."""
+        from planetrecon.backends import triton_warp as K
+        from planetrecon.geometry.saturn import (RING_FRONT_EDGE_PX, RING_MOTION_CLEAR_PX, RING_MOTION_EDGE_PX,
+                                                 RING_MOTION_FADE_PER_SHIFT)
+        model, g = self.model, self.model.globe
+        P = self.poses(src, ref)
+        moving = [model.apply_surface and g.surface_rate_rad_s*(s.t_s-r.t_s) != 0 for s, r in zip(P.srcs, P.refs)]
+        front = not model.edge_on and any(moving)
+        turns = [model.ring_turn(s.t_s, r.t_s) if m and model.ring_motion else np.eye(2)
+                 for m, s, r in zip(moving, P.srcs, P.refs)]
+        motion = model.ring_motion and any(not np.array_equal(m, np.eye(2)) for m in turns)
+        if not (front or motion):
+            return out_x, out_y, rest
+        field = model.apply_field
+        params = np.zeros((len(P), 17))
+        for row, s, r, m in zip(params, P.srcs, P.refs, turns):
+            delta = r.field_angle_rad-s.field_angle_rad if field else 0.
+            row[:10] = (s.cx, s.cy, np.cos(-s.field_angle_rad), np.sin(-s.field_angle_rad), np.cos(delta),
+                        np.sin(delta), r.cx, r.cy, np.cos(r.field_angle_rad), np.sin(r.field_angle_rad))
+            row[10] = model.ring_turn_chord(s.t_s, r.t_s) if motion else 0.
+            row[11:15] = (m[0, 0]-1., m[0, 1], m[1, 0], m[1, 1]-1.)
+        rt, plane = model.ring_body, model.ring_plane  # Not edge-on: front or motion applies.
+        clearance = model.ring_clearance if motion else []
+        constants = [*rt[0], *rt[1], *plane, model.rings.inner_radius_px, model.rings.outer_radius_px,
+                     model.ring_foreshortening, g.equatorial_radius_px]
+        for k in range(2):
+            v, sunward = clearance[k] if k < len(clearance) else ((0., 0.), False)
+            constants += [float(v[0]), float(v[1]), float(sunward)]
+        constants += [*RING_FRONT_EDGE_PX, *RING_MOTION_EDGE_PX, *RING_MOTION_CLEAR_PX, RING_MOTION_FADE_PER_SHIFT]
+        table = torch.as_tensor(np.concatenate([params.reshape(-1), constants]), device=self.device)
+        single = out_x.ndim == 2
+        lead = (lambda a: a[None]) if single else (lambda a: a)
+        gain = rest[0] if rest else None
+        new_x, new_y, new_gain = K.saturn_extras(
+            table[:params.size], table[params.size:], lead(out_x), lead(out_y),
+            None if gain is None else lead(gain), x=None if x is None else lead(x), y=None if y is None else lead(y),
+            field=field, front=front, motion=motion, clearance=len(clearance))
+        if single:
+            new_x, new_y = new_x[0], new_y[0]
+            new_gain = None if new_gain is None else new_gain[0]
+        return new_x, new_y, ([new_gain] if gain is not None else rest)
 
     def front_ring(self, src, ref, out_x, out_y, rest, x=None, y=None):
         """Return the near ring in front of the globe to field alignment (SaturnSceneModel.src_to_ref)."""

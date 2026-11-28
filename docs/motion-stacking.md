@@ -199,8 +199,25 @@ Fourier weighting, 404 x 404 RGGB), two kernels took 56% of the GPU time:
   surface stack (0.1% of its peak), and they now also return each pose's visible globe
   mask, which drift tracking used to rebuild from about 15 small device operations.
 
-The full capture (78,992 frames, Combined with alignment points and Fourier weighting)
-went from 549 s to 364 s, and differs from the earlier stack by 7.2e-5 ADU rms
+- **Saturn's ring steps.** After the globe map, the Saturn model returns the near ring
+  over the globe to field alignment and turns the rings with the planet. In torch these
+  were dozens of small device operations per call, each with its own per-pose uploads
+  (which wait for the GPU), three times per frame. `triton_warp._saturn_extras` does
+  both in one kernel with one table of per-pose values (same arithmetic; 1e-13 ADU on
+  the stack).
+
+Same capture subsamples (1 in 20) and settings, warm, before and after (CUDA):
+
+| Model | Frames | Before | After | Stack difference (rms) |
+|---|---|---|---|---|
+| Combined (Jupiter, alignment points, Fourier weighting) | 3,962 | 37.3 s | 28.0 s | 5.0e-6 ADU |
+| Surface (Jupiter) | 3,962 | 37.1 s | 27.7 s | 2.7e-6 ADU |
+| Saturn (2021-09-13 Saturn) | 2,714 | 18.9 s | 15.7 s | 3.2e-6 ADU |
+| Field (same Saturn capture) | 2,714 | 13.1 s | 11.3 s | 4.8e-14 ADU |
+
+The subsamples carry the fixed set-up (motion template, local quality, calibration);
+full captures gain more. The full Jupiter capture (78,992 frames, Combined with
+alignment points and Fourier weighting) went from 549 s to 364 s, and differs from the earlier stack by 7.2e-5 ADU rms
 (signal mean 103). The rest of the time is shared with ordinary alignment-point stacking
 (proxy filters, correlations) and frame reading. Pinned, non-blocking uploads of the many
 small host arrays made it slower (pinning costs more than the stall it avoids).

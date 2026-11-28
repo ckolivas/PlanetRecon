@@ -162,3 +162,32 @@ def test_unavailable_cuda_retains_saturn_cpu(monkeypatch):
     result=stack_source(source,replace(cfg,device='gpu'))
     assert result.backend=='cpu' and result.n_used==4
     assert 'cuda_not_available' in result.warnings
+
+
+@cuda
+@pytest.mark.parametrize('field,sun', [(True, (.8, .1)), (False, None)])
+def test_fused_ring_extras_match_the_torch_ring_steps(field, sun):
+    """One kernel returns the near ring to field alignment and turns the rings, as the torch steps do."""
+    shape = (73, 81)
+    globe = GlobeParams(18., .1, .3, .35, 0., .02, 2.)
+    rings = RingParams(25., 34., .35, *(sun if sun else (None, None)))
+    model = SaturnSceneModel(globe, rings, apply_field=field, ld_power=.4)
+    warp = TorchSaturnWarp(shape, model)
+    assert warp.fused is not None
+    poses = [FramePose(float(t), .01 * t, 40.3 + .2 * t, 36.6 - .1 * t) for t in (-6, -1, 2, 5, 9)]
+    ref = FramePose(2., .02, 40., 37.)
+    rng = np.random.default_rng(3)
+    y, x = (torch.as_tensor(a + rng.normal(0, .3, (len(poses), *shape)), device='cuda') + .5
+            for a in np.indices(shape))
+    for coords in ({}, {'x': x, 'y': y}):
+        fused = warp.map(poses, ref, gain=True, **coords)
+        fused_kernels, warp.fused = warp.fused, None
+        try:
+            plain = warp.map(poses, ref, gain=True, **coords)
+        finally:
+            warp.fused = fused_kernels
+        for a, b in zip(fused, plain):
+            if a.dtype == torch.bool:
+                assert torch.equal(a, b)
+            else:
+                np.testing.assert_allclose(a.cpu().numpy(), b.cpu().numpy(), rtol=0, atol=1e-10)

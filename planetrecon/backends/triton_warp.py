@@ -481,6 +481,112 @@ def globe_map(params, shape, globe, *, x=None, y=None, field=True, limb_taper=No
 
 
 @triton.jit
+def _smoothstep(u):
+    u = tl.minimum(tl.maximum(u, 0.), 1.)
+    return u * u * (3. - 2. * u)
+
+
+@triton.jit
+def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, params_ptr, constants_ptr, plane,
+                   W: tl.constexpr, EXPLICIT: tl.constexpr, FIELD: tl.constexpr, FRONT: tl.constexpr,
+                   MOTION: tl.constexpr, GAIN: tl.constexpr, CLEARANCE: tl.constexpr, BLOCK: tl.constexpr):
+    """Saturn's additions to the globe map (TorchSaturnWarp.front_ring, ring_motion), fused.
+
+    The near ring over the globe returns to field alignment; ring points then turn with
+    the planet, faded by ``ring_motion_weight``. Same arithmetic as the torch versions.
+    """
+    pixel = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    inside = pixel < plane
+    i = tl.program_id(1).to(tl.int64) * plane + pixel
+    p = params_ptr + tl.program_id(1) * 17
+    if EXPLICIT:
+        x = tl.load(x_ptr + i, inside, other=0.)
+        y = tl.load(y_ptr + i, inside, other=0.)
+    else:
+        x = (pixel % W).to(tl.float64) + .5
+        y = (pixel // W).to(tl.float64) + .5
+    ox = tl.load(in_x + i, inside, other=0.)
+    oy = tl.load(in_y + i, inside, other=0.)
+    sx = x - tl.load(p + 0)
+    sy = tl.load(p + 1) - y
+    if FIELD:
+        c = tl.load(p + 2)
+        s = tl.load(p + 3)
+        ux = c * sx - s * sy
+        uy = s * sx + c * sy
+    else:
+        ux = sx
+        uy = sy
+    # Ring-plane body coordinates of the field-free sky offset.
+    px = tl.load(constants_ptr + 6)
+    py = tl.load(constants_ptr + 7)
+    z = px * ux + py * uy
+    xb = tl.load(constants_ptr + 0) * ux + tl.load(constants_ptr + 1) * uy + tl.load(constants_ptr + 2) * z
+    yb = tl.load(constants_ptr + 3) * ux + tl.load(constants_ptr + 4) * uy + tl.load(constants_ptr + 5) * z
+    r2 = xb * xb + yb * yb
+    r = tl.sqrt(r2)
+    inner = tl.load(constants_ptr + 8)
+    outer = tl.load(constants_ptr + 9)
+    if FRONT:
+        c = tl.load(p + 4)
+        s = tl.load(p + 5)
+        fx = c * sx - s * sy + tl.load(p + 6)
+        fy = tl.load(p + 7) - (s * sx + c * sy)
+        beyond = (tl.maximum(inner - r, 0.) + tl.maximum(r - outer, 0.)) * tl.load(constants_ptr + 10)
+        lo = tl.load(constants_ptr + 18)
+        hi = tl.load(constants_ptr + 19)
+        cover = (1. - _smoothstep((beyond - lo) / (hi - lo))) * (z >= 0).to(tl.float64)
+        keep = 1. - cover
+        if GAIN:
+            tl.store(out_gain + i, 1. + keep * (tl.load(in_gain + i, inside, other=1.) - 1.), inside)
+        ox = fx + keep * (ox - fx)
+        oy = fy + keep * (oy - fy)
+    elif GAIN:
+        tl.store(out_gain + i, tl.load(in_gain + i, inside, other=1.), inside)
+    if MOTION:
+        lo = tl.load(constants_ptr + 20)
+        hi = tl.load(constants_ptr + 21)
+        weight = (_smoothstep((r - (inner - hi)) / (hi - lo)) * _smoothstep((outer + hi - r) / (hi - lo)))
+        lo = tl.load(constants_ptr + 22)
+        hi = tl.load(constants_ptr + 23)
+        span = tl.maximum(tl.load(constants_ptr + 24) * tl.load(p + 10) * r, hi - lo)
+        radius = tl.load(constants_ptr + 11)
+        for k in tl.static_range(CLEARANCE):
+            along = xb * tl.load(constants_ptr + 12 + 3 * k) + yb * tl.load(constants_ptr + 13 + 3 * k)
+            clear = tl.sqrt(tl.maximum(r2 - along * along, 0.)) - radius
+            sunward = tl.load(constants_ptr + 14 + 3 * k)
+            clear = clear + tl.where(sunward != 0., (along >= 0).to(tl.float64) * 1e9, 0.)
+            weight = weight * _smoothstep((clear - lo) / span)
+        rx = tl.load(p + 11) * ux + tl.load(p + 12) * uy
+        ry = tl.load(p + 13) * ux + tl.load(p + 14) * uy
+        if FIELD:
+            c = tl.load(p + 8)
+            s = tl.load(p + 9)
+            rx, ry = c * rx - s * ry, s * rx + c * ry
+        ox = ox + weight * rx
+        oy = oy - weight * ry
+    tl.store(out_x + i, ox, inside)
+    tl.store(out_y + i, oy, inside)
+
+
+def saturn_extras(params, constants, out_x, out_y, gain, *, x=None, y=None, field, front, motion, clearance):
+    """Apply ``_saturn_extras`` to mapped (B, h, w) coordinates; returns new x, y and gain."""
+    n, h, w = out_x.shape
+    new_x, new_y = torch.empty_like(out_x), torch.empty_like(out_y)
+    new_gain = torch.empty_like(gain) if gain is not None else new_x
+    explicit = x is not None
+    if explicit:
+        x, y = x.expand(n, h, w).contiguous(), y.expand(n, h, w).contiguous()
+    block = 256
+    _saturn_extras[(triton.cdiv(h * w, block), n)](
+        x if explicit else out_x, y if explicit else out_y, out_x.contiguous(), out_y.contiguous(),
+        gain.contiguous() if gain is not None else out_x, new_x, new_y, new_gain, params, constants, h * w, W=w,
+        EXPLICIT=explicit, FIELD=field, FRONT=front, MOTION=motion, GAIN=gain is not None, CLEARANCE=clearance,
+        BLOCK=block, enable_fp_fusion=False)
+    return new_x, new_y, (new_gain if gain is not None else None)
+
+
+@triton.jit
 def _clamped_bilinear(field, x, y, H: tl.constexpr, W: tl.constexpr, mask):
     """Order-one sample of one plane with edge clamping (map_coordinates mode 'nearest')."""
     x = tl.minimum(tl.maximum(x, 0.), W - 1.)
