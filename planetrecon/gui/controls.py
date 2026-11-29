@@ -9,7 +9,18 @@ from PySide6.QtWidgets import (
 )
 
 
+from planetrecon.gui.common import read_widget_state, restore_widget_state
 from planetrecon.gui.help import CONTROL_HELP
+
+# Line-edit keys whose edits are tracked as manual geometry overrides.
+_GEOMETRY_EDIT_KEYS = frozenset({
+    'reference_epoch_s', 'field_angle0_rad', 'field_rate_rad_s', 'surface_rate_rad_s',
+    'field_center_x', 'field_center_y', 'equatorial_radius_px', 'flattening',
+    'pole_pa_rad', 'sub_obs_lat_rad', 'sub_obs_lon0_rad',
+    'ring_inner_radius_px', 'ring_outer_radius_px', 'ring_transmission',
+    'sun_lon_rad', 'sun_lat_rad', 'moon_x', 'moon_y', 'moon_radius_px',
+    'moon_vx_px_s', 'moon_vy_px_s',
+})
 
 
 
@@ -174,7 +185,7 @@ class ConfigControls(QTabWidget):
         self._mode_changed()
         for key, edit in self.fields.items():
             edit.setToolTip(CONTROL_HELP[key])
-            if isinstance(edit, QLineEdit):
+            if isinstance(edit, QLineEdit) and key in _GEOMETRY_EDIT_KEYS:
                 edit.textEdited.connect(lambda text, key=key: self._geometry_edited(key))
         self.fields['rotation_planet'].currentIndexChanged.connect(self._rotation_changed)
         self.fields['rotation_planet'].currentIndexChanged.connect(self._planet_choice_changed)
@@ -232,24 +243,18 @@ class ConfigControls(QTabWidget):
             # A surface filling the frame has no disc to derotate: ordinary stacking only.
             mode.setCurrentIndex(mode.findData('none'))
         mode.setEnabled(not surface)
-        mode.setToolTip('The surface fills the frame: frames are aligned without a motion model.' if surface else '')
         if surface:
+            mode.setToolTip('The surface fills the frame: frames are aligned without a motion model.')
             self.fields['reverse_rotation'].setEnabled(False)
             self.rotation_label.setText(
                 f'{preset_label(planet)}: frames are screened by sharpness over the whole field, with no limb, '
                 'shape or rotation; Motion model is None. Alignment points follow the surface detail.')
             return
+        self._set_geometry_help(self.geometry_estimate_text)
         if planet is not None and 'sub_obs_lat_rad' in self.geometry_auto:
-            from planetrecon.reconstruction import ReconstructionConfig
-            defaults = ReconstructionConfig()
             # Previous image-only discovery assumed an equator-on view. Its
             # latitude and dependent prefills must not mask automatic geometry.
-            for key in ('sub_obs_lat_rad', 'field_rate_rad_s', 'pole_pa_rad', 'flattening'):
-                old = self.geometry_auto.get(key)
-                if old is not None and key not in self.geometry_manual and self.fields[key].text() == old:
-                    self.geometry_auto.pop(key)
-                    default = getattr(defaults, key)
-                    self.fields[key].setText('' if default is None else str(math.degrees(default) if key in self.angular else default))
+            self._reset_auto_fields(('sub_obs_lat_rad', 'field_rate_rad_s', 'pole_pa_rad', 'flattening'))
             self.geometry_auto.pop('sub_obs_lat_rad', None)
         edit = self.fields['surface_rate_rad_s']
         old = self.geometry_auto.get('surface_rate_rad_s')
@@ -320,18 +325,25 @@ class ConfigControls(QTabWidget):
         self.fields[key] = edit
         form.addRow(label, edit)
 
+    def _reset_auto_fields(self, keys, defaults=None, *, skip=()):
+        """Reset unmodified auto-filled geometry fields in ``keys`` back to config defaults."""
+        if defaults is None:
+            from planetrecon.reconstruction import ReconstructionConfig
+            defaults = ReconstructionConfig()
+        for key in keys:
+            if key in skip or key in self.geometry_manual:
+                continue
+            old = self.geometry_auto.get(key)
+            if old is not None and self.fields[key].text() == old:
+                self.geometry_auto.pop(key)
+                default = getattr(defaults, key)
+                self.fields[key].setText('' if default is None else str(math.degrees(default) if key in self.angular else default))
+
     def _mode_changed(self):
         if (self.fields['geometry_mode'].currentData() == 'saturn'
                 and 'sub_obs_lat_rad' in self.geometry_auto):
             from planetrecon.geometry.discovery import SATURN_VIEW_DEPENDENT_KEYS
-            from planetrecon.reconstruction import ReconstructionConfig
-            defaults = ReconstructionConfig()
-            for key in SATURN_VIEW_DEPENDENT_KEYS:
-                old = self.geometry_auto.get(key)
-                if old is not None and key not in self.geometry_manual and self.fields[key].text() == old:
-                    value = getattr(defaults, key)
-                    self.fields[key].setText('' if value is None else str(math.degrees(value)))
-                    del self.geometry_auto[key]
+            self._reset_auto_fields(SATURN_VIEW_DEPENDENT_KEYS)
             # A user-supplied replacement latitude is retained, but it must not
             # leave dependent auto rates from the old assumption attached.
             self.geometry_auto.pop('sub_obs_lat_rad', None)
@@ -348,18 +360,7 @@ class ConfigControls(QTabWidget):
 
     def settings_state(self):
         """Save displayed values, including inactive controls and manual intent."""
-        fields = {}
-        for key, edit in self.fields.items():
-            if isinstance(edit, QComboBox):
-                fields[key] = edit.currentData()
-            elif isinstance(edit, QCheckBox):
-                fields[key] = edit.isChecked()
-            elif isinstance(edit, QSpinBox):
-                edit.interpretText()
-                fields[key] = edit.value()
-            else:
-                fields[key] = edit.text()
-        return dict(fields=fields, geometry_auto=dict(self.geometry_auto),
+        return dict(fields=read_widget_state(self.fields), geometry_auto=dict(self.geometry_auto),
                     geometry_manual=sorted(self.geometry_manual),
                     pole_flipped=self.pole_flipped,
                     planet_choice_manual=self.planet_choice_manual)
@@ -372,25 +373,8 @@ class ConfigControls(QTabWidget):
         self._update_calculated_button()
         # Settings saved before Fourier weighting kept the old 50% default; with
         # it, the default is 100% and the weighting decides each frame's share.
-        legacy = 'fourier_weighting' not in state['fields']
-        for key, value in state['fields'].items():
-            edit = self.fields.get(key)
-            if edit is None or (legacy and key == 'stack_percent'):
-                continue
-            edit.blockSignals(True)
-            try:
-                if isinstance(edit, QComboBox):
-                    index = edit.findData(value)
-                    if index >= 0:
-                        edit.setCurrentIndex(index)
-                elif isinstance(edit, QCheckBox) and isinstance(value, bool):
-                    edit.setChecked(value)
-                elif isinstance(edit, QSpinBox) and type(value) is int:
-                    edit.setValue(value)
-                elif isinstance(edit, QLineEdit) and isinstance(value, str):
-                    edit.setText(value)
-            finally:
-                edit.blockSignals(False)
+        skip = ('stack_percent',) if 'fourier_weighting' not in state['fields'] else ()
+        restore_widget_state(self.fields, state['fields'], skip=skip)
         self._mode_changed()
         self._selection_mode_changed()
         self.fields['normalise_percent'].setEnabled(self.fields['normalise_brightness'].isChecked())
@@ -452,11 +436,6 @@ class ConfigControls(QTabWidget):
             values[key] = value
         if values['fourier_power'] is None:
             values['fourier_power'] = self.base.fourier_power
-        if values['geometry_mode'] != 'saturn':
-            for key in ('ring_inner_radius_px', 'ring_outer_radius_px', 'sun_lon_rad', 'sun_lat_rad',
-                        'moon_x', 'moon_y', 'moon_radius_px'):
-                values[key] = None
-            values.update(ring_transmission=.35, moon_vx_px_s=0., moon_vy_px_s=0.)
         return replace(self.base, **values)
 
     def wants_midpoint_epoch(self):
@@ -589,14 +568,11 @@ class ConfigControls(QTabWidget):
                 or estimate.get('saturn_geometry', {}).get('status') == 'estimated'):
             allowed.update(('ring_inner_radius_px', 'ring_outer_radius_px'))
         if allow_prefill:
-            for key in ('pole_pa_rad', 'surface_rate_rad_s', 'field_rate_rad_s', 'flattening',
-                        'ring_inner_radius_px', 'ring_outer_radius_px'):
-                old = self.geometry_auto.get(key)
-                if (old is not None and key not in estimate.get('suggestions', {})
-                        and key not in self.geometry_manual and self.fields[key].text() == old):
-                    value = getattr(defaults, key)
-                    self.fields[key].setText('' if value is None else str(math.degrees(value) if key in self.angular else value))
-                    del self.geometry_auto[key]
+            self._reset_auto_fields(
+                ('pole_pa_rad', 'surface_rate_rad_s', 'field_rate_rad_s', 'flattening',
+                 'ring_inner_radius_px', 'ring_outer_radius_px'),
+                defaults, skip=estimate.get('suggestions', {}),
+            )
         if allow_prefill and self.fields['rotation_planet'].currentData() is not None:
             self.calculated_geometry['surface_rate_rad_s'] = ''
         if allow_prefill and estimate.get('viewing_geometry', {}).get('origin') == 'jpl_horizons_geocentric':
@@ -611,7 +587,10 @@ class ConfigControls(QTabWidget):
                 continue
             new_text = format(math.degrees(value) if key in self.angular else value, '.10g')
             self.calculated_geometry[key] = new_text
-            if key in self.geometry_manual and not replace_manual:
+            if replace_manual:
+                applied.append(key)
+                continue
+            if key in self.geometry_manual:
                 continue
             edit = self.fields[key]
             text = edit.text()
@@ -621,7 +600,7 @@ class ConfigControls(QTabWidget):
                 continue
             if current is not None and key in self.angular:
                 current = math.radians(current)
-            if not replace_manual and text != self.geometry_auto.get(key) and current != getattr(defaults, key):
+            if text != self.geometry_auto.get(key) and current != getattr(defaults, key):
                 continue
             edit.setText(new_text)
             self.geometry_auto[key] = new_text

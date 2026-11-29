@@ -11,13 +11,17 @@ import numpy as np
 from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QLabel, QLineEdit, QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar,
+    QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QHBoxLayout,
+    QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar,
     QPushButton, QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from planetrecon.export import ExportCancelled, ExportConfig, export_result
 from planetrecon.ser_export import SERExportReport, export_filtered_ser, export_frame_mask
+from planetrecon.gui.common import (
+    PREPROCESSING_KEYS, compute_display_levels, confirm_save_path, dialog_directory,
+    run_app, widget_change_signal,
+)
 from planetrecon.gui.controls import ConfigControls
 from planetrecon.gui.preview import display_result_preview
 from planetrecon.gui.help import CACHE_VALIDATION_HELP
@@ -25,7 +29,7 @@ from planetrecon.gui.quality import QualityPlot
 from planetrecon.jobs import JobHandle, result_from_payload, start_stack_job
 from planetrecon.pipeline.stack_quality import describe as describe_stack_quality
 from planetrecon.reconstruction import ReconstructionConfig
-from planetrecon.runtime import apply_thread_limits, detected_thread_count
+from planetrecon.runtime import detected_thread_count
 
 
 # Capture sets (*.planetrecon-set) list several captures of one target, stacked as one.
@@ -66,37 +70,45 @@ def _draw_arrow(painter, points, colour, head, label, label_at_head=False):
 
 
 def _to_qimage(image, black=None, white=None, validity=None):
-    arr = np.asarray(image, dtype=np.float64)
-    valid = np.isfinite(arr)
-    if validity is not None:
-        mask = np.asarray(validity)
-        if mask.ndim == 2 and arr.ndim == 3:
-            mask = mask[..., None]
-        valid &= mask
-    finite = arr[valid]
-    if black is None:
-        black = float(np.percentile(finite, 1)) if finite.size else 0.
-    automatic_white = white is None
-    if automatic_white:
-        dtype = np.asarray(image).dtype
-        full_scale = float(np.iinfo(dtype).max) if np.issubdtype(dtype, np.integer) else float('inf')
-        white = min(1.43 * float(finite.max()), full_scale) if finite.size else 1.
+    raw = np.asarray(image)
+    is_int = raw.dtype.kind in 'ui'
+    arr = raw if is_int else np.asarray(raw, dtype=np.float64)
+    if is_int and validity is None:
+        valid = None
+    else:
+        valid = np.ones(arr.shape, dtype=bool) if is_int else np.isfinite(arr)
+        if validity is not None:
+            mask = np.asarray(validity, dtype=bool)
+            if mask.ndim == 2 and arr.ndim == 3:
+                mask = mask[..., None]
+            valid &= mask
+    if black is None or white is None:
+        finite = arr if valid is None else arr[valid]
+        if black is None:
+            black = float(np.percentile(finite, 1)) if finite.size else 0.
+        automatic_white = white is None
+        if automatic_white:
+            full_scale = float(np.iinfo(raw.dtype).max) if is_int else float('inf')
+            white = min(1.43 * float(finite.max()), full_scale) if finite.size else 1.
+    else:
+        automatic_white = False
     if white <= black:
-        if automatic_white:black = white - 1.
-        else:white = black + 1.
-    scaled = np.clip((np.where(valid, arr, black) - black) / (white - black), 0, 1)
-    rgb = np.repeat(scaled[..., None], 3, axis=2) if arr.ndim == 2 else scaled
-    rgb8 = (rgb * 255).astype(np.uint8)
-    supported = valid if arr.ndim == 2 else valid.all(axis=2)
-    # Magenta marks incomplete colour support; it never enters the science array.
-    rgb8[~supported] = [180, 40, 160]
-    rgb8 = np.ascontiguousarray(rgb8)
+        if automatic_white:
+            black = white - 1.
+        else:
+            white = black + 1.
+    scale = 255.0 / (white - black)
+    if valid is None:
+        u8 = np.clip((arr - black) * scale, 0.0, 255.0).astype(np.uint8)
+        rgb8 = np.repeat(u8[..., None], 3, axis=2) if u8.ndim == 2 else np.ascontiguousarray(u8)
+    else:
+        u8 = np.clip((np.where(valid, arr, black) - black) * scale, 0.0, 255.0).astype(np.uint8)
+        rgb8 = np.repeat(u8[..., None], 3, axis=2) if u8.ndim == 2 else np.ascontiguousarray(u8)
+        supported = valid if arr.ndim == 2 else valid.all(axis=2)
+        # Magenta marks incomplete colour support; it never enters the science array.
+        rgb8[~supported] = (180, 40, 160)
     h, w = rgb8.shape[:2]
-    return QImage(rgb8.data, w, h, 3*w, QImage.Format.Format_RGB888).copy()
-
-
-def _pixmap(image):
-    return QPixmap.fromImage(_to_qimage(image))
+    return QImage(rgb8.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
 
 
 def create_app(argv=None):
@@ -207,7 +219,11 @@ class MainWindow:
         self.export_worker = None
         self.closing = False
         self.cancel_started = None
-        self.last_seq = 0
+        self._input_received = False
+        self._base_cache = None
+        self._scaled_cache = None
+        self._moon_markers_cache = None
+        self._motion_cache = None
         self.auto_levels = True
         self.inspecting = False
         self.started = None
@@ -231,11 +247,6 @@ class MainWindow:
                     event.ignore()
                 else:
                     event.accept()
-
-            def resizeEvent(self, event):
-                super().resizeEvent(event)
-                if hasattr(owner, 'canvas'):
-                    owner._draw()
 
         self.window = OwnedWindow()
         self.redraw_timer = QTimer(self.window)
@@ -320,12 +331,8 @@ class MainWindow:
         self.controls.fields['stack_percent'].valueChanged.connect(self._refresh_preprocessing)
         self.controls.fields['frame_selection_mode'].currentIndexChanged.connect(self._refresh_preprocessing)
         self.controls.fields['transparency_compensation'].toggled.connect(self._transparency_changed)
-        for key in ('bayer_override', 'endian_override', 'endian_convention',
-                    'recover_complete_frames', 'reject_saturated', 'bias_path', 'dark_path',
-                    'flat_path', 'gain_e_per_adu', 'read_noise_e', 'saturate_adu'):
-            edit = self.controls.fields[key]
-            signal = edit.currentIndexChanged if isinstance(edit, QComboBox) else (edit.toggled if isinstance(edit, QCheckBox) else edit.textChanged)
-            signal.connect(self._preprocessing_settings_changed)
+        for key in PREPROCESSING_KEYS:
+            widget_change_signal(self.controls.fields[key]).connect(self._preprocessing_settings_changed)
         # Surface presets screen the whole frame: switching to or from one changes the cache's meaning.
         self.surface_target = self.controls.configuration_surface_target()
         self.controls.fields['rotation_planet'].currentIndexChanged.connect(self._surface_target_changed)
@@ -334,10 +341,7 @@ class MainWindow:
                     'pole_pa_rad', 'sub_obs_lat_rad', 'sub_obs_lon0_rad', 'surface_rate_rad_s', 'field_rate_rad_s',
                     'field_angle0_rad', 'reference_epoch_s', 'rotation_planet', 'reverse_rotation',
                     'ring_outer_radius_px'):
-            edit = self.controls.fields[key]
-            signal = (edit.currentIndexChanged if isinstance(edit, QComboBox) else
-                      edit.toggled if isinstance(edit, QCheckBox) else edit.textChanged)
-            signal.connect(lambda *_: self.redraw_timer.start())
+            widget_change_signal(self.controls.fields[key]).connect(lambda *_: self.redraw_timer.start())
         self.controls.setMinimumWidth(360)
         self.device = self.controls.fields['device']
         split.addWidget(self.controls)
@@ -541,10 +545,7 @@ class MainWindow:
                      self.save_black, self.save_white, self.save_gamma, self.save_coverage,
                      self.ser_quality_check, self.ser_min_quality, self.validate_cache,
                      self.quality_plot.absolute_control, self.quality_plot.log_control):
-            signal = (edit.currentIndexChanged if isinstance(edit, QComboBox) else
-                      edit.toggled if isinstance(edit, QCheckBox) else
-                      edit.textChanged if isinstance(edit, QLineEdit) else edit.valueChanged)
-            signal.connect(lambda *_: self.settings_timer.start())
+            widget_change_signal(edit).connect(lambda *_: self.settings_timer.start())
         self.ser_quality_check.toggled.connect(self._ser_export_buttons)
         self.ser_min_quality.textChanged.connect(self._ser_export_buttons)
         self._export_options()
@@ -561,7 +562,7 @@ class MainWindow:
         self.window.show()
 
     def _save_settings(self):
-        if self.settings_path is None:
+        if self.settings_path is None or self.batch_active:
             return
         from planetrecon.gui import settings
         try:
@@ -582,11 +583,7 @@ class MainWindow:
             self.error.setText(f'Could not save settings: {exc}')
 
     def _dialog_directory(self):
-        if self.last_directory and Path(self.last_directory).is_dir():
-            return self.last_directory
-        if self.path is not None and self.path.absolute().parent.is_dir():
-            return str(self.path.absolute().parent)
-        return str(Path.cwd())
+        return dialog_directory(self.last_directory, self.path)
 
     def _remember_directory(self, directory):
         self.last_directory = str(Path(directory).absolute())
@@ -665,6 +662,7 @@ class MainWindow:
             saved = sum(i.status == 'saved' for i in self.batch_items)
             failed = sum(i.status == 'failed' for i in self.batch_items)
             self.status.setText(f'Batch complete: {saved} saved, {failed} failed. See the queue for output paths and errors.')
+            self._save_settings()
             self._buttons()
             return
         # Each file starts from the user's chosen controls, without carrying
@@ -757,7 +755,9 @@ class MainWindow:
             self.input_max = None
             # Another capture: the previous stack is not this capture's result.
             self._forget_result()
+            self.view.blockSignals(True)
             self.view.setCurrentText('Input')
+            self.view.blockSignals(False)
             self._capture_ready()
             self._save_settings()
             self._draw()
@@ -808,16 +808,17 @@ class MainWindow:
             source = self.frame_source
             payload.update(source_metadata=source.metadata().as_dict(),
                            capture_timing=capture_timing(source, cadence_s=self.config.cadence_s))
-            self._set_input(payload)
+            self._set_input(payload, draw=False)
         except (OSError, ValueError, TypeError, IndexError, KeyError) as exc:
             self._stop_frame_preview()
             self.error.setText(f'Could not read the first frame of {self.path.name}: {exc}')
             self.status.setText('Capture selected. Click Preprocess to measure frame quality, or Stack to process.')
             return
+        self.view.blockSignals(True)
         self.view.setCurrentText('Input')
+        self.view.blockSignals(False)
         self.details.setPlainText(json.dumps(payload['source_metadata'], indent=2))
         self._fit_levels()
-        self._draw()
         self.status.setText('First frame loaded; browse any frame under Frame quality. Click Preprocess to '
                             'measure frame quality, or Stack to process.')
 
@@ -937,7 +938,7 @@ class MainWindow:
         self.inspecting = inspect_only or preprocess_only
         self.cancel_started = None
         self.started = time.monotonic()
-        self.last_seq = 0
+        self._input_received = False
         self.auto_levels = not self.inspecting
         self.error.clear()
         self.warnings.clear()
@@ -962,11 +963,9 @@ class MainWindow:
             self.cancel_started = time.monotonic()
             self.job.cancel_event.set()
             self.status.setText('Cancelling processing; last received result remains available.')
-            self._buttons()
-        else:
-            self._buttons()
+        self._buttons()
 
-    def _set_input(self, payload):
+    def _set_input(self, payload, *, draw=True):
         self.input_image = payload['input_image']
         self.input_stride = int(payload.get('input_stride', 1))
         meta = payload['source_metadata']
@@ -979,12 +978,7 @@ class MainWindow:
         if 'preprocessing_cache' in payload:
             self._set_preprocessing(payload['preprocessing_cache'], replace_manual=self._fresh_preprocessing(payload))
         self.input_max = payload.get('input_max')
-        samples = np.asarray(self.input_image)[np.isfinite(self.input_image)]
-        black = float(np.percentile(samples, 1)) if samples.size else 0.
-        maximum = payload.get('input_max', float(samples.max()) if samples.size else 1.)
-        bit_depth = meta.get('bit_depth', 32)
-        white = min(1.43 * maximum, (1 << bit_depth) - 1 if bit_depth <= 16 else float('inf'))
-        self.quality_levels = (black, max(black + 1., white))
+        self.quality_levels = compute_display_levels(self.input_image, meta, self.input_max)
         self._display_quality_frame(payload)
         timing = payload.get('capture_timing', meta.get('extras', {}).get('capture_timing', {}).get('value', {}))
         duration = (f"{timing['duration_s']:.6g} s ({timing.get('origin', 'measured')})"
@@ -995,10 +989,13 @@ class MainWindow:
                                   f"recorded exposure: {str(exposure) + ' s' if exposure is not None else 'unavailable'} · "
                                   f"input view: {payload['input_view']}")
         if self.inspecting:
+            self.view.blockSignals(True)
             self.view.setCurrentText('Input')
+            self.view.blockSignals(False)
             self.details.setPlainText(json.dumps(meta, indent=2))
-            self._fit_levels()
-        self._draw()
+            self._fit_levels(draw=draw)
+        elif draw:
+            self._draw()
 
     def _display_quality_frame(self, payload):
         self.quality_frame_image = payload['input_image']
@@ -1093,8 +1090,11 @@ class MainWindow:
         count = 0
         if ready:
             try:
-                mask = export_frame_mask(self.quality_plot.selection, self.quality_plot.percent,
-                    self.quality_plot.mode, self.ser_min_quality.text() if self.ser_quality_check.isChecked() else None)
+                if self.ser_quality_check.isChecked():
+                    mask = export_frame_mask(self.quality_plot.selection, self.quality_plot.percent,
+                        self.quality_plot.mode, self.ser_min_quality.text())
+                else:
+                    mask = self.quality_plot.selected
                 count = int(mask.sum())
                 self.ser_export_count.setText(f'Export: {count:,}/{len(mask):,} frames')
             except ValueError as exc:
@@ -1195,8 +1195,10 @@ class MainWindow:
         self.preview = display_result_preview(result)
         if self.auto_levels:
             self.auto_levels = False
+            self.view.blockSignals(True)
             self.view.setCurrentText('Result')
-            self._fit_levels()
+            self.view.blockSignals(False)
+            self._fit_levels(draw=False)
         source = result.provenance.get('source', {}).get('path', 'unknown source')
         epoch = result.reference_epoch if result.reference_epoch is not None else 'not specified'
         quality = stack_quality_text(result)
@@ -1234,15 +1236,11 @@ class MainWindow:
             elif elapsed > 2 and handle.process.is_alive():
                 handle.process.terminate()
         for event in handle.poll():
-            if event.job_id != handle.job_id or event.seq <= self.last_seq:
-                continue
-            self.last_seq = event.seq
             if event.kind == 'source':
+                self._input_received = True
                 self._set_input(event.payload)
             elif event.kind == 'preprocessing_cache':
                 self._set_preprocessing(event.payload)
-            elif event.kind == 'geometry_estimate' and self.cancel_started is None:
-                self.controls.prefill_geometry(event.payload, allow_prefill=not self.checkpoint_path.text().strip())
             elif event.kind == 'snapshot':
                 self._accept_result(event.payload)
                 handle.snapshot_request.set()
@@ -1267,7 +1265,11 @@ class MainWindow:
             if kind == 'completed':
                 self.cache_validation = event.payload.get('cache_validation')
                 if 'source_metadata' in event.payload:
-                    self._set_input(event.payload)
+                    if not self._input_received:
+                        self._set_input(event.payload)
+                    elif 'preprocessing_cache' in event.payload:
+                        self._set_preprocessing(event.payload['preprocessing_cache'],
+                                                replace_manual=self._fresh_preprocessing(event.payload))
                     ready = self.preprocessing_info.get('status') == 'ready'
                     self.status.setText(('Input preview and cached frame quality loaded. Choose settings, then Stack.'
                                          if self.preprocessing_info.get('verified') is False else
@@ -1337,12 +1339,12 @@ class MainWindow:
         if mode == 'Result':
             return self.preview.image, self.preview.validity
         if mode == 'Validity':
-            return self.preview.validity.astype(float), None
+            return self.preview.validity, None
         if mode == 'Coverage':
             return self.preview.coverage, None
         return self.preview.layer_coverage.get('globe' if mode == 'Globe coverage' else 'ring'), None
 
-    def _fit_levels(self):
+    def _fit_levels(self, *, draw=True):
         arr, mask = self._view_data()
         if arr is None:
             return
@@ -1350,13 +1352,14 @@ class MainWindow:
         if mask is not None:
             valid &= mask
         values = np.asarray(arr)[valid]
-        low = float(np.percentile(values, 1)) if values.size else 0.
         # The preview may omit the brightest pixel. Fit white against the full
         # scientific view, retaining common levels across RGB channels.
         mode = self.view.currentText()
         if mode in ('Coverage', 'Globe coverage', 'Ring coverage', 'Validity'):
             # Zero means no support. Uniform positive coverage stays visible.
             low = 0.
+        else:
+            low = float(np.percentile(values, 1)) if values.size else 0.
         source = self.input_metadata if mode == 'Input' else {}
         gain = 1.
         maximum = float(values.max()) if values.size else 0.
@@ -1398,49 +1401,86 @@ class MainWindow:
         self.white.setValue(float(high))
         self.black.blockSignals(False)
         self.white.blockSignals(False)
-        self._draw()
+        if draw:
+            self._draw()
 
     def _draw(self, *_args):
         if not hasattr(self, 'histogram'):
             return
+        mode = self.view.currentText()
         arr, mask = self._view_data()
         if arr is None:
             self.image_label.setText('This view is not available for the current source/result.')
             return
-        if arr.ndim == 3 and self.channel.currentIndex():
-            c = self.channel.currentIndex()-1
-            arr = arr[..., c]
-            mask = mask[..., c] if mask is not None and mask.ndim == 3 else mask
+        ch_idx = self.channel.currentIndex() if arr.ndim == 3 else 0
         lo, hi = self.black.value(), self.white.value()
-        q = _to_qimage(arr, lo, hi, mask)
-        pixmap = QPixmap.fromImage(q)
-        if self.zoom.currentText() == 'Fit':
+        base_key = (mode, id(arr), id(mask), ch_idx, lo, hi)
+        if self._base_cache is None or self._base_cache[0] != base_key:
+            view_arr = arr[..., ch_idx - 1] if ch_idx else arr
+            view_mask = mask[..., ch_idx - 1] if ch_idx and mask is not None and mask.ndim == 3 else mask
+            q = _to_qimage(view_arr, lo, hi, view_mask)
+            if view_arr.dtype.kind in 'ui' and view_mask is None:
+                valid_mean = 1.0
+                samples = view_arr
+            else:
+                valid = np.ones(view_arr.shape, dtype=bool) if view_arr.dtype.kind in 'ui' else np.isfinite(view_arr)
+                if view_mask is not None:
+                    valid &= view_mask
+                valid_mean = float(valid.mean())
+                samples = view_arr[valid]
+            hist_samples = samples.view(np.uint8) if samples.dtype == np.bool_ else samples
+            clipped = int(np.count_nonzero((hist_samples < lo) | (hist_samples > hi)))
+            bins = np.histogram(hist_samples, bins=16, range=(lo, hi if hi > lo else lo + 1))[0] if hist_samples.size else np.zeros(16)
+            heights = np.rint(bins / max(1, bins.max()) * 7).astype(int)
+            bars = ''.join('▁▂▃▄▅▆▇█'[n] for n in heights)
+            hist_line = (f'Preview histogram {bars} · valid {valid_mean:.1%} · '
+                         f'{clipped} display-clipped samples · magenta = missing support.\n'
+                         'Coverage shows accumulation weights, not calibrated uncertainty. Zoom refers to preview pixels.')
+            self._base_cache = (base_key, q, hist_line, arr, mask)
+            self._scaled_cache = None
+        _, q, hist_line, _, _ = self._base_cache
+        zoom_text = self.zoom.currentText()
+        if zoom_text == 'Fit':
             size = self.canvas.viewport().size()
-            pixmap = pixmap.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
+            scale_key = (base_key, 'Fit', size.width(), size.height())
         else:
-            scale = float(self.zoom.currentText().rstrip('%')) / 100
-            pixmap = pixmap.scaled(max(1, int(q.width()*scale)), max(1, int(q.height()*scale)))
-        motion = ' '.join(filter(None, [self._paint_motion(pixmap, arr.shape), self._paint_moons(pixmap, arr),
-                                        self._paint_region(pixmap, arr.shape)]))
+            scale = float(zoom_text.rstrip('%')) / 100
+            scale_key = (base_key, max(1, int(q.width() * scale)), max(1, int(q.height() * scale)))
+        if self._scaled_cache is None or self._scaled_cache[0] != scale_key:
+            scaled = QPixmap.fromImage(q)
+            if zoom_text == 'Fit':
+                scaled = scaled.scaled(size, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.FastTransformation)
+            else:
+                scaled = scaled.scaled(scale_key[1], scale_key[2])
+            self._scaled_cache = (scale_key, scaled)
+        base_pixmap = self._scaled_cache[1]
+        # Paint all active overlays onto a copy of the cached scaled pixmap with a single QPainter.
+        pixmap = base_pixmap.copy()
+        painter = None
+
+        def get_painter():
+            nonlocal painter
+            if painter is None:
+                painter = QPainter(pixmap)
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            return painter
+
+        notes = [
+            self._paint_motion(get_painter, pixmap, arr.shape),
+            self._paint_moons(get_painter, pixmap, arr),
+            self._paint_region(get_painter, pixmap, arr.shape),
+        ]
+        if painter is not None:
+            painter.end()
+        motion = ' '.join(filter(None, notes))
         self.image_label.setPixmap(pixmap)
         self.image_label.resize(pixmap.size())
-        valid = np.isfinite(arr)
-        if mask is not None:
-            valid &= mask
-        samples = arr[valid]
-        clipped = int(np.count_nonzero((samples < lo) | (samples > hi)))
-        bins = np.histogram(samples, bins=16, range=(lo, hi if hi > lo else lo+1))[0] if samples.size else np.zeros(16)
-        heights = np.rint(bins / max(1, bins.max()) * 7).astype(int)
-        bars = ''.join('▁▂▃▄▅▆▇█'[n] for n in heights)
         sampling = ('Nearest-neighbour Bayer display; scientific masks are unchanged.\n'
-                    if self.view.currentText() != 'Input' and self.preview is not None
+                    if mode != 'Input' and self.preview is not None
                     and 'display_sampling' in self.preview.provenance else '')
-        self.histogram.setText(sampling + f'Preview histogram {bars} · valid {valid.mean():.1%} · '
-            f'{clipped} display-clipped samples · magenta = missing support.\n'
-            'Coverage shows accumulation weights, not calibrated uncertainty. Zoom refers to preview pixels.'
-            + (f'\n{motion}' if motion else ''))
+        self.histogram.setText(sampling + hist_line + (f'\n{motion}' if motion else ''))
 
-    def _paint_motion(self, pixmap, shape):
+    def _paint_motion(self, get_painter, pixmap, shape):
         """Draw the predicted motion arrows on ``pixmap`` after preprocessing; returns a note."""
         if not self.motion_check.isChecked() or self.preprocessing_info.get('status') != 'ready':
             return ''
@@ -1454,23 +1494,31 @@ class MainWindow:
             if self.view.currentText() == 'Input' and self.applied_region is not None:
                 ox, oy, w, h = self.applied_region
                 extent = (h, w)
-            arrows, notes = predicted_motion(config, extent)
+            motion_key = (
+                extent, config.geometry_mode, config.field_center_x, config.field_center_y,
+                config.equatorial_radius_px, config.flattening, config.pole_pa_rad,
+                config.sub_obs_lat_rad, config.sub_obs_lon0_rad, config.surface_rate_rad_s,
+                config.field_rate_rad_s, config.field_angle0_rad, config.reference_epoch_s,
+                config.rotation_planet, config.reverse_rotation, config.ring_outer_radius_px,
+            )
+            if self._motion_cache is None or self._motion_cache[0] != motion_key:
+                self._motion_cache = (motion_key, predicted_motion(config, extent))
+            arrows, notes = self._motion_cache[1]
         except ValueError as exc:
             return f'Predicted motion unavailable: {exc}'
-        sx, sy = pixmap.width() / shape[1], pixmap.height() / shape[0]
-
-        def point(x, y):
-            # Detector pixel centres onto the strided preview, then the pixmap.
-            return QPointF(((x + ox - .5) / stride + .5) * sx, ((y + oy - .5) / stride + .5) * sy)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        head = max(8., .03 * min(pixmap.width(), pixmap.height()))
         colours = {'surface': (QColor(255, 176, 0), 'amber'), 'field': (QColor(0, 220, 255), 'cyan'),
                    'north': (QColor(110, 240, 110), 'green')}
-        for arrow in arrows:
-            _draw_arrow(painter, [point(x, y) for x, y in arrow.points], colours[arrow.kind][0], head, arrow.label,
-                        label_at_head=arrow.kind == 'north')
-        painter.end()
+        if arrows:
+            sx, sy = pixmap.width() / shape[1], pixmap.height() / shape[0]
+
+            def point(x, y):
+                # Detector pixel centres onto the strided preview, then the pixmap.
+                return QPointF(((x + ox - .5) / stride + .5) * sx, ((y + oy - .5) / stride + .5) * sy)
+            painter = get_painter()
+            head = max(8., .03 * min(pixmap.width(), pixmap.height()))
+            for arrow in arrows:
+                _draw_arrow(painter, [point(x, y) for x, y in arrow.points], colours[arrow.kind][0], head, arrow.label,
+                            label_at_head=arrow.kind == 'north')
         described = ', '.join(f'{a.label} ({colours[a.kind][1]})' for a in arrows if a.kind != 'north')
         north = ('North (green N) follows the pole position angle; Flip pole if it points the wrong way.'
                  if any(a.kind == 'north' for a in arrows) else '')
@@ -1547,7 +1595,7 @@ class MainWindow:
         stride = max(1, self.input_stride)
         return pixmap.width() / (shape[1] * stride), pixmap.height() / (shape[0] * stride)
 
-    def _paint_region(self, pixmap, shape):
+    def _paint_region(self, get_painter, pixmap, shape):
         if self.view.currentText() != 'Input' or self.input_image is None:
             return ''
         region = self.region_drag or self.applied_region
@@ -1557,7 +1605,9 @@ class MainWindow:
         sx, sy = pixmap.width() / (shape[1] * stride), pixmap.height() / (shape[0] * stride)
         x, y, w, h = region
         box = QRectF(x * sx, y * sy, w * sx, h * sy)
-        painter = QPainter(pixmap)
+        painter = get_painter()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         shade = QColor(0, 0, 0, 120)
         full = QRectF(0, 0, pixmap.width(), pixmap.height())
         for part in (QRectF(0, 0, full.width(), box.top()), QRectF(0, box.bottom(), full.width(), full.height() - box.bottom()),
@@ -1567,13 +1617,14 @@ class MainWindow:
                 painter.fillRect(part, shade)
         pen = QPen(QColor(255, 220, 0), 1.5, Qt.PenStyle.DashLine)
         painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.drawRect(box)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(QColor(255, 220, 0))
         for cx in (box.left(), box.right()):
             for cy in (box.top(), box.bottom()):
                 painter.drawRect(QRectF(cx - 3, cy - 3, 6, 6))
-        painter.end()
+        painter.restore()
         return f'Stacking region {w}×{h} at ({x}, {y}).'
 
     REGION_GRAB_PX = 7  # Screen pixels within which an edge or corner is grabbed.
@@ -1622,7 +1673,7 @@ class MainWindow:
             mode, edges = self._region_hit(pos, scale)
             self.region_grab = (mode, edges, point, self.applied_region)
             return True
-        grab = getattr(self, 'region_grab', None)
+        grab = self.region_grab
         if kind == QEvent.Type.MouseMove and grab is None:
             mode, edges = self._region_hit(pos, scale)
             cursor = (Qt.CursorShape.SizeAllCursor if mode == 'move' else
@@ -1658,8 +1709,9 @@ class MainWindow:
             y0, y1 = sorted((y0, y1))
         region = _snap_region(x0, y0, x1, y1, width, height)
         if kind == QEvent.Type.MouseMove:
-            self.region_drag = region
-            self._draw()
+            if region != self.region_drag:
+                self.region_drag = region
+                self._draw()
             return True
         self.region_grab = None
         self.region_drag = None
@@ -1670,27 +1722,27 @@ class MainWindow:
             self._set_region(region)
         return True
 
-    def _paint_moons(self, pixmap, arr):
+    def _paint_moons(self, get_painter, pixmap, arr):
         """Point to the moons the displayed stack found and stacked separately; returns a note."""
         if (not self.moons_check.isChecked() or self.view.currentText() == 'Input'
                 or self.preview is None):
             return ''
         from planetrecon.gui.moon_markers import moon_markers
         stride = self.preview.spatial_stride
-        markers, notes = moon_markers(self.preview.provenance, self.preview.image, stride)
+        if self._moon_markers_cache is None or self._moon_markers_cache[0] is not self.preview:
+            self._moon_markers_cache = (self.preview, moon_markers(self.preview.provenance, self.preview.image, stride))
+        markers, notes = self._moon_markers_cache[1]
         if markers:
             shape = arr.shape
             sx, sy = pixmap.width() / shape[1], pixmap.height() / shape[0]
 
             def point(x, y):
                 return QPointF(((x - .5) / stride + .5) * sx, ((y - .5) / stride + .5) * sy)
-            painter = QPainter(pixmap)
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter = get_painter()
             head = max(7., .022 * min(pixmap.width(), pixmap.height()))
             for marker in markers:
                 _draw_arrow(painter, [point(x, y) for x, y in marker.points], QColor(120, 255, 120), head,
                             marker.label)
-            painter.end()
         return ' '.join(notes)
 
     def _export_options(self):
@@ -1735,23 +1787,14 @@ class MainWindow:
         from planetrecon.gui.batch import result_output
         suggested = result_output(Path(self._dialog_directory()) / (
             (Path(source).stem + '-planetrecon' if source else 'result') + extension), self.last_result.provenance)
-        path, _ = QFileDialog.getSaveFileName(self.window, 'Save scientific result', str(suggested),
-                    'PNG (*.png)' if extension == '.png' else 'TIFF (*.tif *.tiff)',
-                    options=QFileDialog.Option.DontConfirmOverwrite)
-        if not path:
-            return
-        dest = Path(path)
-        self._remember_directory(dest.parent)
-        if not dest.suffix:
-            dest = dest.with_suffix(extension)
-        overwrite = False
-        if dest.exists() or dest.is_symlink():
-            overwrite = QMessageBox.question(self.window, 'Replace image?', f'Replace {dest}?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
-            if not overwrite:
-                return
-        self.save_result(dest, cfg, overwrite=overwrite)
+        chosen = confirm_save_path(
+            self.window, 'Save scientific result', suggested,
+            'PNG (*.png)' if extension == '.png' else 'TIFF (*.tif *.tiff)',
+            extension, 'Replace image?', remember_directory=self._remember_directory,
+        )
+        if chosen is not None:
+            dest, overwrite = chosen
+            self.save_result(dest, cfg, overwrite=overwrite)
 
     def save_result(self, path, config=ExportConfig(), *, overwrite=False):
         if self.last_result is None or self.export_worker is not None or self.closing:
@@ -1768,23 +1811,15 @@ class MainWindow:
     def _choose_ser_export(self):
         if not self.export_ser_btn.isEnabled():
             return
-        path, _ = QFileDialog.getSaveFileName(self.window, 'Export filtered SER',
-            str(Path(self._dialog_directory()) / (self.path.stem + '_filtered.ser')),
-            'SER capture (*.ser)', options=QFileDialog.Option.DontConfirmOverwrite)
-        if not path:
-            return
-        destination = Path(path)
-        if not destination.suffix:
-            destination = destination.with_suffix('.ser')
-        self._remember_directory(destination.parent)
-        overwrite = False
-        if destination.exists() or destination.is_symlink():
-            overwrite = QMessageBox.question(self.window, 'Replace SER?', f'Replace {destination}?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
-            if not overwrite:
-                return
-        self.save_filtered_ser(destination, overwrite=overwrite)
+        chosen = confirm_save_path(
+            self.window, 'Export filtered SER',
+            Path(self._dialog_directory()) / (self.path.stem + '_filtered.ser'),
+            'SER capture (*.ser)', '.ser', 'Replace SER?',
+            remember_directory=self._remember_directory,
+        )
+        if chosen is not None:
+            destination, overwrite = chosen
+            self.save_filtered_ser(destination, overwrite=overwrite)
 
     def save_filtered_ser(self, path, *, overwrite=False):
         self._ser_export_buttons()
@@ -1860,23 +1895,12 @@ class MainWindow:
     def _shutdown(self, *_args):
         self._stop_frame_preview()
         self.settings_timer.stop()
-        self._save_settings()
         self._stop_batch()
+        self._save_settings()
         self.run_stage = None
         self._finish_job()
         self._cancel_save()
 
 
 def main(argv=None):
-    apply_thread_limits()
-    args = list(sys.argv[1:] if argv is None else argv)
-    app = create_app(args)
-    win = MainWindow(Path(args[0]) if args else None)
-    app.aboutToQuit.connect(win._shutdown)
-    win.show()
-    code = app.exec()
-    # An external application quit also owns any remaining encoder thread.
-    win._shutdown()
-    if win.export_worker is not None:
-        win.export_worker.wait()
-    return code
+    return run_app(MainWindow, create_app, argv)

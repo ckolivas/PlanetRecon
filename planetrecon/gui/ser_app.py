@@ -22,17 +22,20 @@ from PySide6.QtWidgets import (
 
 from planetrecon.export import ExportCancelled
 from planetrecon.gui.app import SERExportWorker, _to_qimage, create_app
+from planetrecon.gui.common import (
+    PREPROCESSING_KEYS, compute_display_levels, confirm_save_path, dialog_directory,
+    read_widget_state, restore_widget_state, run_app, widget_change_signal,
+)
 from planetrecon.gui.help import CONTROL_HELP
 from planetrecon.gui.quality import QualityPlot
 from planetrecon.jobs import JobHandle, input_frame_preview, start_stack_job
+from planetrecon.pipeline.preprocess_cache import cache_path_for
 from planetrecon.reconstruction import ReconstructionConfig
-from planetrecon.runtime import apply_thread_limits, detected_thread_count
+from planetrecon.runtime import detected_thread_count
 from planetrecon.ser_export import quality_threshold
 
 # Settings that change the measured samples; the rest only select or schedule.
-INPUT_KEYS = ('bayer_override', 'endian_override', 'endian_convention', 'recover_complete_frames',
-              'reject_saturated', 'bias_path', 'dark_path', 'flat_path', 'gain_e_per_adu',
-              'read_noise_e', 'saturate_adu')
+INPUT_KEYS = PREPROCESSING_KEYS
 SELECTION_KEYS = ('selection_mode', 'stack_percent', 'minimum_quality')
 # Settings that rescore the cached measurements.
 RESCORE_KEYS = ('transparency_compensation',)
@@ -126,10 +129,7 @@ class SERControls(QScrollArea):
 
         for key, edit in self.fields.items():
             edit.setToolTip(HELP[key])
-            signal = (edit.currentIndexChanged if isinstance(edit, QComboBox) else
-                      edit.toggled if isinstance(edit, QCheckBox) else
-                      edit.valueChanged if isinstance(edit, QSpinBox) else edit.textChanged)
-            signal.connect(lambda *_, key=key: self._edited(key))
+            widget_change_signal(edit).connect(lambda *_, key=key: self._edited(key))
         self._selection_mode_changed()
 
     def _group(self, layout, title):
@@ -226,32 +226,12 @@ class SERControls(QScrollArea):
             frame_selection_mode='quality_range' if mode == 'absolute' else mode, **values)
 
     def settings_state(self):
-        state = {}
-        for key, edit in self.fields.items():
-            state[key] = edit.text() if isinstance(edit, QLineEdit) else self._value(key)
-        return state
+        return read_widget_state(self.fields)
 
     def restore_settings(self, state):
         if not isinstance(state, dict):
             raise ValueError('invalid saved controls')
-        for key, value in state.items():
-            edit = self.fields.get(key)
-            if edit is None:
-                continue
-            edit.blockSignals(True)
-            try:
-                if isinstance(edit, QComboBox):
-                    index = edit.findData(value)
-                    if index >= 0:
-                        edit.setCurrentIndex(index)
-                elif isinstance(edit, QCheckBox) and isinstance(value, bool):
-                    edit.setChecked(value)
-                elif isinstance(edit, QSpinBox) and type(value) is int:
-                    edit.setValue(value)
-                elif isinstance(edit, QLineEdit) and isinstance(value, str):
-                    edit.setText(value)
-            finally:
-                edit.blockSignals(False)
+        restore_widget_state(self.fields, state)
         self._selection_mode_changed()
 
 
@@ -302,6 +282,7 @@ class SERWindow:
         self.export_worker = None
         self.batch: Batch | None = None
         self.closing = False
+        self._input_received = False
         owner = self
 
         class OwnedWindow(QMainWindow):
@@ -429,6 +410,8 @@ class SERWindow:
     # Preferences
 
     def _save_settings(self):
+        if self.batch is not None:
+            return
         from planetrecon.gui import settings
         try:
             settings.save(self.settings_path, dict(
@@ -441,11 +424,7 @@ class SERWindow:
             self.error.setText(f'Could not save settings: {exc}')
 
     def _dialog_directory(self):
-        if self.last_directory and Path(self.last_directory).is_dir():
-            return self.last_directory
-        if self.path is not None and self.path.absolute().parent.is_dir():
-            return str(self.path.absolute().parent)
-        return str(Path.cwd())
+        return dialog_directory(self.last_directory, self.path)
 
     def _remember_directory(self, directory):
         self.last_directory = str(Path(directory).absolute())
@@ -496,7 +475,7 @@ class SERWindow:
         return True
 
     def _cache_exists(self):
-        return self.path.with_name(self.path.name + '.planetrecon-preprocess.npz').is_file()
+        return cache_path_for(self.path).is_file()
 
     def _load(self):
         """Load a cache beside the capture; measure only when there is none.
@@ -554,6 +533,7 @@ class SERWindow:
         if stage == 'preprocess' and self.batch is not None:
             self.batch.current.measured = True
         self.cancel_started = None
+        self._input_received = False
         self.started = time.monotonic()
         self.progress.setRange(0, 0)
         self.status.setText(f'Opening {self.path.name}')
@@ -592,6 +572,7 @@ class SERWindow:
                 handle.process.terminate()
         for event in handle.poll():
             if event.kind == 'source':
+                self._input_received = True
                 self._set_input(event.payload)
             elif event.kind == 'progress' and self.cancel_started is None:
                 self._progress(event.payload)
@@ -617,7 +598,8 @@ class SERWindow:
             if kind == 'completed':
                 payload = event.payload
                 self.cache_validation = payload.get('cache_validation')
-                self._set_input(payload)
+                if not self._input_received:
+                    self._set_input(payload)
                 info = payload['preprocessing_cache']
                 ready = info.get('status') == 'ready'
                 # Opening a capture never replaces a cache made with other settings.
@@ -672,14 +654,8 @@ class SERWindow:
 
     def _set_input(self, payload):
         meta = payload['source_metadata']
-        image = np.asarray(payload['input_image'])
-        samples = image[np.isfinite(image)]
-        black = float(np.percentile(samples, 1)) if samples.size else 0.
-        maximum = payload.get('input_max', float(samples.max()) if samples.size else 1.)
-        bit_depth = meta.get('bit_depth', 32)
-        white = min(1.43 * maximum, (1 << bit_depth) - 1 if bit_depth <= 16 else float('inf'))
         # One linear mapping for the whole capture keeps frames comparable.
-        self.levels = (black, max(black + 1., white))
+        self.levels = compute_display_levels(payload['input_image'], meta, payload.get('input_max'))
         self.quality_plot.set_frame_count(meta.get('n_frames', 0))
         try:
             frame = self._read_frame(payload.get('input_frame_index', 0))
@@ -777,23 +753,15 @@ class SERWindow:
     def _choose_export(self):
         if not self.export_btn.isEnabled():
             return
-        path, _ = QFileDialog.getSaveFileName(self.window, 'Export filtered SER',
-            str(Path(self._dialog_directory()) / (self.path.stem + '_filtered.ser')),
-            'SER capture (*.ser)', options=QFileDialog.Option.DontConfirmOverwrite)
-        if not path:
-            return
-        destination = Path(path)
-        if not destination.suffix:
-            destination = destination.with_suffix('.ser')
-        self._remember_directory(destination.parent)
-        overwrite = False
-        if destination.exists() or destination.is_symlink():
-            overwrite = QMessageBox.question(self.window, 'Replace SER?', f'Replace {destination}?',
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No) == QMessageBox.StandardButton.Yes
-            if not overwrite:
-                return
-        self.export_ser(destination, overwrite=overwrite)
+        chosen = confirm_save_path(
+            self.window, 'Export filtered SER',
+            Path(self._dialog_directory()) / (self.path.stem + '_filtered.ser'),
+            'SER capture (*.ser)', '.ser', 'Replace SER?',
+            remember_directory=self._remember_directory,
+        )
+        if chosen is not None:
+            destination, overwrite = chosen
+            self.export_ser(destination, overwrite=overwrite)
 
     def export_ser(self, path, *, overwrite=False):
         if self._busy() or not self._selected_count():
@@ -987,6 +955,7 @@ class SERWindow:
         self.batch_box.setTitle(summary)
         self.status.setText(summary + '. Double-click a capture in the batch list to open it.')
         self.error.clear()  # Each capture's failure is reported in the list.
+        self._save_settings()
         self._buttons()
 
     def _open_batch_item(self, row, _column=0):
@@ -995,28 +964,17 @@ class SERWindow:
 
     def _shutdown(self, *_):
         self.settings_timer.stop()
-        self._save_settings()
         if self.batch is not None:
             self.batch.cancelled = True
         self._finish_job()
         self._close_frame_source()
         self._cancel_export()
         self._batch_step()
+        self._save_settings()
 
 
 def main(argv=None):
-    apply_thread_limits()
-    args = list(sys.argv[1:] if argv is None else argv)
-    app = create_app(args)
-    win = SERWindow(Path(args[0]) if args else None)
-    app.aboutToQuit.connect(win._shutdown)
-    win.show()
-    code = app.exec()
-    # An external application quit also owns any remaining writer thread.
-    win._shutdown()
-    if win.export_worker is not None:
-        win.export_worker.wait()
-    return code
+    return run_app(SERWindow, create_app, argv)
 
 
 if __name__ == '__main__':

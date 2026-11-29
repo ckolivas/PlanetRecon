@@ -36,6 +36,8 @@ def display_result_preview(result, max_side=512):
         preview.image[take] = samples[take]
         preview.coverage[take] = weights[take]
         filled |= take
+        if filled.all():
+            break
     preview.validity = filled
     preview.provenance['display_sampling'] = 'nearest supported Bayer RGB within one pixel before reduction'
     return preview

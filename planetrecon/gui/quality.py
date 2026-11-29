@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPen
+from PySide6.QtGui import QColor, QImage, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QSlider, QSpinBox, QSplitter, QToolTip,
                                QVBoxLayout, QWidget)
 
@@ -33,6 +33,8 @@ class QualityPlot(QWidget):
         self.browsing_enabled = True
         self.frame_count = 0
         self._syncing = False
+        self._reasons_by_frame = {}
+        self._graph_version = 0
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(2)
@@ -59,7 +61,7 @@ class QualityPlot(QWidget):
                                            'cache made by this version.')
         self.brightness = None
         for control in (self.absolute_control, self.log_control, self.brightness_control):
-            control.toggled.connect(lambda *_: self.canvas.update())
+            control.toggled.connect(self._invalidate_graph)
             axes.addWidget(control)
         axes.addStretch(1)
         layout.addLayout(axes)
@@ -158,6 +160,10 @@ class QualityPlot(QWidget):
         self.frame_label.setText('First frame appears when the capture is loaded.')
         self.canvas.update()
 
+    def _invalidate_graph(self, *_):
+        self._graph_version += 1
+        self.canvas.update()
+
     def set_frame_preview(self, index, image):
         self.preview_index = index
         self._show_index(index)
@@ -165,14 +171,6 @@ class QualityPlot(QWidget):
         self.frame_image.update()
         self._frame_caption()
         self.canvas.update()
-
-    def loading_frame(self, index):
-        self.clear_preview()
-        self._show_index(index)
-        description = (self.frame_description(index).replace('\n', ' · ')
-                       if self.selection is not None and index < len(self.selected)
-                       else f'Frame {index + 1:,}')
-        self.frame_label.setText(f'{description} · Loading preview…')
 
     def set_browsing_enabled(self, enabled):
         self.browsing_enabled = enabled
@@ -196,13 +194,21 @@ class QualityPlot(QWidget):
             self.selection = None
             self.quality_order = np.zeros(0, dtype=int)
             self.quality_ranks = np.zeros(0, dtype=int)
+            self._reasons_by_frame = {}
             brightness = None if data is None else data.get('brightness')
             self.brightness = None if brightness is None else np.asarray(brightness, dtype=float)
             if data is not None:
                 scores = np.asarray(data['scores'], dtype=float)
                 accepted = np.asarray(data['accepted'], dtype=bool)
+                reasons_map = data.get('reasons', {})
+                by_frame = {}
+                for key, indices in reasons_map.items():
+                    label = key.replace('_', ' ')
+                    for idx in indices:
+                        by_frame.setdefault(int(idx), []).append(label)
+                self._reasons_by_frame = by_frame
                 self.selection = FrameSelection(accepted, scores[:, None],
-                                                {'rejected_indices_by_reason': data.get('reasons', {})})
+                                                {'rejected_indices_by_reason': reasons_map})
                 self.low, self.high = quality_range(self.selection)
                 self.normalized = np.full(scores.shape, np.nan)
                 finite = np.isfinite(scores)
@@ -257,13 +263,13 @@ class QualityPlot(QWidget):
         self.order_control.setEnabled(self.selection is not None)
         self.brightness_control.setEnabled(self.brightness is not None)
         self._frame_caption()
-        self.canvas.update()
+        self._invalidate_graph()
 
     def _set_order(self, *_):
         if self.selection is not None:
             self.order = (self.quality_order if self.order_control.currentIndex()
                           else np.arange(len(self.quality_order)))
-        self.canvas.update()
+        self._invalidate_graph()
 
     def axis_maximum(self):
         if self.absolute_control.isChecked() and self.selection is not None:
@@ -304,7 +310,7 @@ class QualityPlot(QWidget):
         rank, total = int(self.quality_ranks[index]), len(self.quality_ranks)
         ranking = f'Rank {rank:,}/{total:,} (top {100 * rank / total:.2f}% of all frames)'
         quality = f'{score:.6g} ({self.normalized[index]:.1f}% of range)' if np.isfinite(score) else 'unavailable'
-        reasons = [key.replace('_', ' ') for key, indices in self.data['reasons'].items() if index in indices]
+        reasons = self._reasons_by_frame.get(int(index), ())
         if not self.enabled:
             state = 'Screening disabled'
         elif not self.selection.accepted[index]:
@@ -324,6 +330,9 @@ class QualityCanvas(QWidget):
     def __init__(self, plot):
         super().__init__(plot)
         self.plot = plot
+        self._cache_key = None
+        self._cache_pixmap = None
+        self._cache_rect = None
         self.setMinimumHeight(160)
         self.setMouseTracking(True)
         self.setAccessibleName('Frame quality graph and exclusion mask')
@@ -333,16 +342,17 @@ class QualityCanvas(QWidget):
         gutter = max(48, max(self.fontMetrics().horizontalAdvance(f'{v:.3g}') for v in ticks) + 12)
         return QRectF(gutter, 22, max(1, self.width() - gutter - 18), max(1, self.height() - 66))
 
-    def paintEvent(self, event):
-        painter = QPainter(self)
+    def _render_static_graph(self, rect):
+        pixmap = QPixmap(self.size())
+        painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QColor('#17212b'))
-        rect = self.plot_rect()
+        painter.fillRect(pixmap.rect(), QColor('#17212b'))
         plot = self.plot
         painter.setPen(QColor('#cbd5df'))
         if plot.selection is None or not len(plot.order):
-            painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, 'No validated frame quality loaded')
-            return
+            painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignCenter, 'No validated frame quality loaded')
+            painter.end()
+            return pixmap
         painter.drawText(QRectF(8, 1, self.width()-16, 20), Qt.AlignmentFlag.AlignLeft,
                          plot.axis_title())
         for value in plot.axis_ticks():
@@ -374,14 +384,17 @@ class QualityCanvas(QWidget):
         lo = np.full((len(colors), columns), np.inf)
         hi = np.full((len(colors), columns), -np.inf)
         count = np.zeros((len(colors), columns))
+        present = np.zeros((len(colors), columns), dtype=bool)
+        present[states, xbins] = True
         for state in range(len(colors)):
             measured = (states == state) & np.isfinite(scores)
             np.minimum.at(lo[state], xbins[measured], scores[measured])
             np.maximum.at(hi[state], xbins[measured], scores[measured])
             np.add.at(count[state], xbins[measured], 1)
         pens = [QPen(QColor(color), 1.5) for color in colors]
+        col_scale = rect.width() / max(columns - 1, 1)
         for col in np.flatnonzero(count.sum(0)):
-            x = rect.left() + col * rect.width() / max(columns-1, 1)
+            x = rect.left() + col * col_scale
             for state in np.argsort(count[:, col], kind='stable'):
                 if not count[state, col]:
                     continue
@@ -389,13 +402,12 @@ class QualityCanvas(QWidget):
                 y1, y2 = (rect.bottom() - value * rect.height() for value in (lo[state, col], hi[state, col]))
                 painter.drawLine(QPointF(x, y1), QPointF(x, y2))
                 painter.drawPoint(QPointF(x, y1))
-        for state, color in enumerate(colors):
-            member = states == state
-            painter.setPen(QPen(QColor(color), 1.5))
-            for col in np.unique(xbins[member]):
-                x = rect.left() + col * rect.width() / max(columns-1, 1)
-                # Separate lanes keep overlapping mask classes visible.
-                y = rect.bottom() + 4 + state * 3
+        for state, pen in enumerate(pens):
+            painter.setPen(pen)
+            # Separate lanes keep overlapping mask classes visible.
+            y = rect.bottom() + 4 + state * 3
+            for col in np.flatnonzero(present[state]):
+                x = rect.left() + col * col_scale
                 painter.drawLine(QPointF(x, y), QPointF(x, y+2))
         if plot.brightness is not None and plot.brightness_control.isChecked():
             self._draw_brightness(painter, rect, plot.brightness[order], xbins, columns)
@@ -407,22 +419,39 @@ class QualityCanvas(QWidget):
             painter.drawLine(QPointF(rect.left(), y), QPointF(rect.right(), y))
             painter.drawText(QRectF(rect.right()-190, y-18, 185, 17), Qt.AlignmentFlag.AlignRight,
                              plot.cutoff_label)
-        if plot.preview_index is not None:
-            ranks = np.flatnonzero(order == plot.preview_index)
-            if len(ranks):
-                x = rect.left() + int(ranks[0]) / max(n-1, 1) * rect.width()
-                painter.setPen(QPen(QColor('#ffffff'), 1, Qt.PenStyle.DotLine))
-                painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()+12))
-                score = plot.quality_position(plot.selection.measurements[plot.preview_index, 0])
-                if np.isfinite(score):
-                    painter.setBrush(QColor('#ffffff'))
-                    painter.drawEllipse(QPointF(x, rect.bottom()-score*rect.height()), 3, 3)
         painter.setPen(QColor('#cbd5df'))
         bottom = QRectF(rect.left(), rect.bottom()+16, rect.width(), 20)
         painter.drawText(bottom, Qt.AlignmentFlag.AlignLeft, '1')
         painter.drawText(bottom, Qt.AlignmentFlag.AlignRight, f'{n:,}')
         painter.drawText(bottom, Qt.AlignmentFlag.AlignCenter,
                          'Quality rank (best first)' if plot.order_control.currentIndex() else 'Frame number (capture order)')
+        painter.end()
+        return pixmap
+
+    def paintEvent(self, event):
+        plot = self.plot
+        key = (self.width(), self.height(), plot._graph_version)
+        if key != self._cache_key or self._cache_pixmap is None:
+            rect = self.plot_rect()
+            self._cache_pixmap = self._render_static_graph(rect)
+            self._cache_rect = rect
+            self._cache_key = key
+        painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._cache_pixmap)
+        if plot.preview_index is not None and plot.selection is not None and len(plot.order):
+            n = len(plot.order)
+            idx = int(plot.preview_index)
+            if 0 <= idx < n:
+                rank = int(plot.quality_ranks[idx]) - 1 if plot.order_control.currentIndex() else idx
+                rect = self._cache_rect
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                x = rect.left() + rank / max(n - 1, 1) * rect.width()
+                painter.setPen(QPen(QColor('#ffffff'), 1, Qt.PenStyle.DotLine))
+                painter.drawLine(QPointF(x, rect.top()), QPointF(x, rect.bottom()+12))
+                score = plot.quality_position(plot.selection.measurements[idx, 0])
+                if np.isfinite(score):
+                    painter.setBrush(QColor('#ffffff'))
+                    painter.drawEllipse(QPointF(x, rect.bottom()-score*rect.height()), 3, 3)
 
     def _draw_brightness(self, painter, rect, values, xbins, columns):
         """Column means on a scale from zero to at least 125% of the median."""
