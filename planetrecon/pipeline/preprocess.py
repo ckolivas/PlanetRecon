@@ -315,8 +315,10 @@ def _screening_backend(source, config, calibration):
                 accelerator.close()
 
 
-def _measurement_batches(source, config, calibration, accelerator, execution, should_cancel, on_device):
-    """Keep source I/O on the owner; prefetch only one CUDA batch."""
+def _measurement_batches(source, config, calibration, accelerator, execution, should_cancel, on_device,
+                         hasher=None):
+    """Keep source I/O on the owner; prefetch only one CUDA batch. ``hasher`` (a capture_hash
+    FrameHasher) receives every frame as it is read, before anything measures it."""
     from concurrent.futures import ThreadPoolExecutor
     from contextlib import nullcontext
     bit_depth = None
@@ -344,6 +346,9 @@ def _measurement_batches(source, config, calibration, accelerator, execution, sh
         for indices, batch in source.iter_batches(config.batch_frames, should_cancel=should_cancel):
             if should_cancel is not None and should_cancel():
                 return
+            if hasher is not None:
+                for frame in batch:
+                    hasher.add(frame)
             if config.reject_saturated and bit_depth is None and any(np.isfinite(raw).all() for raw in batch):
                 bit_depth = source.metadata().bit_depth
             measure = partial(_measure_observation, color=source.color_mode(), bit_depth=bit_depth,
@@ -368,8 +373,12 @@ def _measurement_batches(source, config, calibration, accelerator, execution, sh
             yield resolve(pending)
 
 
-def screen_source(source, config, calibration=None, *, should_cancel=None, on_progress=None, on_device=None):
-    """Read serial bounded batches; measure independent frames in a bounded pool."""
+def screen_source(source, config, calibration=None, *, should_cancel=None, on_progress=None, on_device=None,
+                  hasher=None):
+    """Read serial bounded batches; measure independent frames in a bounded pool.
+
+    ``hasher`` hashes the frames in the same read, so preprocessing reads the capture once.
+    """
 
     n = source.n_frames()
     metrics = np.full((n, N_MEASUREMENTS), np.nan)
@@ -380,7 +389,8 @@ def screen_source(source, config, calibration=None, *, should_cancel=None, on_pr
     with _measurement_pool(source, config) as pool, _screening_backend(source, config, calibration) as (accelerator, execution):
         if on_device:
             on_device(dict(execution))
-        batches = _measurement_batches(source, config, calibration, accelerator, execution, should_cancel, on_device)
+        batches = _measurement_batches(source, config, calibration, accelerator, execution, should_cancel, on_device,
+                                       hasher)
         try:
             for indices, items, measure, used_cuda in batches:
                 if should_cancel is not None and should_cancel():

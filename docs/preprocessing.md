@@ -103,10 +103,11 @@ validation adds the file-metadata record and parallel verification data atomical
 subsequent sessions use fast metadata checks without recalculating quality or geometry. Measurements, selection digests
 and existing checkpoint identities are preserved. Read-only caches remain usable
 but cannot retain this upgrade. Newly preprocessed caches save the verification
-record immediately. Preprocess reads a SER, AVI or HDF5 capture twice: once to measure it
-and once to hash it for the cache, shown as *hashing the capture for its cache*. The file record
-taken before and after proves the capture unchanged in between. Other sources are also hashed
-before measuring. Cancellation leaves an existing cache intact and joins its workers.
+record immediately. Preprocess reads a SER, AVI or HDF5 capture once. Screening hashes each
+frame as it reads it (`capture_hash.FrameHasher`, on worker threads, giving the same digest as a
+separate check). The file record taken before and after proves the capture unchanged in between.
+Other sources are also hashed before measuring. Geometry estimation rereads only a sample of
+frames. Cancellation leaves an existing cache intact and joins its workers.
 
 The [Saturn validation replay](../results/real-data/parallel-cache-validation.json)
 checked all 27,689 frames. The old checksum scan took 7.3–7.8 seconds with the

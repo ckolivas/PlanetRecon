@@ -290,19 +290,20 @@ def test_desktop_stack_skips_validation_when_unticked(gui, tmp_path, monkeypatch
     assert settings.load(win.settings_path)[0]['validate_cache'] is False
 
 
-def test_preprocessing_a_file_hashes_it_once_with_progress(tmp_path, monkeypatch):
+def test_preprocessing_reads_a_file_capture_once(tmp_path, monkeypatch):
+    from planetrecon.pipeline.capture_hash import pixel_hash
     path, cfg = capture(tmp_path), config()
-    identity, calls, phases = cache.identity, [], []
-    def counted(*args, **kwargs):
-        calls.append(args[4] if len(args) > 4 else kwargs.get('on_progress'))
-        return identity(*args, **kwargs)
-    monkeypatch.setattr(cache, 'identity', counted)
-    progress = []
+    reads = []
+    read_raw = SERSource.read_raw
+    monkeypatch.setattr(SERSource, 'read_raw', lambda self, i: (reads.append(i), read_raw(self, i))[1])
     with SERSource(path) as source:
-        cache.preprocess_source(source, cfg, on_device=lambda report: phases.append(report.get('phase')),
-                                on_progress=lambda done, total: progress.append((done, total)))
-    assert len(calls) == 1 and calls[0] is not None
-    assert phases[-1] == 'hashing the capture for its cache' and progress[-1] == (34, 34)
+        selection = cache.preprocess_source(source, cfg, measure_geometry=False)
+    assert sorted(reads) == list(range(34))  # Screening's read is also the cache's hash.
+    with SERSource(path) as source:
+        assert selection.identity == cache.identity(source, cfg, cache.calibration_for(source, cfg))
+        assert selection.identity['pixels_sha256'] == pixel_hash(source, replace(cfg, threads=1))[0]
+    _, report = cache.load_cache(SERSource(path), cfg, force_full_validation=True)
+    assert report['status'] == 'ready'
     # The file record still refuses a capture changed while it is measured.
     screen = cache.screen_source
     def touching(*args, **kwargs):

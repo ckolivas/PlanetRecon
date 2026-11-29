@@ -36,6 +36,104 @@ def _hash_batch(frames, should_cancel):
     return bytes(hashes)
 
 
+class FrameHasher:
+    """The HASH_METHOD digest of frames fed in capture order, hashed on worker threads.
+
+    Lets a pass that already reads every frame (preprocessing) hash them as it goes, so
+    the capture is not read again. Frames are copied before queued hashing: the caller
+    may reuse or modify them after ``add``. Bounded by half of RAM (and the process
+    allowance), like ``pixel_hash``, which uses this class.
+    """
+
+    def __init__(self, total, config, should_cancel=None, on_progress=None, *, include_legacy=False):
+        self.total, self.config = int(total), config
+        self.should_cancel, self.on_progress = should_cancel, on_progress
+        self.root = hashlib.sha256(HASH_METHOD.encode() + b'\0' + struct.pack('<Q', self.total))
+        self.legacy = hashlib.sha256() if include_legacy else None
+        self.pending, self.frames, self.pool = deque(), [], None
+        self.added = self.done = self.reported = 0
+        self.stride = max(1, self.total // 100)
+        self.window = max(1, min(config.threads, self.total))
+        self.batch_frames = max(1, config.batch_frames)
+        if on_progress:
+            on_progress(0, self.total)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def _setup(self, frame_bytes):
+        # Keep all requested workers, reducing batch size before concurrency
+        # when a memory ceiling constrains queued work.
+        budget = (total_ram_bytes() or frame_bytes * self.window * 2) // 2
+        if self.config.max_ram_bytes is not None:
+            budget = min(budget, max(0, self.config.max_ram_bytes - virtual_bytes()) // 2)
+        capacity = max(1, budget // max(1, frame_bytes))
+        self.window = min(self.window, capacity)
+        self.batch_frames = max(1, min(self.batch_frames, (4 * 1024**2) // max(1, frame_bytes),
+                                       capacity // self.window))
+        if self.window > 1:
+            self.pool = ThreadPoolExecutor(max_workers=self.window, thread_name_prefix='planetrecon-hash')
+        else:
+            self.batch_frames = 1
+
+    def _report(self):
+        if self.on_progress and (self.done - self.reported >= self.stride or self.done == self.total):
+            self.on_progress(self.done, self.total)
+            self.reported = self.done
+
+    def _finish(self):
+        count, future = self.pending.popleft()
+        self.root.update(future.result())
+        self.done += count
+        _cancel(self.should_cancel)
+        self._report()
+
+    def add(self, frame):
+        """The next frame in capture order (as ``read_raw`` returns it)."""
+        _cancel(self.should_cancel)
+        if self.added >= self.total:
+            raise ValueError('more frames hashed than the capture holds')
+        frame = np.ascontiguousarray(frame)
+        if self.added == 0:
+            self._setup(frame.nbytes)
+        if self.pool is not None:
+            # Own worker input; serial hashing finishes before the caller continues.
+            frame = frame.copy()
+        if self.legacy is not None:
+            _update(self.legacy, frame)
+        self.frames.append(frame)
+        self.added += 1
+        if len(self.frames) == self.batch_frames or self.added == self.total:
+            frames, self.frames = self.frames, []
+            if self.pool is None:
+                self.root.update(_hash_batch(frames, self.should_cancel))
+                self.done += len(frames)
+                self._report()
+            else:
+                self.pending.append((len(frames), self.pool.submit(_hash_batch, frames, self.should_cancel)))
+            if len(self.pending) >= self.window:
+                self._finish()
+
+    def hexdigest(self):
+        if self.added != self.total:
+            raise ValueError(f'capture hash incomplete: {self.added} of {self.total} frames')
+        while self.pending:
+            self._finish()
+        _cancel(self.should_cancel)
+        return self.root.hexdigest()
+
+    def close(self):
+        for _, future in self.pending:
+            future.cancel()
+        self.pending.clear()
+        if self.pool is not None:
+            self.pool.shutdown(wait=True, cancel_futures=True)
+            self.pool = None
+
+
 def pixel_hash(source, config, should_cancel=None, on_progress=None, *,
                method=HASH_METHOD, include_legacy=False):
     """Return (pixel digest, optional legacy digest), independent of concurrency.
@@ -47,13 +145,12 @@ def pixel_hash(source, config, should_cancel=None, on_progress=None, *,
     if method not in (HASH_METHOD, LEGACY_HASH_METHOD):
         raise ValueError(f'unknown capture checksum method: {method}')
     total = source.n_frames()
-    stride = max(1, total // 100)
-    done = reported = 0
-    if on_progress:
-        on_progress(0, total)
-    _cancel(should_cancel)
-    legacy = hashlib.sha256() if include_legacy or method == LEGACY_HASH_METHOD else None
     if method == LEGACY_HASH_METHOD:
+        stride = max(1, total // 100)
+        if on_progress:
+            on_progress(0, total)
+        _cancel(should_cancel)
+        legacy = hashlib.sha256()
         for i in range(total):
             _cancel(should_cancel)
             _update(legacy, np.ascontiguousarray(source.read_raw(i)))
@@ -61,69 +158,9 @@ def pixel_hash(source, config, should_cancel=None, on_progress=None, *,
                 on_progress(i + 1, total)
         _cancel(should_cancel)
         return legacy.hexdigest(), legacy.hexdigest()
-
-    root = hashlib.sha256(HASH_METHOD.encode() + b'\0' + struct.pack('<Q', total))
-    pending = deque()
-    pool = None
-    workers = max(1, min(config.threads, total))
-    batch_frames = max(1, config.batch_frames)
-    window = workers
-
-    def finish(entry):
-        nonlocal done, reported
-        count, future = entry
-        root.update(future.result())
-        done += count
-        _cancel(should_cancel)
-        if on_progress and (done - reported >= stride or done == total):
-            on_progress(done, total)
-            reported = done
-
-    try:
-        frames = []
+    _cancel(should_cancel)
+    with FrameHasher(total, config, should_cancel, on_progress, include_legacy=include_legacy) as hasher:
         for i in range(total):
-            _cancel(should_cancel)
-            frame = np.ascontiguousarray(source.read_raw(i))
-            if i == 0:
-                frame_bytes = frame.nbytes
-                # Keep all requested workers, reducing batch size before
-                # concurrency when a memory ceiling constrains queued work.
-                budget = (total_ram_bytes() or frame_bytes * workers * 2) // 2
-                if config.max_ram_bytes is not None:
-                    budget = min(budget, max(0, config.max_ram_bytes - virtual_bytes()) // 2)
-                capacity = max(1, budget // max(1, frame_bytes))
-                window = min(workers, capacity)
-                batch_frames = max(1, min(batch_frames, (4 * 1024**2) // max(1, frame_bytes),
-                                          capacity // window))
-                if window > 1:
-                    pool = ThreadPoolExecutor(max_workers=window, thread_name_prefix='planetrecon-hash')
-                else:
-                    batch_frames = 1
-            if pool is not None:
-                # A custom adapter may reuse its read buffer. Own worker input;
-                # serial hashing finishes before the next read and needs no copy.
-                frame = frame.copy()
-            if legacy is not None:
-                _update(legacy, frame)
-            frames.append(frame)
-            if len(frames) == batch_frames or i + 1 == total:
-                if pool is None:
-                    root.update(_hash_batch(frames, should_cancel))
-                    done += len(frames)
-                    if on_progress and (done - reported >= stride or done == total):
-                        on_progress(done, total)
-                        reported = done
-                else:
-                    pending.append((len(frames), pool.submit(_hash_batch, frames, should_cancel)))
-                frames = []
-                if len(pending) >= window:
-                    finish(pending.popleft())
-        while pending:
-            finish(pending.popleft())
-        _cancel(should_cancel)
-    finally:
-        for _, future in pending:
-            future.cancel()
-        if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
-    return root.hexdigest(), None if legacy is None else legacy.hexdigest()
+            hasher.add(source.read_raw(i))
+        digest = hasher.hexdigest()
+    return digest, None if hasher.legacy is None else hasher.legacy.hexdigest()

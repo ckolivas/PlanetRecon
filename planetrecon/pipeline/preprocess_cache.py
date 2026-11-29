@@ -15,7 +15,7 @@ from planetrecon.pipeline.preprocess import (N_MEASUREMENTS, FrameSelection, rel
                                              quality_range_counts, transparency_compensated)
 from planetrecon.pipeline.provenance import capture_provenance
 from planetrecon.reconstruction import ReconstructionConfig
-from planetrecon.pipeline.capture_hash import HASH_METHOD, LEGACY_HASH_METHOD, pixel_hash
+from planetrecon.pipeline.capture_hash import HASH_METHOD, LEGACY_HASH_METHOD, FrameHasher, pixel_hash
 
 SCHEMA = 'planetrecon-preprocessing-1'
 GEOMETRY_KEYS = ('cadence_s', 'exposure_s', 'field_angle0_rad', 'field_rate_rad_s',
@@ -105,14 +105,20 @@ def calibration_for(source, config, calibration=None):
 
 
 def identity(source, config, calibration, should_cancel=None, on_progress=None, *,
-             hash_method=HASH_METHOD, legacy_identity=None):
+             hash_method=HASH_METHOD, legacy_identity=None, pixels=None):
+    """``pixels``: a HASH_METHOD digest already computed in another read (a FrameHasher)."""
     if hasattr(source, 'member_ranges'):
         from planetrecon.pipeline.capture_set_cache import set_identity
         return set_identity(source, config, calibration, should_cancel, on_progress)
     # Hash observed pixels, not just file timestamps or a few samples. This also
     # distinguishes crops/indexed sources backed by the very same capture file.
-    pixels, legacy = pixel_hash(source, config, should_cancel, on_progress,
-                                method=hash_method, include_legacy=legacy_identity is not None)
+    if pixels is not None:
+        if hash_method != HASH_METHOD or legacy_identity is not None:
+            raise ValueError('a precomputed pixel digest uses the current hash method only')
+        legacy = None
+    else:
+        pixels, legacy = pixel_hash(source, config, should_cancel, on_progress,
+                                    method=hash_method, include_legacy=legacy_identity is not None)
     times = source.timestamps()
     time_hash = None if times is None else hashlib.sha256(np.ascontiguousarray(times).tobytes()).hexdigest()
     result = {'schema': SCHEMA, 'pixels_sha256': pixels,
@@ -498,14 +504,16 @@ def preprocess_source(source, config, *, calibration=None, cache_path=None,
         key = _validation_key(source, config, calibration)
         if source.metadata().units == 'e-' and calibration and calibration.gain_e_per_adu is not None:
             raise ValueError('gain calibration cannot be applied to observations already in electrons')
-        # A file's record (device, inode, size, times) before and after proves it unchanged
-        # while it is measured, so its pixels are read once more only to hash them for the cache.
-        # Other sources have no such record and are hashed before as well.
+        # One read: screening hashes every frame as it measures it. A file's record (device,
+        # inode, size, times) before and after proves it unchanged meanwhile; other sources
+        # have no such record and are hashed before as well.
         before = None if key is not None else identity(source, config, calibration, should_cancel)
-        selection = screen_source(source, config, calibration, should_cancel=should_cancel,
-                                  on_progress=on_progress, on_device=on_device)
-        if selection.cancelled:
-            raise InterruptedError('preprocessing cancelled')
+        with FrameHasher(source.n_frames(), config, should_cancel) as hasher:
+            selection = screen_source(source, config, calibration, should_cancel=should_cancel,
+                                      on_progress=on_progress, on_device=on_device, hasher=hasher)
+            if selection.cancelled:
+                raise InterruptedError('preprocessing cancelled')
+            pixels = hasher.hexdigest()
         from planetrecon.geometry.pose import capture_timing
         selection.summary['timing'] = capture_timing(source, cadence_s=config.cadence_s)
         if measure_geometry:
@@ -517,10 +525,7 @@ def preprocess_source(source, config, *, calibration=None, cache_path=None,
         else:
             selection.summary['geometry_estimate'] = {'suggestions': {}, 'applicable': False, 'status': 'not_measured',
                 'notes': ['Geometry was not measured; run Preprocess to estimate it. Quality/shape exclusions remain valid.']}
-        if on_device:
-            on_device({'backend': 'cpu', 'reason': 'SHA-256 of every frame, recorded in the cache',
-                       'phase': 'hashing the capture for its cache'})
-        selection.identity = identity(source, config, calibration, should_cancel, on_progress)
+        selection.identity = identity(source, config, calibration, pixels=pixels)
         if before is not None and selection.identity != before:
             raise ValueError('capture changed during preprocessing; no cache was saved')
         if key != _validation_key(source, config, calibration):
