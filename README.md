@@ -7,7 +7,7 @@ with motion models for rotating planets (field rotation, globe surface rotation,
 and Saturn's globe and rings), on CPU or CUDA.
 
 The [status matrix](docs/status.md) lists implemented features and remaining
-qualification work; the [development plan](docs/development-plan.md) lists what comes next.
+qualification work. Development proceeds as needs arise, without a fixed plan.
 
 ## Application overview
 

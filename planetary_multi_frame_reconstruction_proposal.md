@@ -2,7 +2,7 @@
 ## Evidence review and implementation roadmap — revision R10
 
 **Current status:** Desktop baseline implemented; scientific qualification incomplete.
-See the [current status matrix](docs/status.md) and [updated development order](docs/development-plan.md).
+See the [current status matrix](docs/status.md). This roadmap is historical; development now proceeds as needs arise.
 The sections below retain historical contracts and dated implementation evidence.
 
 **Revision:** R10 — 2026-09-05

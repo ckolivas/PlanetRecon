@@ -67,4 +67,3 @@ Mars files contain duplicate timestamps; valid motion timing remains unresolved
 for those captures. Camera/night independence and true mono Mars are still missing.
 All 64 sampled equal-timestamp pairs per affected capture had different raw
 pixels; those bounded checks neither recover cadence nor justify frame deletion.
-Remaining sequence: [development plan](development-plan.md).
