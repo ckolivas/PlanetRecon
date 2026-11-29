@@ -154,6 +154,8 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--device", choices=("cpu", "auto", "gpu"), default="auto")
     st.add_argument("--batch", type=int, default=32)
     st.add_argument('--preprocessing-cache', type=Path, help='read a specific preprocessing cache (default: beside capture)')
+    st.add_argument('--no-cache-validation', action='store_true',
+                    help='trust a preprocessing cache whose header, frame count, timestamps and calibration match, without reading the whole capture to hash its pixels when its file record (size, times) changed; the result records the cache as unverified')
     st.add_argument('--no-frame-preselection', action='store_true',
                     help='ignore cached quality/shape decisions for this run')
     st.add_argument('--stack-percent', type=int, default=100,
@@ -246,6 +248,8 @@ def main(argv: list[str] | None = None) -> int:
     pp = sub.add_parser('preprocess', help='independently measure quality/shape/geometry and cache the results')
     pp.add_argument('--path', type=Path, required=True)
     pp.add_argument('--cache', type=Path, help='cache output (default: capture filename plus .planetrecon-preprocess.npz)')
+    pp.add_argument('--no-cache-validation', action='store_true',
+                    help="capture sets: trust each capture's own preprocessing cache without hashing its pixels")
     pp.add_argument('--config', type=Path, help='optional ReconstructionConfig JSON for calibration and geometry settings')
     pp.add_argument('--device', choices=['auto', 'cpu', 'gpu'], help='measurement backend (default: auto, or configured device)')
     pp.add_argument('--bayer', choices=['mono', 'RGGB', 'BGGR', 'GRBG', 'GBRG'])
@@ -440,7 +444,8 @@ def main(argv: list[str] | None = None) -> int:
         with open_source(args.path, bayer_override=cfg.bayer_override, crop=cfg.crop, region=cfg.region,
                          endian_override=cfg.endian_override, endian_convention=cfg.endian_convention,
                          recover_complete_frames=cfg.recover_complete_frames) as source:
-            selected = preprocess_source(source, cfg, cache_path=args.cache)
+            selected = preprocess_source(source, cfg, cache_path=args.cache,
+                                         verify_cache=not args.no_cache_validation)
             print(json.dumps(cache_report(selected, args.cache or default_cache_path(source)), indent=2))
         return 0
     if args.cmd == "stack":
@@ -523,7 +528,7 @@ def main(argv: list[str] | None = None) -> int:
                 (lambda snapshot, info: save_snapshot(args.checkpoint, snapshot)
                  if snapshot.stage not in ('preprocessing', 'cache_ready') else None) if args.checkpoint else None),
                 resume_from=args.resume, state_checkpoint=args.state_checkpoint,
-                preprocessing_cache=args.preprocessing_cache)
+                preprocessing_cache=args.preprocessing_cache, verify_cache=not args.no_cache_validation)
         npz = args.out / "stack.npz"
         save_snapshot(npz, result)
         if export_config:

@@ -145,7 +145,7 @@ def load_set_cache(source, config, calibration=None, *, path=None, should_cancel
 
 
 def preprocess_set(source, config, *, calibration=None, cache_path=None, should_cancel=None, on_progress=None,
-                   validation=None, on_device=None, measure_geometry=True):
+                   validation=None, on_device=None, measure_geometry=True, verify_cache=True):
     """Each member's cache (reused when it matches, measured and saved otherwise), merged, with set geometry."""
     from planetrecon.geometry.discovery import discover_geometry
     from planetrecon.geometry.pose import capture_timing
@@ -163,10 +163,11 @@ def preprocess_set(source, config, *, calibration=None, cache_path=None, should_
         progress = None if on_progress is None else (lambda a, b, d=done: on_progress(d + a, total))
         label = f'{source.member_names()[k]} ({k + 1}/{len(source.members)})'
         if on_device:
-            # Reusing a capture's own cache; a full read checks it when its file record is out of date.
+            # Reusing a capture's own cache; a full read checks it when its file record is out of
+            # date, unless cache validation is off.
             on_device({'backend': 'cpu', 'phase': f'checking the cached preprocessing of {label}'})
         chosen, report = load_cache(member, member_cfg, calibration, should_cancel=should_cancel,
-                                    on_progress=progress)
+                                    on_progress=progress, verify=verify_cache)
         if report['status'] != 'ready':
             if on_device:
                 on_device({'backend': 'cpu', 'phase': f'quality and shape of {label}'})

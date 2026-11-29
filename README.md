@@ -431,6 +431,9 @@ display. Opening never runs the full pixel check: a cache whose file-metadata
 record no longer matches is shown as loaded but not validated, and **Stack**
 (or SER export) validates it before use. Within the desktop session, Stack reuses
 a validation while the capture, interpretation, calibration and cache remain unchanged.
+Untick **Validate preprocessing cache** to skip that pixel check too: such a cache is
+trusted on its header, timestamps and calibration, and results record it as unverified
+(see [preprocessing](docs/preprocessing.md)).
 
 Selecting several captures of one target in **Open capture** opens them as a
 **capture set** (`*.planetrecon-set`, also `python3 -m planetrecon capture-set`):

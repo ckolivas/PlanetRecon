@@ -20,6 +20,7 @@ from planetrecon.export import ExportCancelled, ExportConfig, export_result
 from planetrecon.ser_export import SERExportReport, export_filtered_ser, export_frame_mask
 from planetrecon.gui.controls import ConfigControls
 from planetrecon.gui.preview import display_result_preview
+from planetrecon.gui.help import CACHE_VALIDATION_HELP
 from planetrecon.gui.quality import QualityPlot
 from planetrecon.jobs import JobHandle, result_from_payload, start_stack_job
 from planetrecon.pipeline.stack_quality import describe as describe_stack_quality
@@ -133,8 +134,10 @@ class SERExportWorker(QThread):
     outcome = Signal(object, object)
     progress = Signal(str, int, int)
 
-    def __init__(self, source, path, config, cache_path, digest, validation, overwrite, minimum_quality=None):
+    def __init__(self, source, path, config, cache_path, digest, validation, overwrite, minimum_quality=None,
+                 verify_cache=True):
         super().__init__()
+        self.verify_cache = verify_cache
         self.source, self.path, self.config = source, path, config
         self.cache_path, self.digest = cache_path, digest
         self.validation, self.overwrite = validation, overwrite
@@ -148,7 +151,8 @@ class SERExportWorker(QThread):
             report = export_filtered_ser(self.source, self.path, self.config,
                 cache_path=self.cache_path, expected_digest=self.digest, validation=validation,
                 overwrite=self.overwrite, should_cancel=self.cancel_event.is_set,
-                on_progress=self.progress.emit, minimum_quality=self.minimum_quality)
+                on_progress=self.progress.emit, minimum_quality=self.minimum_quality,
+                verify_cache=self.verify_cache)
             self.outcome.emit(report, None)
         except Exception as exc:
             self.outcome.emit(None, exc)
@@ -256,6 +260,9 @@ class MainWindow:
                         (self.stack_btn, self._stack), (self.cancel_btn, self._cancel)):
             b.clicked.connect(slot)
             buttons.addWidget(b)
+        self.validate_cache = QCheckBox('Validate preprocessing cache')
+        self.validate_cache.setChecked(True)
+        buttons.addWidget(self.validate_cache)
         buttons.addStretch()
         layout.addLayout(buttons)
         checkpoint_row = QHBoxLayout()
@@ -465,6 +472,7 @@ class MainWindow:
             self.cancel_btn: 'Request cancellation of processing. The last received result remains available for viewing and saving.',
             self.checkpoint_btn: 'Choose the NPZ file used to save accumulator progress after each batch. To resume, choose an existing file and enable Resume.',
             self.checkpoint_path: 'Optional accumulator checkpoint path. Progress is saved here during processing; leave blank to disable checkpoints.',
+            self.validate_cache: CACHE_VALIDATION_HELP,
             self.resume_check: 'Continue from the selected accumulator checkpoint. The capture and processing settings must match the saved run.',
             self.view: 'Choose the reconstructed result, input preview, accumulation weights, validity mask or Saturn layer coverage.',
             self.channel: 'Display all colour channels together, or inspect only red, green or blue. This does not change the exported channels.',
@@ -500,6 +508,8 @@ class MainWindow:
                         self.ser_min_quality.setText(ser_settings['minimum_quality'])
                     if isinstance(ser_settings.get('use_quality'), bool):
                         self.ser_quality_check.setChecked(ser_settings['use_quality'])
+                if isinstance(saved.get('validate_cache'), bool):
+                    self.validate_cache.setChecked(saved['validate_cache'])
                 last_path = saved.get('capture')
                 # Restore preferences, but only open a capture explicitly chosen
                 # by the user (or supplied as a launch argument).
@@ -529,7 +539,7 @@ class MainWindow:
         self.settings_timer.timeout.connect(self._save_settings)
         for edit in (*self.controls.fields.values(), self.encoding, self.zoom, self.channel,
                      self.save_black, self.save_white, self.save_gamma, self.save_coverage,
-                     self.ser_quality_check, self.ser_min_quality,
+                     self.ser_quality_check, self.ser_min_quality, self.validate_cache,
                      self.quality_plot.absolute_control, self.quality_plot.log_control):
             signal = (edit.currentIndexChanged if isinstance(edit, QComboBox) else
                       edit.toggled if isinstance(edit, QCheckBox) else
@@ -561,6 +571,7 @@ class MainWindow:
                                   log=self.quality_plot.log_control.isChecked()),
                 ser_export=dict(use_quality=self.ser_quality_check.isChecked(),
                                 minimum_quality=self.ser_min_quality.text()),
+                validate_cache=self.validate_cache.isChecked(),
                 capture=str(self.path) if self.path else None,
                 last_directory=self.last_directory,
                 encoding=self.encoding.currentText(), zoom=self.zoom.currentText(),
@@ -590,7 +601,7 @@ class MainWindow:
         self.preprocess_btn.setEnabled(not busy and self.path is not None and not self.closing)
         self.stack_btn.setEnabled(not busy and self.path is not None and not self.closing)
         self.controls.setEnabled(not busy and not self.closing)
-        for control in (self.checkpoint_path, self.checkpoint_btn, self.resume_check):
+        for control in (self.checkpoint_path, self.checkpoint_btn, self.resume_check, self.validate_cache):
             control.setEnabled(not busy and not self.closing)
         self.cancel_btn.setEnabled(processing and self.cancel_started is None)
         self.save_btn.setEnabled(self.last_result is not None and self.export_worker is None and not self.closing
@@ -870,9 +881,12 @@ class MainWindow:
             self.run_stage = 'stack'
         self._start(inspect_only=False, preprocess_only=self.run_stage == 'preprocess')
 
-    def _start(self, inspect_only, preprocess_only=False, verify_cache=True):
+    def _start(self, inspect_only, preprocess_only=False, verify_cache=None):
+        """verify_cache None follows Validate preprocessing cache; opening a capture passes False."""
         if self.job is not None or self.path is None or self.closing:
             return
+        if verify_cache is None:
+            verify_cache = self.validate_cache.isChecked()
         self._stop_frame_preview()
         try:
             if not self.resume_check.isChecked():
@@ -900,14 +914,15 @@ class MainWindow:
                         checkpoint_options['resume_from'] = Path(path)
             if preprocess_only:
                 handle = start_stack_job(self.path, cfg, preprocess_only=True,
-                    cache_validation=self.cache_validation,
+                    cache_validation=self.cache_validation, verify_cache=verify_cache,
                     auto_output_epoch=not self.checkpoint_path.text().strip())
             else:
                 handle = (start_stack_job(self.path, cfg, inspect_only=True,
                     cache_validation=self.cache_validation, verify_cache=verify_cache,
                     auto_output_epoch=not self.checkpoint_path.text().strip() and self.controls.wants_midpoint_epoch()) if inspect_only
                           else start_stack_job(self.path, cfg, emit_previews=False,
-                              cache_validation=self.cache_validation, **checkpoint_options))
+                              cache_validation=self.cache_validation, verify_cache=verify_cache,
+                              **checkpoint_options))
         except (ValueError, TypeError, OSError) as exc:
             self.error.setText(str(exc))
             self.run_stage = None
@@ -1033,7 +1048,9 @@ class MainWindow:
             info, self.controls.fields['stack_percent'].value(),
             self.controls.fields['frame_selection_mode'].currentData(), True)
         if info.get('status') == 'ready':
-            usage = ('Will validate and use cache' if info.get('verified') is False else 'Will use cache')
+            usage = ('Will use cache' if info.get('verified') is not False else
+                     'Will validate and use cache' if self.validate_cache.isChecked() else
+                     'Will use cache without validation')
             percent = self.controls.fields['stack_percent'].value()
             mode = self.controls.fields['frame_selection_mode'].currentData()
             if percent == 100:
@@ -1782,7 +1799,8 @@ class MainWindow:
         self.export_worker = SERExportWorker(self.path, Path(path), config,
             self.preprocessing_info.get('path'), self.preprocessing_info['digest'],
             dict(self.cache_validation) if self.cache_validation else None, overwrite,
-            float(self.ser_min_quality.text()) if self.ser_quality_check.isChecked() else None)
+            float(self.ser_min_quality.text()) if self.ser_quality_check.isChecked() else None,
+            verify_cache=self.validate_cache.isChecked())
         self.export_worker.progress.connect(self._ser_export_progress)
         self.export_worker.outcome.connect(self._save_outcome)
         self.export_worker.finished.connect(self._save_finished)

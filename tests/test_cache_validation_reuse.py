@@ -238,3 +238,76 @@ def test_desktop_open_does_not_validate_until_stack(gui, tmp_path, monkeypatch):
     assert not win.error.text()
     assert any('Validating cached preprocessing' in stage for stage in stages)
     assert win.last_result is not None and win.last_result.n_used > 0
+
+
+def test_stack_and_ser_export_can_trust_a_cache_without_hashing(tmp_path, monkeypatch):
+    from planetrecon.ser_export import export_filtered_ser
+    path, cfg = capture(tmp_path), config(frame_preselection=True)
+    with SERSource(path) as source:
+        expected = cache.preprocess_source(source, cfg)
+    _touch(path)  # The persisted file-metadata proof no longer holds.
+    identity = cache.identity
+    monkeypatch.setattr(cache, 'identity', lambda *a, **k: pytest.fail('unverified use scanned pixels'))
+    with SERSource(path) as source:
+        result = stack_source(source, cfg, verify_cache=False)
+    assert result.n_used == int(expected.accepted.sum())
+    assert result.provenance['preprocessing_cache']['verified'] is False
+    report = export_filtered_ser(path, tmp_path / 'out.ser', cfg, verify_cache=False)
+    assert report.n_written == int(expected.accepted.sum())
+    # A changed interpretation is still refused without the hash.
+    with SERSource(path, bayer_override='RGGB') as source, pytest.raises(ValueError, match='changed'):
+        stack_source(source, replace(cfg, bayer_override='RGGB'), verify_cache=False)
+    # Validation (the default) still reads the capture, and records the check.
+    hashes = []
+    monkeypatch.setattr(cache, 'identity', lambda *a, **k: (hashes.append(1), identity(*a, **k))[1])
+    with SERSource(path) as source:
+        result = stack_source(source, cfg)
+    assert hashes and 'verified' not in result.provenance['preprocessing_cache']
+
+
+def test_desktop_stack_skips_validation_when_unticked(gui, tmp_path, monkeypatch):
+    from planetrecon.gui import app as module
+    app, win = gui
+    win.path = capture(tmp_path)
+    with SERSource(win.path) as source:
+        cache.preprocess_source(source, win.controls.configuration())
+    _touch(win.path)
+    starts = []
+    start = module.start_stack_job
+    monkeypatch.setattr(module, 'start_stack_job',
+                        lambda *a, **k: (starts.append(k.get('verify_cache', True)), start(*a, **k))[1])
+    win.validate_cache.setChecked(False)
+    win._stack()
+    pump(app, lambda: win.job is None and win.run_stage is None, timeout=30)
+    assert not win.error.text() and win.last_result is not None and win.last_result.n_used > 0
+    assert starts and not any(starts)
+    assert win.last_result.provenance['preprocessing_cache']['verified'] is False
+    assert win.preprocessing_info['verified'] is False
+    assert 'Will use cache without validation' in win.preprocessing_label.text()
+    win.settings_path = tmp_path / 'settings.json'
+    win._save_settings()
+    from planetrecon.gui import settings
+    assert settings.load(win.settings_path)[0]['validate_cache'] is False
+
+
+def test_preprocessing_a_file_hashes_it_once_with_progress(tmp_path, monkeypatch):
+    path, cfg = capture(tmp_path), config()
+    identity, calls, phases = cache.identity, [], []
+    def counted(*args, **kwargs):
+        calls.append(args[4] if len(args) > 4 else kwargs.get('on_progress'))
+        return identity(*args, **kwargs)
+    monkeypatch.setattr(cache, 'identity', counted)
+    progress = []
+    with SERSource(path) as source:
+        cache.preprocess_source(source, cfg, on_device=lambda report: phases.append(report.get('phase')),
+                                on_progress=lambda done, total: progress.append((done, total)))
+    assert len(calls) == 1 and calls[0] is not None
+    assert phases[-1] == 'hashing the capture for its cache' and progress[-1] == (34, 34)
+    # The file record still refuses a capture changed while it is measured.
+    screen = cache.screen_source
+    def touching(*args, **kwargs):
+        _touch(path)
+        return screen(*args, **kwargs)
+    monkeypatch.setattr(cache, 'screen_source', touching)
+    with SERSource(path) as source, pytest.raises((ValueError, OSError), match='changed'):
+        cache.preprocess_source(source, cfg)

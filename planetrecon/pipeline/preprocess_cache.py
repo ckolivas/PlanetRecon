@@ -466,7 +466,7 @@ def load_cache(source, config, calibration=None, *, path=None, should_cancel=Non
 
 def preprocess_source(source, config, *, calibration=None, cache_path=None,
                       should_cancel=None, on_progress=None, validation=None, on_device=None,
-                      measure_geometry=True):
+                      measure_geometry=True, verify_cache=True):
     """Compute fresh screening + geometry, cache if file-backed, and return it.
 
     Callable independently of reconstruction, even when cache use is disabled.
@@ -474,6 +474,8 @@ def preprocess_source(source, config, *, calibration=None, cache_path=None,
     reusable in-memory selection; callers can also choose an explicit path.
     Without measure_geometry only quality and shape are measured; the cache
     records an inapplicable estimate, so motion runs preprocess again.
+    A capture set reuses its captures' own caches; verify_cache=False trusts them
+    without hashing (see load_cache). A single capture is always measured.
     """
     from planetrecon.geometry.discovery import discover_geometry
     from planetrecon.memory import cpu_memory_limit
@@ -486,7 +488,7 @@ def preprocess_source(source, config, *, calibration=None, cache_path=None,
         with cpu_memory_limit(config.max_ram_bytes):
             return preprocess_set(source, config, calibration=calibration, cache_path=cache_path,
                                   should_cancel=should_cancel, on_progress=on_progress, on_device=on_device,
-                                  measure_geometry=measure_geometry)
+                                  measure_geometry=measure_geometry, verify_cache=verify_cache)
     with cpu_memory_limit(config.max_ram_bytes):
         if source.n_frames() < 1 or min(source.frame_shape()[:2]) < 5:
             raise ValueError('preprocessing requires frames of at least 5 by 5 pixels')
@@ -496,7 +498,10 @@ def preprocess_source(source, config, *, calibration=None, cache_path=None,
         key = _validation_key(source, config, calibration)
         if source.metadata().units == 'e-' and calibration and calibration.gain_e_per_adu is not None:
             raise ValueError('gain calibration cannot be applied to observations already in electrons')
-        before = identity(source, config, calibration, should_cancel)
+        # A file's record (device, inode, size, times) before and after proves it unchanged
+        # while it is measured, so its pixels are read once more only to hash them for the cache.
+        # Other sources have no such record and are hashed before as well.
+        before = None if key is not None else identity(source, config, calibration, should_cancel)
         selection = screen_source(source, config, calibration, should_cancel=should_cancel,
                                   on_progress=on_progress, on_device=on_device)
         if selection.cancelled:
@@ -512,8 +517,11 @@ def preprocess_source(source, config, *, calibration=None, cache_path=None,
         else:
             selection.summary['geometry_estimate'] = {'suggestions': {}, 'applicable': False, 'status': 'not_measured',
                 'notes': ['Geometry was not measured; run Preprocess to estimate it. Quality/shape exclusions remain valid.']}
-        selection.identity = identity(source, config, calibration, should_cancel)
-        if selection.identity != before:
+        if on_device:
+            on_device({'backend': 'cpu', 'reason': 'SHA-256 of every frame, recorded in the cache',
+                       'phase': 'hashing the capture for its cache'})
+        selection.identity = identity(source, config, calibration, should_cancel, on_progress)
+        if before is not None and selection.identity != before:
             raise ValueError('capture changed during preprocessing; no cache was saved')
         if key != _validation_key(source, config, calibration):
             raise ValueError('capture or calibration changed during preprocessing; no cache was saved')

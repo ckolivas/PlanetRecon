@@ -69,6 +69,20 @@ header, timestamps and calibration are compared, but when the metadata record do
 not match the pixels are not reread. The report then carries `verified: False`, and
 Stack, preprocessing workflows, batches and SER export validate in full before use.
 
+Validation before use is **optional**. Untick **Validate preprocessing cache** in the
+desktop (saved with the other settings), pass `--no-cache-validation` to `stack`, or
+`verify_cache=False` to `stack_source`, `export_filtered_ser` or `start_stack_job`. Then
+Stack, Batch and SER export trust a cache the way opening does. The header, frame
+count, timestamps, interpretation and calibration must still match, and the
+measurement digest must hold. However, a changed metadata record no longer triggers
+the full pixel read. The result's `preprocessing_cache` provenance records
+`verified: False`. Capture-set preprocessing likewise reuses each member capture's
+own cache without rereading it (`preprocess --no-cache-validation`). A single capture's
+Preprocess always measures every frame. Use this when the captures are known to be
+unchanged, for example on read-only drives where no verification record can be saved
+and every stack would otherwise reread the capture. Pixels edited in place, with the
+header and timestamps left alone, go undetected.
+
 This shortcut applies to concrete SER, AVI and HDF5 adapters. Custom and in-memory
 sources still receive full checks. The desktop also passes validation between
 its inspection and stacking workers. Library callers can request a strict full
@@ -89,7 +103,10 @@ validation adds the file-metadata record and parallel verification data atomical
 subsequent sessions use fast metadata checks without recalculating quality or geometry. Measurements, selection digests
 and existing checkpoint identities are preserved. Read-only caches remain usable
 but cannot retain this upgrade. Newly preprocessed caches save the verification
-record immediately. Cancellation leaves an existing cache intact and joins its workers.
+record immediately. Preprocess reads a SER, AVI or HDF5 capture twice: once to measure it
+and once to hash it for the cache, shown as *hashing the capture for its cache*. The file record
+taken before and after proves the capture unchanged in between. Other sources are also hashed
+before measuring. Cancellation leaves an existing cache intact and joins its workers.
 
 The [Saturn validation replay](../results/real-data/parallel-cache-validation.json)
 checked all 27,689 frames. The old checksum scan took 7.3–7.8 seconds with the

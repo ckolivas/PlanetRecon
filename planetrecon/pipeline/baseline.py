@@ -78,6 +78,7 @@ def stack_source(
     preprocessing=None,
     preprocessing_cache=None,
     cache_validation=None,
+    verify_cache=True,
 ) -> ReconstructionResult:
     from contextlib import nullcontext
     from planetrecon.backends.memory import cuda_allocation_limit
@@ -111,7 +112,7 @@ def stack_source(
                              should_cancel=should_cancel, resume_from=resume_from,
                              state_checkpoint=state_checkpoint, memory_report=memory_report, reader=reader,
                              preprocessing=preprocessing, preprocessing_cache=preprocessing_cache,
-                             cache_validation=cache_validation)
+                             cache_validation=cache_validation, verify_cache=verify_cache)
         if cpu_report is not None:
             result.provenance['cpu_memory_budget'] = cpu_report
         if full_scale is not None:
@@ -137,6 +138,7 @@ def _stack_source(
     preprocessing=None,
     preprocessing_cache=None,
     cache_validation=None,
+    verify_cache=True,
     memory_report=None,
     reader=None,
 ) -> ReconstructionResult:
@@ -175,7 +177,8 @@ def _stack_source(
             cache_status = cache_report(selection, config=config, source=source)
         else:
             selection, cache_status = load_cache(source, config, calibration, path=preprocessing_cache,
-                                                should_cancel=should_cancel, validation=cache_validation)
+                                                should_cancel=should_cancel, validation=cache_validation,
+                                                verify=verify_cache)
             if cache_status['status'] in ('stale', 'invalid'):
                 raise ValueError(cache_status['reason'] + ' Run Preprocess again or disable cached preprocessing.')
         selection, cache_status = effective_selection(selection, cache_status, config)

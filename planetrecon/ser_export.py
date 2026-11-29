@@ -46,7 +46,7 @@ def export_frame_mask(selection, percent, mode, minimum_quality=None):
 
 def export_filtered_ser(source_path, destination, config, *, cache_path=None,
                         expected_digest=None, validation=None, overwrite=False,
-                        should_cancel=None, on_progress=None, minimum_quality=None):
+                        should_cancel=None, on_progress=None, minimum_quality=None, verify_cache=True):
     """Copy selected full detector frames verbatim, never quality-sort them.
 
     Calibration settings are used to validate the measurements only.
@@ -54,6 +54,8 @@ def export_filtered_ser(source_path, destination, config, *, cache_path=None,
     Bayer/endian interpretation is recorded in the output's ecosystem header.
     minimum_quality overrides stack selection with a strict absolute quality
     score threshold, retaining preprocessing exclusions (including size limits).
+    verify_cache=False trusts a cache whose header, timestamps and calibration match
+    without hashing the capture (see load_cache).
     """
     minimum_quality = quality_threshold(minimum_quality)
     source_path, destination = Path(source_path), Path(destination)
@@ -91,7 +93,7 @@ def export_filtered_ser(source_path, destination, config, *, cache_path=None,
                 SERSource(source_path, **options) as raw:
             progress('Validating capture', 0, raw.n_frames())
             selection, report = load_cache(measured, config, path=cache_path, validation=validation,
-                should_cancel=should_cancel, on_progress=lambda done, total: progress('Validating capture', done, total))
+                verify=verify_cache, should_cancel=should_cancel, on_progress=lambda done, total: progress('Validating capture', done, total))
             if selection is None:
                 raise ValueError(report.get('reason', 'Preprocess this capture before exporting'))
             if expected_digest is not None and selection.digest != expected_digest:

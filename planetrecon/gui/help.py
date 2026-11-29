@@ -59,3 +59,11 @@ CONTROL_HELP = {
     'moon_vx_px_s': 'Horizontal moon-mask velocity in pixels per second, positive to the right.',
     'moon_vy_px_s': 'Vertical moon-mask velocity in pixels per second, positive downwards.',
 }
+
+CACHE_VALIDATION_HELP = (
+    'On (default), Stack, Batch, SER export and capture-set preprocessing check that a preprocessing cache '
+    'belongs to the capture. When the capture file\'s size or times differ from those recorded (it was copied, '
+    'moved to another drive or touched, or the cache could not record a check), the whole capture is read once '
+    'to hash its pixels. Off, a cache whose header, frame count, timestamps and calibration match is trusted '
+    'without that read, and results record it as unverified. Opening a capture never reads it for this. '
+    'Frame quality is never measured again either way: run Preprocess if the capture itself changed.')

@@ -197,7 +197,7 @@ def _worker_run(
         if preprocess_only:
             from planetrecon.pipeline.preprocess_cache import (preprocess_source, cache_report, default_cache_path,
                                                                quality_plot_data, effective_selection)
-            emit('progress', {'stage': 'Preprocessing: validating capture', 'fraction': None, 'backend': 'cpu'})
+            emit('progress', {'stage': 'Preprocessing: starting', 'fraction': None, 'backend': 'cpu'})
             preprocessing_device = {'backend': 'cpu'}
             def preprocessing_backend(report):
                 preprocessing_device.update(report)
@@ -205,7 +205,7 @@ def _worker_run(
                     'fraction': None, 'backend': report['backend'], 'device_report': report})
             selected = preprocess_source(source, config, should_cancel=cancel_event.is_set,
                 validation=cache_validation, on_device=preprocessing_backend,
-                measure_geometry=measure_geometry,
+                measure_geometry=measure_geometry, verify_cache=verify_cache,
                 on_progress=lambda done, total: emit('progress', {'stage': 'Preprocessing: ' + preprocessing_device.get('phase', 'quality and shape'),
                     'fraction': done/max(total, 1), 'backend': preprocessing_device['backend'],
                     'device_report': dict(preprocessing_device)}))
@@ -287,6 +287,7 @@ def _worker_run(
             resume_from=resume_from,
             state_checkpoint=state_checkpoint,
             cache_validation=cache_validation,
+            verify_cache=verify_cache,
         )
         source.close()
         source = None
@@ -473,8 +474,11 @@ def start_stack_job(
     measure_geometry: bool = True,
     verify_cache: bool = True,
 ) -> JobHandle:
-    """``verify_cache=False`` makes inspection display-only: a cache is shown
-    without scanning the capture, and validated when a processing job uses it."""
+    """``verify_cache=False`` trusts a preprocessing cache whose header, frame count,
+    timestamps and calibration match, without hashing the capture's pixels when the
+    file-metadata proof does not hold. Opening a capture always inspects this way; a
+    stack (or a capture set's preprocessing, reusing its captures' caches) does so only
+    when cache validation is turned off, and records the cache unverified."""
     ctx = multiprocessing.get_context("spawn")
     job_id = job_id or f"job-{os.getpid()}-{int(time.time() * 1000)}"
     if preview_frame is not None:
@@ -487,8 +491,6 @@ def start_stack_job(
         raise ValueError('choose inspection or preprocessing')
     if not measure_geometry and not preprocess_only:
         raise ValueError('geometry can only be skipped when preprocessing')
-    if not verify_cache and not inspect_only:
-        raise ValueError('only inspection can defer cache validation')
     if auto_output_epoch and not (inspect_only or preprocess_only):
         raise ValueError('automatic output epoch is only resolved during inspection/preprocessing')
     if (inspect_only or preprocess_only) and (resume_from is not None or state_checkpoint is not None):
