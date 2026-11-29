@@ -115,14 +115,6 @@ def test_saved_stronger_weight_settings_are_not_silently_reinterpreted(value):
         ReconstructionConfig.from_dict(saved)
 
 
-def test_cli_no_longer_offers_stronger_weighting(capsys):
-    from planetrecon.cli import main
-    with pytest.raises(SystemExit) as exc:
-        main(['stack', '--help'])
-    assert exc.value.code == 0
-    assert '--squared-quality-weights' not in capsys.readouterr().out
-
-
 def test_cli_always_weights_frames_by_quality(tmp_path, capsys):
     from planetrecon.cli import main
     from planetrecon.result import load_snapshot

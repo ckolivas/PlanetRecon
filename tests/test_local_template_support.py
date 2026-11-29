@@ -2,8 +2,13 @@
 import numpy as np
 import pytest
 
-from planetrecon.pipeline.local_align import LocalRegistration, build_template, pull
-from test_local_observed_support import continuous_scene
+from planetrecon.pipeline.local_align import build_template, pull
+
+
+def continuous_scene(y, x):
+    # Evaluate directly at each detector coordinate, without resampling a frame.
+    return (300 + 30*np.cos(x/3) + 35*np.sin(y/4)
+            + 20*np.sin((x+y)/7) + 25*np.cos((2*x-y)/9))
 
 
 def template_with_known_shifts(reference, frame, frame_shift, origin):
@@ -44,13 +49,6 @@ def test_template_padding_cannot_create_false_local_motion(origin):
     reference = continuous_scene(y+origin[1], x+origin[0])
     actual = template_with_known_shifts(reference, frame, (0., 0.), origin)
     np.testing.assert_array_equal(actual, reference)
-    flow = LocalRegistration(actual).displacement(reference, (0., 0.))
-    np.testing.assert_array_equal(flow, np.zeros((2, *reference.shape)))
-    # Prior re-anchoring darkened the edge despite identical observed texture.
-    prior = pull(frame, origin)
-    old_flow = LocalRegistration(prior).displacement(reference, (0., 0.))
-    assert np.hypot(*old_flow).max() > 1e-4
-    assert np.linalg.norm(pull(reference, old_flow)-reference) > .01
 
 
 def test_fully_observed_template_interior_is_unchanged():

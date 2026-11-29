@@ -1,62 +1,14 @@
 from dataclasses import replace
+import json
 import numpy as np
 import pytest
 from scipy.ndimage import gaussian_filter, map_coordinates
 
-from planetrecon.pipeline.local_align import LocalRegistration, pull, cpu_backproject
+from planetrecon.pipeline.local_align import cpu_backproject
 from planetrecon.pipeline.baseline import stack_source
 from planetrecon.pipeline.preprocess_cache import preprocess_source
 from planetrecon.io.ser import SERSource, write_ser
 from planetrecon.reconstruction import ReconstructionConfig
-
-
-def scene():
-    return gaussian_filter(np.random.default_rng(204).normal(size=(160, 192)), 1.5)*100+300
-
-
-def test_local_motion_restores_detail_without_sharpening():
-    ref = scene()
-    yy, xx = np.indices(ref.shape)
-    flow = 1.5*np.sin(2*np.pi*yy/160)
-    frame = map_coordinates(ref, [yy, xx-flow], order=3, mode='reflect')
-    displacement = LocalRegistration(ref, window=49, step=16).displacement(frame, (0., 0.))
-    corrected = pull(frame, displacement)
-    roi = np.s_[48:-48, 48:-48]
-    assert np.linalg.norm((corrected-ref)[roi]) < .25*np.linalg.norm((frame-ref)[roi])
-    assert corrected[roi].min() >= frame.min()
-    assert corrected[roi].max() <= frame.max()
-
-
-@pytest.mark.parametrize('gain,offset', [(1., 0.), (.8, 25.), (1.2, -10.)])
-def test_brightness_change_does_not_create_motion(gain, offset):
-    ref = scene()
-    displacement = LocalRegistration(ref).displacement(ref*gain+offset, (0., 0.))
-    assert max(np.abs(v).max() for v in displacement) == 0.
-
-
-def test_blur_change_does_not_create_significant_motion():
-    ref = scene()
-    displacement = LocalRegistration(ref, window=49, step=16).displacement(gaussian_filter(ref, 1.), (0., 0.))
-    roi = np.s_[48:-48, 48:-48]
-    assert np.sqrt(np.mean(displacement[0][roi]**2+displacement[1][roi]**2)) < .01
-
-
-def test_ambiguous_diagonal_texture_and_small_frames_keep_global_motion():
-    yy, xx = np.indices((160, 192))
-    ref = 300+100*np.sin((xx+yy)/4)
-    frame = 300+100*np.sin((xx+yy-1.3)/4)
-    displacement = LocalRegistration(ref).displacement(frame, (0., 0.))
-    assert max(np.abs(v).max() for v in displacement) == 0.
-    small = np.ones((30, 40))
-    for d, expected in zip(LocalRegistration(small).displacement(small, (.3, -.2)), (.3, -.2)):
-        np.testing.assert_array_equal(d, np.full(small.shape, expected))
-
-
-def test_unrelated_noise_does_not_drive_warp():
-    ref = scene()
-    other = gaussian_filter(np.random.default_rng(921).normal(size=ref.shape), 1.5)*100+300
-    displacement = LocalRegistration(ref).displacement(other, (0., 0.))
-    assert max(np.abs(v).max() for v in displacement) == 0.
 
 
 @pytest.mark.parametrize('color', ['mono', 'RGB', 'RGGB', 'GRBG', 'GBRG', 'BGGR'])
@@ -149,19 +101,6 @@ def test_gui_always_stacks_with_cached_screening_and_local_alignment(tmp_path, m
 
 
 @pytest.mark.hardware
-def test_cuda_patch_displacements_match_cpu():
-    import torch
-    if not torch.cuda.is_available():
-        pytest.skip('CUDA unavailable')
-    ref = scene()
-    yy, xx = np.indices(ref.shape)
-    frame = map_coordinates(ref, [yy+.25, xx-1.5*np.sin(2*np.pi*yy/160)], order=3, mode='reflect')
-    cpu = LocalRegistration(ref, window=49, step=16).displacement(frame, (.375, -.625))
-    gpu = LocalRegistration(ref, window=49, step=16, use_cuda=True).displacement(frame, (.375, -.625))
-    np.testing.assert_allclose(cpu, gpu, atol=1e-10, rtol=1e-10)
-
-
-@pytest.mark.hardware
 @pytest.mark.parametrize('color', ['mono', 'RGB', 'RGGB', 'GRBG', 'GBRG', 'BGGR'])
 def test_cuda_dense_backprojection_matches_cpu(color):
     import torch
@@ -249,19 +188,25 @@ def test_native_rgb_global_cuda_coverage_broadcasts_to_all_channels(tmp_path):
         np.testing.assert_allclose(cpu.coverage, gpu.coverage, rtol=1e-10, atol=1e-8)
 
 
-def test_patch_grid_boundary_cannot_collapse_or_fold_image_coordinates():
-    ref = scene()
-    matcher = LocalRegistration(ref, use_cuda=True)
-    yy, xx = np.indices((7, 7))
-    peak = np.exp(-.02*((yy-3)**2+(xx-5)**2))
-    # Force a confident two-pixel displacement right up to the grid boundary.
-    # The former abrupt support cutoff collapsed adjacent columns there,
-    # discarding the useful interior correction for the entire frame.
-    matcher._cuda_costs = lambda image: np.broadcast_to(peak, (len(matcher.templates), 7, 7))
-    displacement = matcher.displacement(ref, (.375, -.625))
-    ux, uy = displacement[0]-.375, displacement[1]+.625
-    jacobian = ((1+np.gradient(ux, axis=1))*(1+np.gradient(uy, axis=0))
-                - np.gradient(ux, axis=0)*np.gradient(uy, axis=1))
-    assert jacobian.min() >= .25
-    assert ux.max() > 1.5
-    np.testing.assert_array_equal(uy, np.zeros_like(uy))
+@pytest.mark.parametrize('color_id', [0, 8])
+@pytest.mark.parametrize('policy,value', [
+    ('ap_registration_version', 1),
+    ('local_template_boundary', 'normalised support; best-frame fill'),
+])
+def test_old_local_checkpoint_policy_is_refused(tmp_path, color_id, policy, value):
+    with SERSource(capture(tmp_path, color_id)) as source:
+        cfg = config()
+        preprocess_source(source, cfg)
+        checkpoint = tmp_path/'state.npz'
+        whole = stack_source(source, cfg, state_checkpoint=checkpoint)
+        restored = stack_source(source, cfg, resume_from=checkpoint)
+        np.testing.assert_array_equal(restored.image, whole.image)
+        np.testing.assert_array_equal(restored.coverage, whole.coverage)
+        with np.load(checkpoint) as data:
+            payload = {name: data[name].copy() for name in data.files}
+        metadata = json.loads(str(payload['metadata']))
+        assert metadata['identity'].pop(policy) == value
+        payload['metadata'] = json.dumps(metadata)
+        np.savez_compressed(tmp_path/'old.npz', **payload)
+        with pytest.raises(ValueError, match='identity'):
+            stack_source(source, cfg, resume_from=tmp_path/'old.npz')

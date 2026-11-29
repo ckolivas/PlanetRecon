@@ -59,10 +59,6 @@ KNOWN_FAILURES = {
     'test_capture_planet.py::test_unresolved_jupiter_preprocessing_can_start_surface_job':
         'surface geometry is deferred; opens the real Jupiter capture in the repository root, whose '
         'cache decides the outcome',
-    'test_input_compatibility.py::test_reviewed_dependency_closure_is_unchanged':
-        'the reviewed simulation/validation dependency manifest predates the current planetrecon/constants.py',
-    'test_input_compatibility.py::test_unknown_input_is_never_certified':
-        'the reviewed simulation/validation dependency manifest predates the current planetrecon/constants.py',
 }
 
 
