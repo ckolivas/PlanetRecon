@@ -19,6 +19,7 @@ from planetrecon.geometry.pose import FramePose, build_frame_poses, globe_for_co
 from planetrecon.geometry.rings import RingParams
 from planetrecon.geometry.saturn import LAYER_GLOBE, LAYER_FAR_RING, LAYER_NEAR_RING, MoonTrack, SaturnSceneModel, fit_saturn_geometry
 from planetrecon.geometry.warp import bilinear_push
+from planetrecon.geometry.limb import PLACEMENT_POLICY, placement_share
 from planetrecon.io.source import FrameSource
 from planetrecon.rank import laplacian_score
 from planetrecon.reconstruction import ReconstructionConfig
@@ -627,6 +628,9 @@ def stack_source_geometry(
                 diagnostics['limb_taper'] = {'mu': deposit_model.limb_taper_mu, 'applies_to': 'sample deposition',
                     'policy': 'spin displacement fades in with smoothstep((mu/taper)^2) inside both limbs; '
                               'tracking predictions use the exact map'}
+            if isinstance(model, (OblateGlobeModel, SaturnSceneModel)) and model.apply_surface:
+                # Changes which observations enter each sum: part of the checkpoint identity.
+                diagnostics['placement_weight'] = PLACEMENT_POLICY
             if diagnostics.get('unavailable_motion'):
                 raise _UnresolvedMotion('Motion compensation cannot run: ' + '; '.join(diagnostics['unavailable_motion'])
                                  + '. Correct the geometry or choose Motion model None for ordinary stacking.')
@@ -1356,7 +1360,10 @@ def stack_source_geometry(
                     n_rejected += 1
                 continue
             sx,sy = (xg,yg) if sample_xy is None else sample_xy
-            xd, yd, valid, gain = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True)
+            xd, yd, valid, gain, misplaced = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True,
+                                                                     placement=True)
+            # Globe light the deposit map keeps far from its spin position counts less (geometry.limb).
+            placed = placement_share(misplaced)
             # Limb-darkening compensation scales each moved sample (geometry.limb); moon
             # windows sample the frame as recorded.
             calibrated_raw = calibrated
@@ -1368,7 +1375,7 @@ def stack_source_geometry(
             y_idx = yd - 0.5
             x_idx = xd - 0.5
             def push_samples(samples, yd, xd, shape, valid):
-                return bilinear_push(samples, yd, xd, shape, valid=valid)
+                return bilinear_push(samples, yd, xd, shape, valid=valid, weights=placed)
 
             if bayer:
                 labels = cfa_labels(h, w, color)

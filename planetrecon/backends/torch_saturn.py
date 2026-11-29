@@ -107,17 +107,22 @@ class TorchSaturnWarp(TorchGlobeWarp):
         return {'labels':labels,'motion_labels':motion_labels,'regions':regions,'invalid':invalid,
                 'quality_regions':quality_regions}
 
-    def map(self, src, ref, info=None, *, x=None, y=None, gain=False):
+    def map(self, src, ref, info=None, *, x=None, y=None, gain=False, placement=False):
         # The continuous warp only consumes exclusions, not ring/shadow labels.
         # Classification is still performed for scoring and layer coverage.
         needs_mask = self.model.moon is not None or self.model.edge_on
         mapped_info = ((self.classify(src,x,y,motion_only=True) if x is not None or info is None else info)
                        if needs_mask else None)
-        out_x,out_y,valid,*rest = super().map(src,ref,limb_taper=LIMB_TAPER_MU,x=x,y=y,gain=gain)
+        out_x,out_y,valid,*rest = super().map(src,ref,limb_taper=LIMB_TAPER_MU,x=x,y=y,gain=gain,
+                                              placement=placement)
+        # (spin, moved) of the globe map follow the gain, if any (TorchGlobeWarp.map).
+        place = tuple(rest[-2:]) if placement else None
+        rest = rest[:-2] if placement else rest
         if self.fused is not None:
-            out_x, out_y, rest = self.fused_extras(src, ref, out_x, out_y, rest, x, y)
+            out_x, out_y, rest, place = self.fused_extras(src, ref, out_x, out_y, rest, x, y, place)
         else:
-            out_x, out_y, rest = self.front_ring(src, ref, out_x, out_y, rest, x, y)
+            out_x, out_y, rest, place = self.front_ring(src, ref, out_x, out_y, rest, x, y, place)
+        rest = [*rest, *place] if placement else rest
         if mapped_info is not None:
             valid &= ~mapped_info['invalid']
         if info is not None and needs_mask:
@@ -126,11 +131,11 @@ class TorchSaturnWarp(TorchGlobeWarp):
             out_x, out_y = self.ring_motion(src, ref, out_x, out_y, x, y)
         return (out_x,out_y,valid,*rest)
 
-    def fused_extras(self, src, ref, out_x, out_y, rest, x=None, y=None):
+    def fused_extras(self, src, ref, out_x, out_y, rest, x=None, y=None, place=None):
         """``front_ring`` then ``ring_motion`` as one kernel with one table of per-pose values."""
         from planetrecon.backends import triton_warp as K
-        from planetrecon.geometry.saturn import (RING_FRONT_EDGE_PX, RING_MOTION_CLEAR_PX, RING_MOTION_EDGE_PX,
-                                                 RING_MOTION_FADE_PER_SHIFT)
+        from planetrecon.geometry.saturn import (RING_FRONT_EDGE_PX, RING_FRONT_INSIDE_PX, RING_MOTION_CLEAR_PX,
+                                                 RING_MOTION_EDGE_PX, RING_MOTION_FADE_PER_SHIFT)
         model, g = self.model, self.model.globe
         P = self.poses(src, ref)
         moving = [model.apply_surface and g.surface_rate_rad_s*(s.t_s-r.t_s) != 0 for s, r in zip(P.srcs, P.refs)]
@@ -139,7 +144,7 @@ class TorchSaturnWarp(TorchGlobeWarp):
                  for m, s, r in zip(moving, P.srcs, P.refs)]
         motion = model.ring_motion and any(not np.array_equal(m, np.eye(2)) for m in turns)
         if not (front or motion):
-            return out_x, out_y, rest
+            return out_x, out_y, rest, place
         field = model.apply_field
         params = np.zeros((len(P), 17))
         for row, s, r, m in zip(params, P.srcs, P.refs, turns):
@@ -155,27 +160,34 @@ class TorchSaturnWarp(TorchGlobeWarp):
         for k in range(2):
             v, sunward = clearance[k] if k < len(clearance) else ((0., 0.), False)
             constants += [float(v[0]), float(v[1]), float(sunward)]
-        constants += [*RING_FRONT_EDGE_PX, *RING_MOTION_EDGE_PX, *RING_MOTION_CLEAR_PX, RING_MOTION_FADE_PER_SHIFT]
+        constants += [*RING_FRONT_EDGE_PX, *RING_MOTION_EDGE_PX, *RING_MOTION_CLEAR_PX, RING_MOTION_FADE_PER_SHIFT,
+                      RING_FRONT_INSIDE_PX]
         table = torch.as_tensor(np.concatenate([params.reshape(-1), constants]), device=self.device)
         single = out_x.ndim == 2
         lead = (lambda a: a[None]) if single else (lambda a: a)
         gain = rest[0] if rest else None
-        new_x, new_y, new_gain = K.saturn_extras(
+        new_x, new_y, new_gain, new_place = K.saturn_extras(
             table[:params.size], table[params.size:], lead(out_x), lead(out_y),
             None if gain is None else lead(gain), x=None if x is None else lead(x), y=None if y is None else lead(y),
-            field=field, front=front, motion=motion, clearance=len(clearance))
+            field=field, front=front, motion=motion, clearance=len(clearance),
+            placement=None if place is None else tuple(lead(a) for a in place))
         if single:
             new_x, new_y = new_x[0], new_y[0]
             new_gain = None if new_gain is None else new_gain[0]
-        return new_x, new_y, ([new_gain] if gain is not None else rest)
+            new_place = None if new_place is None else tuple(a[0] for a in new_place)
+        return new_x, new_y, ([new_gain] if gain is not None else rest), new_place
 
-    def front_ring(self, src, ref, out_x, out_y, rest, x=None, y=None):
-        """Return the near ring in front of the globe to field alignment (SaturnSceneModel.src_to_ref)."""
+    def front_ring(self, src, ref, out_x, out_y, rest, x=None, y=None, place=None):
+        """Return the near ring in front of the globe to field alignment (SaturnSceneModel.src_to_ref).
+
+        ``place`` is the globe map's (spin, moved) pair, or None: the ring alignment keeps
+        ``keep`` of the applied part, and ring light inside the near ring's edges is not globe light.
+        """
         model, g = self.model, self.model.globe
         P = self.poses(src, ref)
         if model.edge_on or not model.apply_surface or all(
                 g.surface_rate_rad_s*(s.t_s-r.t_s) == 0 for s, r in zip(P.srcs, P.refs)):
-            return out_x, out_y, rest
+            return out_x, out_y, rest, place
         x, y = (self.x,self.y) if x is None else (x,y)
         sx, sy = x-P([p.cx for p in P.srcs]), P([p.cy for p in P.srcs])-y
         angle = P.angles([r.field_angle_rad-s.field_angle_rad if model.apply_field else 0.
@@ -186,7 +198,10 @@ class TorchSaturnWarp(TorchGlobeWarp):
             sx, sy = self.rotate(sx, sy, P.angles([-p.field_angle_rad for p in P.srcs]))
         keep = 1.-model.front_ring_cover(sx, sy)
         rest = [1.+keep*(gain-1.) for gain in rest]
-        return fx+keep*(out_x-fx), fy+keep*(out_y-fy), rest
+        if place is not None:
+            globe = 1.-model.front_ring_inside(sx, sy)
+            place = (globe*place[0], globe*keep*place[1])
+        return fx+keep*(out_x-fx), fy+keep*(out_y-fy), rest, place
 
     def ring_motion(self, src, ref, out_x, out_y, x=None, y=None):
         """Add the rings' turn with the planet (SaturnSceneModel.src_to_ref) to mapped coordinates."""
@@ -227,12 +242,12 @@ class TorchSaturnAccumulator(TorchGlobeAccumulator, TorchSaturnWarp):
         self.prepared_pose = pose
         return self.source_info['quality_regions'].cpu().numpy()
 
-    def sample_map(self, pose, ref, sample_xy=None, gain=False):
+    def sample_map(self, pose, ref, sample_xy=None, gain=False, placement=False):
         if self.prepared_pose != pose:
             # Scoring regions only return to the host when prepare_source is asked.
             self.source_info, self.prepared_pose = self.classify(pose, motion_only=True), pose
         coords = {} if sample_xy is None else {'x':self.tensor(sample_xy[0]),'y':self.tensor(sample_xy[1])}
-        return self.map(pose,ref,self.source_info,gain=gain,**coords)
+        return self.map(pose,ref,self.source_info,gain=gain,placement=placement,**coords)
 
     def layer_labels(self):
         return (self.source_info['motion_labels'], (LAYER_GLOBE, LAYER_NEAR_RING, LAYER_FAR_RING),

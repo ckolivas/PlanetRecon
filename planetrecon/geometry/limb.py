@@ -26,6 +26,62 @@ MAX_POWER = 3.
 # at both limbs along the equator. The spin displacement fades in with
 # smoothstep((mu/LIMB_TAPER_MU)^2) at both the source and reference positions.
 LIMB_TAPER_MU = 0.4
+# Where deposition keeps globe light off its spin position (the limb taper above, and
+# Saturn's near ring with the globe beside its edges), a frame far from the output
+# epoch would place that light pixels away: a capture set spanning half an hour turns
+# Saturn by ~9 degrees, ~14 px at the disc centre, leaving arcs and steps in those
+# bands. Each sample's weight falls from 1 to 0 as that misplacement grows from
+# PLACEMENT_PX[0] to PLACEMENT_PX[1], so those bands come from frames near the epoch.
+# A single capture of a few minutes misplaces under PLACEMENT_PX[0] at the limbs. Looser
+# tolerances let the arcs and steps back; tighter ones only add noise to those bands.
+PLACEMENT_PX = (1.0, 3.0)
+# Captures differ (seeing blurs each one's limb differently), so where a frame's share
+# changes the stack changes from one mix of frames to another. A share that switched
+# within a pixel would leave that step as a line after sharpening: each frame's lost
+# share is widened by PLACEMENT_SPREAD_PX[0] px and its edge smoothed by a Gaussian of
+# PLACEMENT_SPREAD_PX[1] px, so the mix changes gradually (and the blurred limb outside
+# the disc comes from the same frames as the light just inside it).
+PLACEMENT_SPREAD_PX = (6, 3.)
+PLACEMENT_POLICY = ('sample weight 1 - smoothstep((e - 1) / 2) for e px of globe light kept off its spin '
+                    'position by the limb taper (and, for Saturn, beside the near ring over the globe); the lost '
+                    'share widened by 6 px and smoothed by a 3 px Gaussian')
+
+
+def placement_share(error):
+    """``placement_weight(error)``, or None when no sample is beyond the tolerance (every weight 1)."""
+    if not bool((error > PLACEMENT_PX[0]).any()):
+        return None
+    return placement_weight(error)
+
+
+def placement_weight(error):
+    """Sample weight for globe light deposited ``error`` px from its spin position (numpy or torch).
+
+    ``error`` is one frame's (h, w) map or a batch (B, h, w) on the source pixel grid.
+    """
+    lo, hi = PLACEMENT_PX
+    u = ((error - lo) / (hi - lo)).clip(0., 1.)
+    lost = u * u * (3. - 2. * u)
+    radius, sigma = PLACEMENT_SPREAD_PX
+    reach = int(np.ceil(3 * sigma))
+    taps = np.exp(-.5 * (np.arange(-reach, reach + 1) / sigma) ** 2)
+    taps /= taps.sum()
+    if isinstance(lost, np.ndarray):
+        from scipy.ndimage import convolve1d, maximum_filter
+        axes = (-2, -1)
+        lost = maximum_filter(lost, size=[1] * (lost.ndim - 2) + [2 * radius + 1] * 2, mode='constant')
+        for axis in axes:
+            lost = convolve1d(lost, taps, axis=axis, mode='constant')
+        return 1. - lost.clip(0., 1.)
+    import torch
+    import torch.nn.functional as F
+    shape = lost.shape
+    lost = lost.reshape(-1, 1, *shape[-2:])
+    lost = F.max_pool2d(lost, 2 * radius + 1, stride=1, padding=radius)
+    kernel = torch.as_tensor(taps, dtype=lost.dtype, device=lost.device)
+    lost = F.conv2d(lost, kernel.view(1, 1, 1, -1), padding=(0, reach))
+    lost = F.conv2d(lost, kernel.view(1, 1, -1, 1), padding=(reach, 0))
+    return (1. - lost.clamp(0., 1.)).reshape(shape)
 
 
 def ld_ratio(mu_to, mu_from, power):

@@ -93,9 +93,10 @@ class TorchGlobeWarp:
     def ld_power(self):
         return getattr(self.model, 'ld_power', 0.)
 
-    def map(self, src, ref, *, limb_taper=None, x=None, y=None, gain=False):
+    def map(self, src, ref, *, limb_taper=None, x=None, y=None, gain=False, placement=False):
         """Mapped x, y and valid; with ``gain`` also each sample's limb-darkening gain
-        (None when the model applies none)."""
+        (None when the model applies none); with ``placement`` then each globe sample's spin
+        displacement and the part of it applied (px; geometry.limb.placement_weight)."""
         g = self.model.globe
         if limb_taper is None:
             limb_taper = getattr(self.model, 'limb_taper_mu', None)
@@ -115,10 +116,12 @@ class TorchGlobeWarp:
             fixed = fx, fy, torch.isfinite(fx) & torch.isfinite(fy)
             if gain:
                 fixed = (*fixed, torch.ones_like(fx))
+            if placement:
+                fixed = (*fixed, torch.zeros_like(fx), torch.zeros_like(fx))
             if static.all():
                 return fixed
         if self.fused is not None:
-            moved = self.fused_map(P, x if explicit else None, y if explicit else None, limb_taper, gain)
+            moved = self.fused_map(P, x if explicit else None, y if explicit else None, limb_taper, gain, placement)
             if not static.any():
                 return moved
             keep = P.mask(static)
@@ -170,17 +173,21 @@ class TorchGlobeWarp:
             if gain:
                 moved = (*moved, 1.+blend*torch.where(blend > 0, ratio-1., 0.))
         else:
+            blend = 1.
             x, y = torch.where(use,rx,sx)+cx, cy-torch.where(use,ry,sy)
             moved = x, y, torch.isfinite(x) & torch.isfinite(y) & (~on_globe | visible)
             if gain:
                 moved = (*moved, torch.where(use, ratio, 1.))
+        if placement:
+            spin = torch.where(use, torch.hypot(rx-sx, ry-sy), 0.)
+            moved = (*moved, spin, blend*spin)
         if not static.any():
             return moved
         # A mixed batch (e.g. the anchor frame itself) keeps the static mapping per pose.
         keep = P.mask(static)
         return tuple(torch.where(keep, a, b) for a, b in zip(fixed, moved))
 
-    def fused_map(self, P, x, y, limb_taper, gain=False):
+    def fused_map(self, P, x, y, limb_taper, gain=False, placement=False):
         """The rotating-globe branch of ``map`` as one fused kernel; per-pose scalars in one table."""
         from planetrecon.backends import triton_warp as K
         g, field = self.model.globe, self.model.apply_field
@@ -197,7 +204,8 @@ class TorchGlobeWarp:
             row[K.RR:K.RR+9] = body_to_obs_matrix(g.pole_pa_rad, g.sub_obs_lat_rad, g.sub_obs_lon(r.t_s)).reshape(-1)
         out = K.globe_map(torch.as_tensor(params, device=self.device), (self.h, self.w), g, x=x, y=y,
                           dtype=getattr(self, '_map_precision', None), source_globe=getattr(self, '_source_globe', False),
-                          field=field, limb_taper=limb_taper, ld_power=self.ld_power if gain else None)
+                          field=field, limb_taper=limb_taper, ld_power=self.ld_power if gain else None,
+                          placement=placement)
         return tuple(o[0] for o in out) if P.single else out
 
     def corners(self, x, y, valid):
@@ -296,13 +304,20 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
             self.channels = torch.as_tensor(np.where(labels=='R',0,np.where(labels=='G',1,2)),
                                             device=self.device).flatten()
 
-    def sample_map(self, pose, ref, sample_xy=None, gain=False):
+    def sample_map(self, pose, ref, sample_xy=None, gain=False, placement=False):
         """Where samples are deposited: limb-tapered (see ``model.deposition_model``)."""
         coords = {} if sample_xy is None else {'x':self.tensor(sample_xy[0]),'y':self.tensor(sample_xy[1])}
         taper = getattr(self.model, 'deposit_limb_taper_mu', None)
         if taper:
             coords['limb_taper'] = taper
-        return self.map(pose,ref,gain=gain,**coords)
+        return self.map(pose,ref,gain=gain,placement=placement,**coords)
+
+    def placed_sample_map(self, pose, ref, sample_xy=None):
+        """``sample_map`` with gain, then each sample's weight for globe light kept off its spin
+        position (geometry.limb.placement_weight), or None where every sample is within tolerance."""
+        from planetrecon.geometry.limb import placement_share
+        *mapped, spin, moved = self.sample_map(pose, ref, sample_xy, gain=True, placement=True)
+        return (*mapped, placement_share(spin - moved))
 
     def sample_corners(self, pose, ref, sample_xy=None):
         return self.corners(*self.sample_map(pose,ref,sample_xy))
@@ -358,7 +373,7 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                 members.setdefault(k, ([], []))
                 members[k][0].append(position)
                 members[k][1].append(weight)
-        x, y, valid, *gain = self.sample_map(pose, ref, sample_xy, gain=True)
+        x, y, valid, *gain, placed = self.placed_sample_map(pose, ref, sample_xy)
         if gain:
             # Limb-darkening compensation scales each moved sample (geometry.limb).
             gain = gain[0].reshape(n, -1, 1)
@@ -392,10 +407,14 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                      None if self.demosaic_weight is None else self.demosaic_weight.view(-1)),
                     demo=None if demo is None else demo[part], cfa=self.channels,
                     labels=None if labels is None else labels[part], layer_sums=layer_sums,
-                    layer_codes=codes, bins=table))
+                    layer_codes=codes, bins=table,
+                    sample_weight=None if placed is None else placed.reshape(n, -1)[part]))
             covered = torch.cat(covered)
             return (covered > 0).tolist() if batch else bool(covered[0] > 0)
         corners = list(self.corners(x, y, valid))
+        if placed is not None:
+            placed = placed.reshape(*lead, -1)
+            corners = [(index, weight * placed) for index, weight in corners]
         covered = self._scatter_corners(corners, values, demo, score, lead,
                                         (self.accum, self.weight, self.demosaic_accum, self.demosaic_weight), True)
         for k, (positions, weights) in members.items():

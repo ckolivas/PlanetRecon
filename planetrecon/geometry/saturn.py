@@ -47,6 +47,10 @@ RING_MOTION_FADE_PER_SHIFT = 6.0
 # (field) alignment. Globe spin fades back in between these sky distances (px)
 # beyond the ring's edges, so the ring edges' blurred light stays with the ring.
 RING_FRONT_EDGE_PX = (3.0, 9.0)
+# Inside the near ring's edges over the globe the light is mostly ring, which ring
+# alignment places correctly; its share of the globe's misplacement (limb.placement_weight)
+# fades out over this many sky px inside the edges.
+RING_FRONT_INSIDE_PX = 2.0
 
 
 def _smoothstep(u):
@@ -220,6 +224,20 @@ class SaturnSceneModel(SceneModel):
         # Only the near half lies in front of the disc; the far half is hidden behind it.
         return (1.0 - _smoothstep((beyond - lo) / (hi - lo))) * (z >= 0)
 
+    def front_ring_inside(self, sx, sy):
+        """Share (0..1) of ring light where the near ring crosses the globe: 1 from
+        RING_FRONT_INSIDE_PX inside its edges, 0 outside them; numpy or torch. Zero for edge-on rings."""
+        if self.edge_on:
+            return 0.0 * sx
+        rt, (px, py) = self.ring_body, self.ring_plane
+        z = px * sx + py * sy
+        xb = rt[0, 0] * sx + rt[0, 1] * sy + rt[0, 2] * z
+        yb = rt[1, 0] * sx + rt[1, 1] * sy + rt[1, 2] * z
+        r = (xb * xb + yb * yb) ** 0.5
+        inside, outside = r - self.rings.inner_radius_px, self.rings.outer_radius_px - r
+        depth = (inside - (inside - outside).clip(0.0, None)) * self.ring_foreshortening  # The nearer edge.
+        return _smoothstep(depth / RING_FRONT_INSIDE_PX) * (z >= 0)
+
     def ring_turn_chord(self, t_src: float, t_ref: float) -> float:
         """In-plane distance a ring point moves between the two times, per unit ring radius."""
         g = self.globe
@@ -276,13 +294,17 @@ class SaturnSceneModel(SceneModel):
         invalid = info["moon"] | info["ring_degenerate"]
         return np.where(invalid, -1, region)
 
-    def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False):
+    def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False, placement: bool = False):
+        """With ``placement`` (and ``gain``) a fifth array: px each globe sample is kept off its spin
+        position by the limb taper and the near ring's alignment (``limb.placement_weight``)."""
         field_src = src if self.apply_field else replace(src, field_angle_rad=0.0)
         field_ref = ref if self.apply_field else replace(ref, field_angle_rad=0.0)
         fx, fy, fv = self.field_model.src_to_ref(x, y, field_src, field_ref)
         info = self.classify_detector(x, y, src) if self.moon is not None or self.edge_on else None
         valid = fv if info is None else fv & ~info['moon'] & ~info['ring_degenerate']
         if not self.apply_surface or self.globe.surface_rate_rad_s*(src.t_s-ref.t_s) == 0:
+            if placement:
+                return fx, fy, valid, np.ones(np.shape(fx)), np.zeros(np.shape(fx))
             return (fx, fy, valid, np.ones(np.shape(fx))) if gain else (fx, fy, valid)
         sx, sy = detector_to_sky(x, y, src.cx, src.cy)
         if self.apply_field:
@@ -325,9 +347,17 @@ class SaturnSceneModel(SceneModel):
         if not gain:
             return dx, dy, valid
         if not self.ld_power:
-            return dx, dy, valid, np.ones(np.shape(dx))
-        ratio = ld_ratio(np.asarray(mu_ref, dtype=np.float64), np.asarray(info['mu'], dtype=np.float64), self.ld_power)
-        return dx, dy, valid, 1. + keep*(blend*np.where(blend > 0, ratio - 1., 0.))
+            scale = np.ones(np.shape(dx))
+        else:
+            ratio = ld_ratio(np.asarray(mu_ref, dtype=np.float64), np.asarray(info['mu'], dtype=np.float64),
+                             self.ld_power)
+            scale = 1. + keep*(blend*np.where(blend > 0, ratio - 1., 0.))
+        if not placement:
+            return dx, dy, valid, scale
+        # Globe light deposited at fx + keep*blend*(g - f) belongs at g.
+        use = info['on_globe'] & visible
+        error = np.where(use, (1. - keep*blend) * np.hypot(gx - fx, gy - fy), 0.)
+        return dx, dy, valid, scale, error * (1. - self.front_ring_inside(sx, sy))
 
 
 def fit_saturn_geometry(image: np.ndarray) -> dict:

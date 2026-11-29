@@ -94,11 +94,13 @@ def bilinear_push(
     x_dest,
     dest_shape: tuple[int, int],
     valid: np.ndarray | None = None,
+    weights: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Scatter source samples onto a destination canvas with bilinear weights.
 
     This is the measurement backprojection (push) used by geometry-aware
-    accumulation. ``valid`` masks samples that must not contribute.
+    accumulation. ``valid`` masks samples that must not contribute; ``weights``
+    scales each sample's share (its value and its weight alike).
     """
     src = np.asarray(src, dtype=np.float64)
     y_dest = np.asarray(y_dest, dtype=np.float64)
@@ -118,6 +120,8 @@ def bilinear_push(
         (y0 + 1.0, x0 + 1.0, wy * wx),
     )
     src_flat = src
+    if weights is not None:
+        corners = tuple((yc, xc, wt * weights) for yc, xc, wt in corners)
     for yc, xc, wt in corners:
         yi = np.rint(yc).astype(np.int64)
         xi = np.rint(xc).astype(np.int64)

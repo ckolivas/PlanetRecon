@@ -104,6 +104,33 @@ left a faint arc. Within mu < 0.4 (the outer 8% of the radius), features are onl
 partly derotated: at most about 3 px of residual motion at the ends of a
 10-minute Jupiter capture, where limb darkening and blur already dominate.
 
+**Placement weight (long spans).** The limb taper, and Saturn's near ring over
+the globe (which keeps ring alignment, with globe spin fading back in 3-9 px
+beyond its edges), hold some globe light off its spin position. Within one
+capture that is under a pixel or two. A capture set spanning half an hour turns
+Saturn about 9 degrees, about 14 px at the disc centre, so frames from its first
+and last captures put that light up to 6 px from where it belongs at the limb and
+14 px beside the ring. On the 2026-11-24 L3 set (five 6-minute captures) that
+left an arc about 8 px inside the limb (mu 0.4, where the taper starts) and a box
+of steps where the ring crosses the globe, both obvious after sharpening; each
+capture alone was clean.
+
+Each sample's weight now falls from 1 to 0 as the distance between its deposited
+and spin positions grows from 1 to 3 px (`limb.PLACEMENT_PX`). The distance is
+the spin displacement less the part the map applies; inside the near ring's
+edges (fading over 2 px) the light is mostly ring, which ring alignment places
+correctly, so it is not counted. Those bands then come from the frames nearest
+the output epoch. Captures differ, though: seeing blurs each one's limb
+differently. When a frame's weight switched within a pixel, the switch from one
+mix of frames to another left a line of its own. So each frame's lost weight is
+widened by 6 px and its edge smoothed by a 3 px Gaussian, and the blurred limb
+just outside the disc comes from the same frames as the light just inside it. On
+a 1-in-50 subsample of the set, the arc and steps are gone with a 1-3 px
+tolerance. At 2-5 px they start to return. At 0.5-1.5 px they are also gone, but
+the bands are noisier, since fewer frames contribute. A capture of a few
+minutes misplaces limb light by under 1 px, so only the bands beside Saturn's
+ring change. There, frames more than about 1-2 minutes from the epoch count less.
+
 **Ring motion (Saturn).** Ring material turns with the planet. Spokes form
 near synchronous orbit and follow the planet's rotation: one tracked through
 the sharpened stacks of 2026-10-14 (12:05-12:28 UT) moved at 0.561 degrees per

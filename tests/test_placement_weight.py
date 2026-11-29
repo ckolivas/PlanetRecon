@@ -1,0 +1,87 @@
+"""Globe light that deposition keeps off its spin position counts less, and its share changes gradually."""
+import numpy as np
+import pytest
+
+from planetrecon.geometry.coords import detector_xy_grids
+from planetrecon.geometry.globe import GlobeParams
+from planetrecon.geometry.limb import PLACEMENT_PX, placement_weight
+from planetrecon.geometry.model import OblateGlobeModel, deposition_model
+from planetrecon.geometry.pose import FramePose
+from planetrecon.geometry.rings import RingParams
+from planetrecon.geometry.saturn import SaturnSceneModel
+from test_globe_limb_taper import devices
+
+SATURN_RATE = 1.6378e-4
+H, W, CX, CY, R = 200, 320, 160.3, 100.2, 60.
+
+
+def globe():
+    return GlobeParams(equatorial_radius_px=R, flattening=.1, pole_pa_rad=-.05, sub_obs_lat_rad=-.13,
+                       sub_obs_lon0_rad=0., surface_rate_rad_s=SATURN_RATE, reference_epoch_s=0.)
+
+
+def saturn():
+    return SaturnSceneModel(globe(), RingParams(1.5*R, 2.25*R, .35, None, None), apply_field=True,
+                            apply_surface=True, ld_power=.5)
+
+
+def deposit(model, dt, src=None):
+    x, y = detector_xy_grids(H, W)
+    src = src or FramePose(dt, .01, CX + .4, CY - .3)
+    return deposition_model(model).src_to_ref(x, y, src, FramePose(0., 0., CX, CY), gain=True, placement=True)
+
+
+def test_a_few_minutes_keeps_every_globe_sample():
+    # A single capture: spin moves limb light well under the tolerance.
+    *_, error = deposit(OblateGlobeModel(globe(), ld_power=.5), 180.)
+    assert error.max() < PLACEMENT_PX[0]
+    assert np.all(placement_weight(error) == 1.)
+
+
+def test_half_an_hour_drops_the_limb_band_gradually():
+    *_, error = deposit(OblateGlobeModel(globe(), ld_power=.5), 900.)
+    weight = placement_weight(error)
+    x, y = detector_xy_grids(H, W)
+    r = np.hypot(x - CX, y - CY)
+    assert error.max() > PLACEMENT_PX[1] and weight[r < .5*R].min() == 1.
+    assert weight[(r > .9*R) & (r < R) & (abs(y - CY) < 10)].mean() < .5  # Limb band along the equator.
+    # The share changes over several pixels, never as a step.
+    assert max(np.abs(np.diff(weight, axis=0)).max(), np.abs(np.diff(weight, axis=1)).max()) < .2
+
+
+def test_saturn_ring_light_over_the_globe_is_not_misplaced_globe_light():
+    model = saturn()
+    src = FramePose(900., 0., CX, CY)  # Field-free sky offsets are then x - CX, CY - y.
+    *_, error = deposit(model, 900., src)
+    x, y = detector_xy_grids(H, W)
+    sx, sy = x - CX, CY - y
+    on_globe = model.classify_detector(x, y, src)['on_globe']
+    inside = model.front_ring_inside(sx, sy)
+    cover = model.front_ring_cover(sx, sy)
+    assert np.all(error[on_globe & (inside == 1)] == 0)
+    # Globe light the ring alignment holds beside the ring's edges is misplaced by the spin.
+    beside = on_globe & (inside == 0) & (cover > .99) & (np.hypot(sx, sy) < .6*R)
+    assert beside.any() and error[beside].min() > PLACEMENT_PX[1]
+
+
+@pytest.mark.skipif('gpu' not in devices(), reason='CUDA unavailable')
+@pytest.mark.parametrize('kind', ['globe', 'saturn'])
+def test_cuda_placement_matches_the_cpu_model(kind):
+    from planetrecon.backends.torch_globe import TorchGlobeAccumulator
+    from planetrecon.backends.torch_saturn import TorchSaturnAccumulator
+    zero = np.zeros((H, W))
+    ref = FramePose(0., 0., CX, CY)
+    poses = [FramePose(dt, .01, CX + .4, CY - .3) for dt in (-900., 400.)]
+    if kind == 'globe':
+        model = OblateGlobeModel(globe(), ld_power=.5)
+        accumulator = TorchGlobeAccumulator((H, W), model, 'MONO', zero, zero, None, None)
+    else:
+        model = saturn()
+        accumulator = TorchSaturnAccumulator((H, W), model, 'MONO', zero, zero, None, None, zero, zero, ref)
+    for single in (True, False):
+        *_, placed = accumulator.placed_sample_map(poses[0] if single else poses, ref)
+        placed = placed.cpu().numpy()
+        for k, pose in enumerate(poses[:1] if single else poses):
+            *_, error = deposition_model(model).src_to_ref(*detector_xy_grids(H, W), pose, ref, gain=True,
+                                                           placement=True)
+            np.testing.assert_allclose(placed if single else placed[k], placement_weight(error), atol=1e-4)

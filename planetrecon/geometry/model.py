@@ -41,11 +41,13 @@ class FieldOnlyModel(SceneModel):
     apply_field = True
     apply_surface = False
 
-    def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False):
+    def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False, placement: bool = False):
         sx, sy = detector_to_sky(x, y, src.cx, src.cy)
         rx, ry = field_rotate_sky(sx, sy, ref.field_angle_rad - src.field_angle_rad)
         dx, dy = sky_to_detector(rx, ry, ref.cx, ref.cy)
         valid = np.isfinite(dx) & np.isfinite(dy)
+        if placement:
+            return dx, dy, valid, np.ones(np.shape(dx)), np.zeros(np.shape(dx))
         return (dx, dy, valid, np.ones(np.shape(dx))) if gain else (dx, dy, valid)
 
 
@@ -71,7 +73,9 @@ class OblateGlobeModel(SceneModel):
         self.apply_surface = bool(apply_surface)
         self.ld_power = float(ld_power)
 
-    def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False):
+    def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False, placement: bool = False):
+        """With ``placement`` (and ``gain``) a fifth array: px each globe sample is kept off its
+        spin position by the limb taper (``limb.placement_weight``); 0 for the exact map."""
         sx, sy = detector_to_sky(x, y, src.cx, src.cy)
         if not self.apply_surface or self.globe.surface_rate_rad_s * (src.t_s - ref.t_s) == 0:
             # No longitude change: avoid a lossy sphere round trip, especially
@@ -80,6 +84,8 @@ class OblateGlobeModel(SceneModel):
             rx, ry = field_rotate_sky(sx, sy, angle)
             dx, dy = sky_to_detector(rx, ry, ref.cx, ref.cy)
             valid = np.isfinite(dx) & np.isfinite(dy)
+            if placement:
+                return dx, dy, valid, np.ones(np.shape(dx)), np.zeros(np.shape(dx))
             return (dx, dy, valid, np.ones(np.shape(dx))) if gain else (dx, dy, valid)
         if self.apply_field:
             sky_x, sky_y = field_rotate_sky(sx, sy, -src.field_angle_rad)
@@ -113,9 +119,14 @@ class OblateGlobeModel(SceneModel):
         if not gain:
             return dx, dy, valid
         if not self.ld_power:
-            return dx, dy, valid, np.ones(np.shape(dx))
-        ratio = ld_ratio(np.where(use_globe, mu_ref, 1.), np.where(use_globe, mu_src, 1.), self.ld_power)
-        return dx, dy, valid, 1. + blend*np.where(blend > 0, ratio - 1., 0.)
+            scale = np.ones(np.shape(dx))
+        else:
+            ratio = ld_ratio(np.where(use_globe, mu_ref, 1.), np.where(use_globe, mu_src, 1.), self.ld_power)
+            scale = 1. + blend*np.where(blend > 0, ratio - 1., 0.)
+        if not placement:
+            return dx, dy, valid, scale
+        error = np.where(use_globe, (1. - blend) * np.hypot(det_sx - bg_sx, det_sy - bg_sy), 0.)
+        return dx, dy, valid, scale, error
 
 
 def deposition_model(model: SceneModel) -> SceneModel:

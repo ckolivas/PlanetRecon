@@ -71,11 +71,11 @@ def pull(image, x, y, valid, per_pose):
 
 
 @triton.jit
-def _scatter(x_ptr, y_ptr, valid_ptr, values_ptr, score_ptr, demo_ptr, cfa_ptr, labels_ptr,
+def _scatter(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, score_ptr, demo_ptr, cfa_ptr, labels_ptr,
              accum_ptr, weight_ptr, demo_accum_ptr, demo_weight_ptr, globe_ptr, ring_ptr, covered_ptr,
              total, plane, H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, SCORE_MAP: tl.constexpr,
              CFA: tl.constexpr, DEMO: tl.constexpr, LAYERS: tl.constexpr, GLOBE: tl.constexpr,
-             NEAR: tl.constexpr, FAR: tl.constexpr, BLOCK: tl.constexpr):
+             NEAR: tl.constexpr, FAR: tl.constexpr, SW: tl.constexpr, BLOCK: tl.constexpr):
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     inside = i < total
     frame = i // plane
@@ -98,6 +98,8 @@ def _scatter(x_ptr, y_ptr, valid_ptr, values_ptr, score_ptr, demo_ptr, cfa_ptr, 
     fy = y - fy0
     if not SCORE_MAP:
         scalar = tl.load(score_ptr + frame, inside, other=0.)
+    if SW:
+        share = tl.load(sw_ptr + i, inside, other=0.)
     if LAYERS:
         label = tl.load(labels_ptr + i, inside, other=0)
     if CFA:
@@ -113,6 +115,8 @@ def _scatter(x_ptr, y_ptr, valid_ptr, values_ptr, score_ptr, demo_ptr, cfa_ptr, 
             keep = valid & (xx >= 0) & (xx < W) & (yy >= 0) & (yy < H)
             index = tl.minimum(tl.maximum(yy, 0), H - 1) * W + tl.minimum(tl.maximum(xx, 0), W - 1)
             weight = wy * wx * keep.to(tl.float64)
+            if SW:
+                weight = weight * share
             covered += weight
             if SCORE_MAP:
                 weighted = weight * tl.load(score_ptr + frame * plane + index, keep, other=0.)
@@ -140,9 +144,9 @@ def _scatter(x_ptr, y_ptr, valid_ptr, values_ptr, score_ptr, demo_ptr, cfa_ptr, 
 
 
 @triton.jit
-def _stage(x_ptr, y_ptr, valid_ptr, values_ptr, cfa_ptr, stage_ptr, total, plane,
+def _stage(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, cfa_ptr, stage_ptr, total, plane,
            H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, NS: tl.constexpr, CFA: tl.constexpr,
-           BLOCK: tl.constexpr):
+           SW: tl.constexpr, BLOCK: tl.constexpr):
     """Each frame's unweighted bilinear deposit into its own staging rows (frame, pixel, NS):
     CFA (acc R G B, weight R G B) or (acc 0..C-1, weight)."""
     i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -168,6 +172,8 @@ def _stage(x_ptr, y_ptr, valid_ptr, values_ptr, cfa_ptr, stage_ptr, total, plane
     if CFA:
         channel = tl.load(cfa_ptr + source, inside, other=0)
         sample = tl.load(values_ptr + i, inside, other=0.)
+    if SW:
+        share = tl.load(sw_ptr + i, inside, other=0.)
     row = frame.to(tl.int64) * plane
     for dy in tl.static_range(2):
         wy = fy if dy == 1 else 1. - fy
@@ -178,6 +184,8 @@ def _stage(x_ptr, y_ptr, valid_ptr, values_ptr, cfa_ptr, stage_ptr, total, plane
             keep = valid & (xx >= 0) & (xx < W) & (yy >= 0) & (yy < H)
             index = tl.minimum(tl.maximum(yy, 0), H - 1) * W + tl.minimum(tl.maximum(xx, 0), W - 1)
             weight = wy * wx * keep.to(tl.float64)
+            if SW:
+                weight = weight * share
             add = keep & (weight != 0.)
             out = stage_ptr + (row + index) * NS
             if CFA:
@@ -246,7 +254,7 @@ STAGE_BYTES = 1 << 28
 
 
 def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=None, layer_sums=None,
-            layer_codes=(0, 0, 0), bins=None):
+            layer_codes=(0, 0, 0), bins=None, sample_weight=None):
     """Accumulate frames (B, h, w) at mapped coordinates into resident sums.
 
     ``values`` is (B, hw, C); ``score`` (B,) per frame or (B, hw) in destination
@@ -255,6 +263,7 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
     also adds each frame into up to S rank-bin sums (slot -1: none): bin k of
     ``bin_accum``/``bin_weight`` (k, ...) like ``accum``/``weight`` gets the frame
     weighted by its destination map instead of ``score``, from the same corners.
+    ``sample_weight`` (B, hw), if given, scales each source sample's share in every sum.
     Returns the bilinear coverage of each frame.
 
     The main, demosaic and layer sums take each corner directly (they stay in cache).
@@ -275,14 +284,15 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
     dummy = covered
     globe, ring = layer_sums if layer_sums is not None else (dummy, dummy)
     total, block = x.numel(), 256
+    shares = dummy if sample_weight is None else sample_weight.reshape(n, plane).contiguous()
     _scatter[(triton.cdiv(total, block),)](
-        x, y, valid, values.contiguous(), score.contiguous(),
+        x, y, valid, shares, values.contiguous(), score.contiguous(),
         dummy if demo is None else demo.contiguous(), dummy if cfa is None else cfa,
         dummy if labels is None else labels.contiguous(),
         accum, weight, dummy if demo_accum is None else demo_accum, dummy if demo_weight is None else demo_weight,
         globe, ring, covered, total, plane, H=h, W=w, C=channels, SCORE_MAP=score.ndim == 2,
         CFA=cfa is not None, DEMO=demo is not None, LAYERS=labels is not None,
-        GLOBE=layer_codes[0], NEAR=layer_codes[1], FAR=layer_codes[2], BLOCK=block,
+        GLOBE=layer_codes[0], NEAR=layer_codes[1], FAR=layer_codes[2], SW=sample_weight is not None, BLOCK=block,
         enable_fp_fusion=False)
     if bins is None:
         return covered
@@ -299,9 +309,9 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
         part.zero_()
         count = (end - begin) * plane
         _stage[(triton.cdiv(count, block),)](
-            x[begin:end], y[begin:end], valid[begin:end], values[begin:end].contiguous(),
-            dummy if cfa is None else cfa, part, count, plane, H=h, W=w, C=channels, NS=columns,
-            CFA=cfa is not None, BLOCK=block, enable_fp_fusion=False)
+            x[begin:end], y[begin:end], valid[begin:end], shares[begin:end] if sample_weight is not None else dummy,
+            values[begin:end].contiguous(), dummy if cfa is None else cfa, part, count, plane, H=h, W=w, C=channels,
+            NS=columns, CFA=cfa is not None, SW=sample_weight is not None, BLOCK=block, enable_fp_fusion=False)
         pairs = sorted((int(k), f, s) for f, row in enumerate(table[begin:end]) for s, k in enumerate(row) if k >= 0)
         if not pairs:
             continue
@@ -326,11 +336,13 @@ PARAMETERS = 28
 
 
 @triton.jit
-def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid, out_gain, out_globe, total, plane,
-               W: tl.constexpr, EXPLICIT: tl.constexpr, FIELD: tl.constexpr, TAPER: tl.constexpr, GAIN: tl.constexpr,
-               GLOBE: tl.constexpr, F32: tl.constexpr, BLOCK: tl.constexpr):
+def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid, out_gain, out_globe, out_spin,
+               out_moved, total, plane, W: tl.constexpr, EXPLICIT: tl.constexpr, FIELD: tl.constexpr,
+               TAPER: tl.constexpr, GAIN: tl.constexpr, GLOBE: tl.constexpr, PLACE: tl.constexpr, F32: tl.constexpr,
+               BLOCK: tl.constexpr):
     """Rotating-globe map. The field mapping and the outputs are float64; the sphere intersection
-    and its spin displacement run in float32 with F32 (backends.precision.GLOBE_MAP)."""
+    and its spin displacement run in float32 with F32 (backends.precision.GLOBE_MAP). With PLACE
+    also each globe sample's spin displacement and the part of it the map applies (px)."""
     DT: tl.constexpr = tl.float32 if F32 else tl.float64
     # One row of programs per pose: its parameters are uniform scalar loads.
     pixel = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
@@ -431,6 +443,10 @@ def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid,
         valid = (ox == ox) & (oy == oy) & (tl.abs(ox) < float('inf')) & (tl.abs(oy) < float('inf'))
         if GAIN:
             tl.store(out_gain + i, (1. + blend * tl.where(blend > 0, ratio - 1., 0.)).to(tl.float64), inside)
+        if PLACE:
+            spin = tl.where(use, tl.sqrt(dx * dx + dy * dy), 0.).to(tl.float64)
+            tl.store(out_spin + i, spin, inside)
+            tl.store(out_moved + i, blend.to(tl.float64) * spin, inside)
     else:
         ox = tl.where(use, sx + dx.to(tl.float64), sx) + cx
         oy = cy - tl.where(use, sy + dy.to(tl.float64), sy)
@@ -438,6 +454,10 @@ def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid,
             & (~on_globe | visible)
         if GAIN:
             tl.store(out_gain + i, tl.where(use, ratio, 1.).to(tl.float64), inside)
+        if PLACE:
+            spin = tl.where(use, tl.sqrt(dx * dx + dy * dy), 0.).to(tl.float64)
+            tl.store(out_spin + i, spin, inside)
+            tl.store(out_moved + i, spin, inside)
     tl.store(out_x + i, ox, inside)
     tl.store(out_y + i, oy, inside)
     tl.store(out_valid + i, valid.to(tl.int8), inside)
@@ -446,13 +466,15 @@ def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid,
 
 
 def globe_map(params, shape, globe, *, x=None, y=None, field=True, limb_taper=None, ld_power=None, dtype=None,
-              source_globe=False):
+              source_globe=False, placement=False):
     """Rotating-globe mapping for B poses (``params`` is (B, PARAMETERS)): x, y, valid of (B, h, w).
 
     With ``ld_power`` also each sample's limb-darkening gain (geometry.limb). The sphere
     intersection runs in ``dtype`` (default ``backends.precision.GLOBE_MAP``, for depositing
     samples; rendered predictions pass float64); coordinates stay float64. With
-    ``source_globe`` also the visible near-side globe pixels at each source pose.
+    ``placement`` also each globe sample's spin displacement and the part of it applied
+    (px; see geometry.limb.placement_weight). With ``source_globe`` also the visible
+    near-side globe pixels at each source pose.
     """
     from planetrecon.backends import precision
     from planetrecon.geometry.limb import LD_MU_FLOOR
@@ -462,6 +484,7 @@ def globe_map(params, shape, globe, *, x=None, y=None, field=True, limb_taper=No
     out_y, out_valid = torch.empty_like(out_x), torch.empty((n, h, w), device=params.device, dtype=torch.int8)
     out_gain = torch.empty_like(out_x) if ld_power is not None else out_x
     out_globe = torch.empty_like(out_valid) if source_globe else out_valid
+    out_spin, out_moved = (torch.empty_like(out_x), torch.empty_like(out_x)) if placement else (out_x, out_x)
     explicit = x is not None
     if explicit:
         x, y = x.expand(n, h, w).contiguous(), y.expand(n, h, w).contiguous()
@@ -473,10 +496,11 @@ def globe_map(params, shape, globe, *, x=None, y=None, field=True, limb_taper=No
                              device=params.device, dtype=torch.float64)
     _globe_map[(triton.cdiv(h * w, block), n)](
         x if explicit else out_x, y if explicit else out_y, params.contiguous(), constants, out_x, out_y, out_valid,
-        out_gain, out_globe, total, h * w, W=w, EXPLICIT=explicit, FIELD=field, TAPER=limb_taper is not None,
-        GAIN=ld_power is not None, GLOBE=source_globe, F32=(dtype or precision.GLOBE_MAP) == torch.float32,
-        BLOCK=block, enable_fp_fusion=False)
+        out_gain, out_globe, out_spin, out_moved, total, h * w, W=w, EXPLICIT=explicit, FIELD=field,
+        TAPER=limb_taper is not None, GAIN=ld_power is not None, GLOBE=source_globe, PLACE=placement,
+        F32=(dtype or precision.GLOBE_MAP) == torch.float32, BLOCK=block, enable_fp_fusion=False)
     out = (out_x, out_y, out_valid.bool()) + ((out_gain,) if ld_power is not None else ())
+    out = out + ((out_spin, out_moved) if placement else ())
     return out + ((out_globe.bool(),) if source_globe else ())
 
 
@@ -487,13 +511,17 @@ def _smoothstep(u):
 
 
 @triton.jit
-def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, params_ptr, constants_ptr, plane,
-                   W: tl.constexpr, EXPLICIT: tl.constexpr, FIELD: tl.constexpr, FRONT: tl.constexpr,
-                   MOTION: tl.constexpr, GAIN: tl.constexpr, CLEARANCE: tl.constexpr, BLOCK: tl.constexpr):
+def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in_spin, in_moved, out_spin,
+                   out_moved, params_ptr, constants_ptr, plane, W: tl.constexpr, EXPLICIT: tl.constexpr,
+                   FIELD: tl.constexpr, FRONT: tl.constexpr, MOTION: tl.constexpr, GAIN: tl.constexpr,
+                   PLACE: tl.constexpr, CLEARANCE: tl.constexpr, BLOCK: tl.constexpr):
     """Saturn's additions to the globe map (TorchSaturnWarp.front_ring, ring_motion), fused.
 
     The near ring over the globe returns to field alignment; ring points then turn with
     the planet, faded by ``ring_motion_weight``. Same arithmetic as the torch versions.
+    With PLACE (and FRONT) the globe's spin displacement and its applied part follow:
+    the ring alignment keeps ``keep`` of the applied part, and ring light inside the
+    near ring's edges is not globe light.
     """
     pixel = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     inside = pixel < plane
@@ -539,6 +567,11 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, pa
         keep = 1. - cover
         if GAIN:
             tl.store(out_gain + i, 1. + keep * (tl.load(in_gain + i, inside, other=1.) - 1.), inside)
+        if PLACE:
+            near = tl.minimum(r - inner, outer - r) * tl.load(constants_ptr + 10)
+            globe = 1. - _smoothstep(near / tl.load(constants_ptr + 25)) * (z >= 0).to(tl.float64)
+            tl.store(out_spin + i, globe * tl.load(in_spin + i, inside, other=0.), inside)
+            tl.store(out_moved + i, globe * keep * tl.load(in_moved + i, inside, other=0.), inside)
         ox = fx + keep * (ox - fx)
         oy = fy + keep * (oy - fy)
     elif GAIN:
@@ -569,21 +602,27 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, pa
     tl.store(out_y + i, oy, inside)
 
 
-def saturn_extras(params, constants, out_x, out_y, gain, *, x=None, y=None, field, front, motion, clearance):
-    """Apply ``_saturn_extras`` to mapped (B, h, w) coordinates; returns new x, y and gain."""
+def saturn_extras(params, constants, out_x, out_y, gain, *, x=None, y=None, field, front, motion, clearance,
+                  placement=None):
+    """Apply ``_saturn_extras`` to mapped (B, h, w) coordinates; returns new x, y, gain and
+    ``placement`` (the globe map's (spin, moved) pair, or None)."""
     n, h, w = out_x.shape
     new_x, new_y = torch.empty_like(out_x), torch.empty_like(out_y)
     new_gain = torch.empty_like(gain) if gain is not None else new_x
+    place = placement is not None and front
+    spin, moved = (placement[0].contiguous(), placement[1].contiguous()) if place else (new_x, new_x)
+    new_spin, new_moved = (torch.empty_like(spin), torch.empty_like(moved)) if place else (new_x, new_x)
     explicit = x is not None
     if explicit:
         x, y = x.expand(n, h, w).contiguous(), y.expand(n, h, w).contiguous()
     block = 256
     _saturn_extras[(triton.cdiv(h * w, block), n)](
         x if explicit else out_x, y if explicit else out_y, out_x.contiguous(), out_y.contiguous(),
-        gain.contiguous() if gain is not None else out_x, new_x, new_y, new_gain, params, constants, h * w, W=w,
-        EXPLICIT=explicit, FIELD=field, FRONT=front, MOTION=motion, GAIN=gain is not None, CLEARANCE=clearance,
-        BLOCK=block, enable_fp_fusion=False)
-    return new_x, new_y, (new_gain if gain is not None else None)
+        gain.contiguous() if gain is not None else out_x, new_x, new_y, new_gain, spin, moved, new_spin, new_moved,
+        params, constants, h * w, W=w, EXPLICIT=explicit, FIELD=field, FRONT=front, MOTION=motion,
+        GAIN=gain is not None, PLACE=place, CLEARANCE=clearance, BLOCK=block, enable_fp_fusion=False)
+    return (new_x, new_y, (new_gain if gain is not None else None),
+            (new_spin, new_moved) if place else placement)
 
 
 @triton.jit
