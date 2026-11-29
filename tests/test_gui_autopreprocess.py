@@ -89,7 +89,7 @@ def test_loading_capture_automatically_displays_cached_quality(monkeypatch, tmp_
         if entry == 'restored':
             for _ in range(5):
                 app.processEvents()
-            assert win.path is None and win.job is None and win.frame_job is None
+            assert win.path is None and win.job is None and win.frame_source is None
             assert not calls and win.input_image is None
             assert win.quality_plot.selection is None
             assert not win.cancel_btn.isEnabled() and not win.stack_btn.isEnabled()
@@ -106,10 +106,12 @@ def test_loading_capture_automatically_displays_cached_quality(monkeypatch, tmp_
         assert not hasattr(win, 'inspect_btn')
         assert win.preprocessing_info['status'] == {'valid': 'ready', 'invalid': 'invalid', 'missing': 'missing'}[cached]
         assert cache.exists() == (cached != 'missing')
+        # Without a cache the first frame is read directly, with no worker.
         assert len(calls) == int(cached != 'missing')
+        assert all(call['inspect_only'] for call in calls)
+        assert win.input_image is not None and win.view.currentText() == 'Input'
+        assert win.quality_plot.frame_count == 8 and win.quality_plot.preview_index == 0
         if cached != 'missing':
-            assert calls[0]['inspect_only']
-            assert win.input_image is not None
             assert cache.stat().st_mtime_ns == stamp
         if cached == 'valid':
             assert win.quality_plot.selection is not None

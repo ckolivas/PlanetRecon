@@ -163,7 +163,6 @@ def test_graph_clicks_load_original_frames_in_both_orders(gui, tmp_path):
         point = rect.center()
         point.setX(rect.left() + rank / 5 * rect.width())
         QTest.mouseClick(plot.canvas, Qt.MouseButton.LeftButton, pos=point.toPoint())
-        pump(app, lambda: win.frame_job is None)
 
     click(1)
     assert plot.preview_index == 1
@@ -185,35 +184,55 @@ def test_graph_clicks_load_original_frames_in_both_orders(gui, tmp_path):
     assert win.last_result is None and not win.cancel_btn.isEnabled()
 
 
-def test_latest_click_wins_and_new_capture_clears_preview(gui, tmp_path, monkeypatch):
+def test_any_frame_is_browsable_without_preprocessing_and_new_capture_clears_it(gui, tmp_path, monkeypatch):
     from planetrecon.io.ser import write_ser
     from planetrecon.gui import app as module
     app, win = gui
     frames = np.arange(6*12*16, dtype='u2').reshape(6, 12, 16)
     win.path = write_ser(tmp_path/'frames.ser', frames)
-    win._start(inspect_only=True)
-    pump(app, lambda: win.job is None)
+    win._capture_ready()  # No preprocessing cache: the first frame still loads, directly.
+    assert win.job is None
+    plot = win.quality_plot
+    assert win.preprocessing_info['status'] == 'missing' and plot.selection is None
+    assert plot.frame_count == 6 and plot.preview_index == 0 and plot.frame_spin.isEnabled()
+    np.testing.assert_array_equal(win.input_image, frames[0])
+    # Browsing reads the frame in this process, without a worker or preprocessing.
+    monkeypatch.setattr(module, 'start_stack_job', lambda *a, **k: pytest.fail('started a job to browse'))
+    plot.frame_spin.setValue(5)
+    assert plot.preview_index == 4 and plot.frame_slider.value() == 4
+    np.testing.assert_array_equal(win.quality_frame_image, frames[4])
+    assert 'Frame 5 of 6 · not preprocessed' in plot.frame_label.text()
+    plot.frame_slider.setValue(2)
+    assert plot.preview_index == 2 and plot.frame_spin.value() == 3
+    np.testing.assert_array_equal(win.quality_frame_image, frames[2])
+    # Graph clicks move the frame controls too.
     win._set_preprocessing(report())
-    calls = []
-    start_job = module.start_stack_job
-    def start(*args, **kwargs):
-        calls.append(kwargs['preview_frame'])
-        return start_job(*args, **kwargs)
-    monkeypatch.setattr(module, 'start_stack_job', start)
-    for index in (1, 2, 5):
-        win._request_quality_frame(index)
-    pump(app, lambda: win.frame_job is None)
-    assert calls == [1, 5]
-    assert win.quality_plot.preview_index == 5
-    np.testing.assert_array_equal(win.quality_frame_image, frames[5])
-    win._request_quality_frame(3)
-    old_job = win.frame_job
+    win._request_quality_frame(5)
+    assert plot.frame_spin.value() == 6 and plot.frame_slider.value() == 5
+    source = win.frame_source
+    assert source is not None
+    monkeypatch.undo()
     win.path = tmp_path/'different.ser'
+    write_ser(win.path, frames[:3] + 1000)
     win._capture_ready()
-    assert win.frame_job is None and not old_job.process.is_alive()
-    assert win.quality_plot.preview_index is None
-    assert win.quality_plot.frame_image.image.isNull()
-    assert win.quality_frame_image is None and not win.frame_timer.isActive()
+    # The new capture's own first frame replaces the old preview, read without a worker.
+    assert win.job is None and win.frame_source is not source
+    assert win.quality_plot.frame_count == 3 and win.quality_plot.preview_index == 0
+    np.testing.assert_array_equal(win.quality_frame_image, frames[0] + 1000)
+    np.testing.assert_array_equal(win.input_image, frames[0] + 1000)
+
+
+def test_opening_a_capture_shows_its_first_frame_not_the_previous_result(gui, tmp_path, monkeypatch):
+    from planetrecon.io.ser import write_ser
+    app, win = gui
+    frames = np.arange(4*12*16, dtype='u2').reshape(4, 12, 16) + 7
+    capture = write_ser(tmp_path/'new.ser', frames)
+    win.view.setCurrentText('Result')
+    monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileNames', lambda *a: ([str(capture)], ''))
+    win._choose()
+    assert win.job is None and win.view.currentText() == 'Input'
+    np.testing.assert_array_equal(win.input_image, frames[0])
+    assert win.preprocess_btn.isEnabled() and win.stack_btn.isEnabled()
 
 
 @pytest.mark.parametrize('color', ['mono', 'BGR', 'RGGB'])

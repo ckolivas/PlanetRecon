@@ -504,6 +504,7 @@ class SERWindow:
         Opening only displays the cache; a batch validates it, as do exports.
         """
         self._clear_frames()
+        self.quality_plot.set_frame_count(0)
         self.source_label.setText(str(self.path))
         cached = self._cache_exists()
         self.preprocessing_info = {'status': 'unverified', 'reason': (
@@ -679,6 +680,7 @@ class SERWindow:
         white = min(1.43 * maximum, (1 << bit_depth) - 1 if bit_depth <= 16 else float('inf'))
         # One linear mapping for the whole capture keeps frames comparable.
         self.levels = (black, max(black + 1., white))
+        self.quality_plot.set_frame_count(meta.get('n_frames', 0))
         try:
             frame = self._read_frame(payload.get('input_frame_index', 0))
         except (OSError, ValueError, IndexError):
@@ -751,7 +753,7 @@ class SERWindow:
 
     def _frame_requested(self, index):
         if (self.path is None or self.config is None or self.job is not None or self.closing
-                or not 0 <= index < len(self.quality_plot.selected)):
+                or not 0 <= index < self.quality_plot.frame_count):
             return
         try:
             self._display_frame(self._read_frame(index))

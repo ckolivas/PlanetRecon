@@ -4,7 +4,8 @@ from __future__ import annotations
 import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPen
-from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QLabel, QSplitter, QToolTip, QVBoxLayout, QWidget
+from PySide6.QtWidgets import (QCheckBox, QComboBox, QHBoxLayout, QLabel, QSlider, QSpinBox, QSplitter, QToolTip,
+                               QVBoxLayout, QWidget)
 
 from planetrecon.pipeline.preprocess import FrameSelection, quality_range
 from planetrecon.ser_export import export_frame_mask
@@ -30,6 +31,8 @@ class QualityPlot(QWidget):
         self.mode = 'quality_range'
         self.preview_index = None
         self.browsing_enabled = True
+        self.frame_count = 0
+        self._syncing = False
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 8, 8, 8)
         layout.setSpacing(2)
@@ -71,6 +74,22 @@ class QualityPlot(QWidget):
         preview = QWidget()
         preview_layout = QVBoxLayout(preview)
         preview_layout.setContentsMargins(0, 0, 0, 0)
+        # Any frame of the capture can be shown, preprocessed or not.
+        browse = QHBoxLayout()
+        browse.addWidget(QLabel('Frame'))
+        self.frame_spin = QSpinBox()
+        self.frame_spin.setRange(1, 1)
+        self.frame_spin.setKeyboardTracking(False)
+        self.frame_spin.setToolTip('Show this capture frame (1 is the first captured).')
+        self.frame_spin.valueChanged.connect(lambda value: self._browse(value - 1))
+        browse.addWidget(self.frame_spin)
+        self.frame_slider = QSlider(Qt.Orientation.Horizontal)
+        self.frame_slider.setRange(0, 0)
+        self.frame_slider.setToolTip('Drag through the capture in recorded order; the frame loads on release.')
+        self.frame_slider.valueChanged.connect(self._slider_moved)
+        self.frame_slider.sliderReleased.connect(lambda: self._browse(self.frame_slider.value()))
+        browse.addWidget(self.frame_slider, 1)
+        preview_layout.addLayout(browse)
         self.frame_label = QLabel('First frame appears when the capture is loaded.')
         self.frame_label.setWordWrap(True)
         preview_layout.addWidget(self.frame_label)
@@ -83,6 +102,54 @@ class QualityPlot(QWidget):
         self.splitter.setSizes([280, 230])
         layout.addWidget(self.splitter, 1)
         self.set_report({}, 100, 'quality_range', True)
+        self.set_frame_count(0)
+
+    def set_frame_count(self, count):
+        """Frames of the open capture that can be browsed (0: none open)."""
+        self.frame_count = max(0, int(count))
+        self._syncing = True
+        try:
+            self.frame_spin.setRange(1, max(1, self.frame_count))
+            self.frame_slider.setRange(0, max(0, self.frame_count - 1))
+            self.frame_slider.setPageStep(max(1, self.frame_count // 100))
+        finally:
+            self._syncing = False
+        self._browse_controls()
+
+    def _browse_controls(self):
+        usable = self.browsing_enabled and self.frame_count > 0
+        self.frame_spin.setEnabled(usable)
+        self.frame_slider.setEnabled(usable)
+
+    def _show_index(self, index):
+        """Move the frame controls to ``index`` without requesting it again."""
+        if index is None or not 0 <= index < max(self.frame_count, 1):
+            return
+        self._syncing = True
+        try:
+            self.frame_spin.setValue(index + 1)
+            self.frame_slider.setValue(index)
+        finally:
+            self._syncing = False
+
+    def _slider_moved(self, index):
+        if self._syncing:
+            return
+        self._syncing = True
+        try:
+            self.frame_spin.setValue(index + 1)
+        finally:
+            self._syncing = False
+        if not self.frame_slider.isSliderDown():
+            self._browse(index)
+
+    def _browse(self, index):
+        if self._syncing or not self.browsing_enabled or not 0 <= index < self.frame_count:
+            return
+        if index == self.preview_index:
+            return
+        self._show_index(index)
+        self.frameRequested.emit(index)
 
     def clear_preview(self):
         self.preview_index = None
@@ -93,6 +160,7 @@ class QualityPlot(QWidget):
 
     def set_frame_preview(self, index, image):
         self.preview_index = index
+        self._show_index(index)
         self.frame_image.image = image
         self.frame_image.update()
         self._frame_caption()
@@ -100,6 +168,7 @@ class QualityPlot(QWidget):
 
     def loading_frame(self, index):
         self.clear_preview()
+        self._show_index(index)
         description = (self.frame_description(index).replace('\n', ' · ')
                        if self.selection is not None and index < len(self.selected)
                        else f'Frame {index + 1:,}')
@@ -107,13 +176,16 @@ class QualityPlot(QWidget):
 
     def set_browsing_enabled(self, enabled):
         self.browsing_enabled = enabled
+        self._browse_controls()
         self.canvas.setCursor(Qt.CursorShape.CrossCursor if enabled else Qt.CursorShape.ArrowCursor)
 
     def _frame_caption(self):
         if self.preview_index is not None:
             index = self.preview_index
             description = (self.frame_description(index) if self.selection is not None
-                           and index < len(self.selected) else f'Frame {index + 1}')
+                           and index < len(self.selected) else
+                           f'Frame {index + 1:,}' + (f' of {self.frame_count:,}' if self.frame_count else '')
+                           + ('' if self.selection is not None else ' · not preprocessed'))
             self.frame_label.setText(description.replace('\n', ' · '))
 
     def set_report(self, report, percent, mode, enabled, *, minimum_quality=None):

@@ -659,8 +659,9 @@ and no rotation rate is prefilled for that capture.
 ## Frame quality display
 
 The desktop **Frame quality** tab shows the validated per-frame preprocessing
-measurements. Opening a capture with a cache automatically validates it and
-loads the input preview and graph. Startup restores preferences without reopening
+measurements. Opening a capture always loads its first captured frame as the input
+preview (never a previous capture's image or result); with a cache it also loads the
+graph. Startup restores preferences without reopening
 the previous capture; a capture explicitly passed as a launch argument is opened.
 Validation reports frame progress and can be cancelled. A missing or incompatible cache
 can be refreshed with **Preprocess**, which also loads the preview and graph
@@ -679,13 +680,15 @@ the capture median, on its own scale from zero, so passing cloud shows as dips;
 it needs a cache made with the brightness measurements. Toggling **Compensate
 variable transparency** reloads the graph with the scores the stack will use.
 
-The first capture frame appears below the graph. Click the graph or its mask
-strip to display that observation, including screened-out frames. In quality-rank
+The first capture frame appears below the graph. **Frame** (a number box and a slider
+in capture order) shows any frame of the capture, preprocessed or not; the slider
+loads its frame on release. Click the graph or its mask strip to display that
+observation, including screened-out frames. In quality-rank
 view, clicks map back to the original capture frame number. A white marker shows
 the displayed frame. Drag the divider to resize the graph and image. Display
 levels stay fixed to the first frame so brightness changes remain visible.
-Frame browsing reads only the requested observation in a background worker;
-rapid clicks keep the latest request without queuing every intervening frame.
+Frame browsing reads only the requested observation, in the window's own process
+with the capture interpretation of the loaded preview, so it is immediate.
 
 The dashed marker follows **Upper quality range (%)** immediately. Selection
 uses the stacker's exact strict cutoff and screening mask; 100% and a flat range

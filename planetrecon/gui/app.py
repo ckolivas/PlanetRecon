@@ -171,8 +171,8 @@ class MainWindow:
             frame_selection_mode='quality_range')
         self.path = Path(path) if path else None
         self.job: JobHandle | None = None
-        self.frame_job: JobHandle | None = None
-        self.frame_pending = None
+        # The open capture, read in this process for frame browsing.
+        self.frame_source = None
         self.quality_frame_image = None
         self.quality_levels = None
         self.last_result = None
@@ -215,9 +215,6 @@ class MainWindow:
                     owner._draw()
 
         self.window = OwnedWindow()
-        self.frame_timer = QTimer(self.window)
-        self.frame_timer.setInterval(50)
-        self.frame_timer.timeout.connect(self._poll_frame_preview)
         self.redraw_timer = QTimer(self.window)
         self.redraw_timer.setSingleShot(True)
         self.redraw_timer.setInterval(0)
@@ -705,6 +702,7 @@ class MainWindow:
             self.input_stride = 1
             self.input_metadata = {}
             self.input_max = None
+            self.view.setCurrentText('Input')
             self._capture_ready()
             self._save_settings()
             self._draw()
@@ -726,8 +724,9 @@ class MainWindow:
         return str(path)
 
     def _capture_ready(self):
-        """Load cached measurements and the preview without starting a stack."""
+        """Load the first frame and any cached measurements without starting a stack."""
         self._clear_quality_preview()
+        self.quality_plot.set_frame_count(0)
         self.controls.suggest_capture_planet(self.path)
         cache = self.path.with_name(self.path.name + '.planetrecon-preprocess.npz')
         self.preprocessing_info = (
@@ -735,12 +734,36 @@ class MainWindow:
             if cache.is_file() else
             {'status': 'missing', 'reason': 'No preprocessing cache. Preprocessing starts when Stack is clicked, or when requested with Preprocess.'})
         self._refresh_preprocessing()
+        # The first captured frame always replaces the previous capture's image.
         if cache.is_file():
             # Display only: processing workflows validate the cache when they use it.
             self.gpu_retry = None
             self._start(inspect_only=True, verify_cache=False)
         else:
+            self._load_first_frame()
+
+    def _load_first_frame(self):
+        """Without a cache there is nothing to validate: read the first frame and the capture's
+        metadata here, as frame browsing does, leaving Preprocess and Stack available."""
+        from planetrecon.geometry.pose import capture_timing
+        try:
+            self.config = self.controls.configuration()
+            payload = self._read_quality_frame(0)
+            source = self.frame_source
+            payload.update(source_metadata=source.metadata().as_dict(),
+                           capture_timing=capture_timing(source, cadence_s=self.config.cadence_s))
+            self._set_input(payload)
+        except (OSError, ValueError, TypeError, IndexError, KeyError) as exc:
+            self._stop_frame_preview()
+            self.error.setText(f'Could not read the first frame of {self.path.name}: {exc}')
             self.status.setText('Capture selected. Click Preprocess to measure frame quality, or Stack to process.')
+            return
+        self.view.setCurrentText('Input')
+        self.details.setPlainText(json.dumps(payload['source_metadata'], indent=2))
+        self._fit_levels()
+        self._draw()
+        self.status.setText('First frame loaded; browse any frame under Frame quality. Click Preprocess to '
+                            'measure frame quality, or Stack to process.')
 
     def _preprocess(self):
         self.gpu_retry = None
@@ -888,6 +911,7 @@ class MainWindow:
         self.input_stride = int(payload.get('input_stride', 1))
         meta = payload['source_metadata']
         self.input_metadata = meta
+        self.quality_plot.set_frame_count(meta.get('n_frames', 0))
         exposure = meta.get('extras', {}).get('exposure_s', {}).get('value')
         self.controls.fields['exposure_s'].setPlaceholderText(
             f'Automatic: {exposure:.6g} s' if exposure is not None else 'No recorded exposure')
@@ -924,55 +948,33 @@ class MainWindow:
 
     def _request_quality_frame(self, index):
         if (self.path is None or self.job is not None or self.run_stage is not None
-                or self.batch_active or self.closing or self.quality_plot.selection is None):
-            return
-        if not 0 <= index < len(self.quality_plot.selected):
-            return
-        self.frame_pending = index
-        self.quality_frame_image = None
-        self.quality_plot.loading_frame(index)
-        self._start_frame_preview()
-
-    def _start_frame_preview(self):
-        if self.frame_job is not None or self.frame_pending is None:
-            return
-        index, self.frame_pending = self.frame_pending, None
-        try:
-            # Use the capture interpretation that produced the displayed graph.
-            self.frame_job = start_stack_job(self.path, self.config, preview_frame=index, emit_previews=False)
-        except (ValueError, TypeError, OSError) as exc:
-            self.quality_plot.frame_label.setText(f'Could not load frame {index + 1}: {exc}')
-            return
-        self.frame_timer.start()
-
-    def _poll_frame_preview(self):
-        if self.frame_job is None:
+                or self.batch_active or self.closing or not 0 <= index < self.quality_plot.frame_count):
             return
         try:
-            for event in self.frame_job.poll():
-                if event.kind not in ('completed', 'cancelled', 'error'):
-                    continue
-                self.frame_job.close()
-                self.frame_job = None
-                self.frame_timer.stop()
-                if self.frame_pending is None:
-                    if event.kind == 'completed':
-                        self._display_quality_frame(event.payload)
-                    else:
-                        self.quality_plot.frame_label.setText('Frame preview unavailable: ' +
-                            event.payload.get('message', 'cancelled'))
-                self._start_frame_preview()
-                break
-        except Exception as exc:
+            payload = self._read_quality_frame(index)
+        except (OSError, ValueError, IndexError, TypeError) as exc:
             self._stop_frame_preview()
-            self.quality_plot.frame_label.setText(f'Could not load frame preview: {exc}')
+            self.quality_plot.clear_preview()
+            self.quality_plot.frame_label.setText(f'Could not load frame {index + 1:,}: {exc}')
+            return
+        self._display_quality_frame(payload)
+
+    def _read_quality_frame(self, index):
+        """One short read in this process keeps browsing immediate, with the capture
+        interpretation of the job that loaded the displayed input."""
+        if self.frame_source is None:
+            from planetrecon.io.source import open_source
+            cfg = self.config
+            self.frame_source = open_source(self.path, endian_convention=cfg.endian_convention,
+                                            endian_override=cfg.endian_override, bayer_override=cfg.bayer_override,
+                                            recover_complete_frames=cfg.recover_complete_frames, crop=cfg.crop)
+        from planetrecon.jobs import input_frame_preview
+        return input_frame_preview(self.frame_source, int(index))
 
     def _stop_frame_preview(self):
-        self.frame_timer.stop()
-        self.frame_pending = None
-        if self.frame_job is not None:
-            self.frame_job.close()
-            self.frame_job = None
+        if self.frame_source is not None:
+            self.frame_source.close()
+            self.frame_source = None
 
     def _clear_quality_preview(self):
         self._stop_frame_preview()

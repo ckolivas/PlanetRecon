@@ -387,7 +387,8 @@ exports the selected frames as a lossless filtered SER. It does not stack.
   screening applies in every mode.
 - **Compensate variable transparency** ranks and screens frames by sharpness
   alone when cloud or haze varies the brightness, as in the stacking window.
-- Clicking the graph reads that frame directly from the capture (up to 1024
+- **Frame** (number box and slider) or a click on the graph reads that frame
+  directly from the capture, preprocessed or not (up to 1024
   pixels on the long side, nearest-neighbour Bayer colour) using one linear
   display range for the whole capture.
 - **Export SER…** copies the selected full frames unchanged, in capture
