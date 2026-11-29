@@ -94,7 +94,7 @@ def _spread(values):
     return {'median': float(np.median(values)), 'minimum': float(values.min()), 'maximum': float(values.max())}
 
 
-def summarise(frame_quality, quality_weighting, *, screened=None, local_selection=None, frame_snr=None,
+def summarise(frame_quality, *, screened=None, local_selection=None, frame_snr=None,
               fourier_power=None):
     """Summary of the frames accumulated so far.
 
@@ -108,10 +108,9 @@ def summarise(frame_quality, quality_weighting, *, screened=None, local_selectio
     frame_quality = np.asarray(frame_quality, dtype=np.float64)
     used = np.flatnonzero(np.isfinite(frame_quality))
     quality = frame_quality[used]
-    weights = np.maximum(quality, 1e-12) if quality_weighting else np.ones(len(used))
+    weights = np.maximum(quality, 1e-12)
     summary = {'frames_stacked': int(len(used)),
-               'weighting': (f'Fourier power {fourier_power:g}' if fourier_power is not None else
-                             'linear quality' if quality_weighting else 'equal'),
+               'weighting': f'Fourier power {fourier_power:g}' if fourier_power is not None else 'linear quality',
                'method': METHOD}
     if not len(used):
         return summary

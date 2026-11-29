@@ -66,7 +66,7 @@ def main():
     if not preview.save(str(args.directory/'local_sigma1_control.png')):
         raise OSError('Could not save Gaussian response control')
     with np.load(args.directory/'diagnostics.npz') as data:
-        q = data['quality'] if report['config']['quality_weighting'] else np.ones_like(data['quality'])
+        q = data['quality'] if report['config'].get('quality_weighting', True) else np.ones_like(data['quality'])
         output['effective_frame_count'] = float(q.sum()**2/(q*q).sum())
         output['residual_field_rms_percentiles_px'] = np.percentile(data['field_rms'], [0, 50, 90, 99, 100]).tolist()
         output['global_shift_range_xy'] = [data['global_shifts'].min(axis=0).tolist(),

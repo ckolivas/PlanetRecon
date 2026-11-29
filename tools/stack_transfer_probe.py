@@ -63,7 +63,7 @@ def run_pr(path, out, truth, threads):
 
     apply_thread_limits(threads)
     config = ReconstructionConfig(device='cpu', threads=threads,
-        frame_preselection=False, quality_weighting=False, local_alignment=False,
+        frame_preselection=False, local_alignment=False,
         reject_saturated=False)
     with SERSource(path) as source:
         result = stack_source(source, config)

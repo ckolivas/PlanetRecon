@@ -1033,7 +1033,7 @@ def stack_source_geometry(
     cancelled = False
 
     snapshot_provenance = capture_provenance(source, requested_config, calibration)
-    snapshot_provenance['scalar_frame_weight'] = 'linear quality' if config.quality_weighting else 'equal'
+    snapshot_provenance['scalar_frame_weight'] = 'linear quality'
     snapshot_provenance['motion_reference'] = reference_plan
     snapshot_provenance['frame_brightness'] = 'recorded detector values; explicit calibration only; no per-frame brightness normalisation'
     snapshot_provenance["preprocessing_cache"] = cache_status or {"status": "disabled"}
@@ -1226,7 +1226,7 @@ def stack_source_geometry(
             kept.append(k)
             frame_poses.append(replace(poses[index], cx=poses[index].cx + dx, cy=poses[index].cy + dy))
             qualities.append(score)
-            scores.append(score if config.quality_weighting else 1.)
+            scores.append(score)
         if not kept:
             return 0, len(members)
         chosen = torch.as_tensor(kept, device=stacked.device)
@@ -1331,8 +1331,6 @@ def stack_source_geometry(
                 n_rejected += 1
                 continue
             quality = score
-            if not config.quality_weighting:
-                score = 1.
             bins = frame_bins(index, score, gpu_accumulator is not None)
             if local_selection is not None:
                 # Blend of the alignment points that selected this frame, in reference geometry.
@@ -1353,8 +1351,7 @@ def stack_source_geometry(
                                        pose,ref_pose,score,demo,sample_xy,bins=bins):
                     if frame_quality is not None:
                         frame_quality[int(index)] = quality
-                    add_moons([(index, calibrated, pose, moon_score(index, quality if config.quality_weighting
-                                                                    else 1.))])
+                    add_moons([(index, calibrated, pose, moon_score(index, quality))])
                     n_used += 1
                 else:
                     n_rejected += 1
@@ -1437,7 +1434,7 @@ def stack_source_geometry(
                 ring_weight += score * rw
             if frame_quality is not None:
                 frame_quality[int(index)] = quality
-            add_moons([(index, calibrated_raw, pose, moon_score(index, quality if config.quality_weighting else 1.))])
+            add_moons([(index, calibrated_raw, pose, moon_score(index, quality))])
             n_used += 1
         if members:
             # Frames read before a cancellation still complete, so the checkpoint stays contiguous.

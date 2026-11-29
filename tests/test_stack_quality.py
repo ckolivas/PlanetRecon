@@ -32,16 +32,15 @@ def test_frame_noise_recovers_known_noise_and_signal(mode, sigma):
 def test_effective_frames_follow_the_weights():
     quality = np.full(10, np.nan)
     quality[[1, 4, 6, 9]] = [1., 1., 1., 1.]
-    equal = summarise(quality, True)
+    equal = summarise(quality)
     assert equal['frames_stacked'] == 4 and equal['effective_frames'] == pytest.approx(4)
     quality[[1, 4, 6, 9]] = [1., 2., 3., 4.]
-    weighted = summarise(quality, True, screened=np.r_[quality[:9], 0.], frame_snr={'snr': 10.})
+    weighted = summarise(quality, screened=np.r_[quality[:9], 0.], frame_snr={'snr': 10.})
     assert weighted['effective_frames'] == pytest.approx(100/30)
     assert weighted['quality']['mean'] == pytest.approx(2.5)
     assert weighted['quality']['weighted_mean'] == pytest.approx(30/10)
     assert weighted['quality']['screened_mean'] == pytest.approx(1.5)
     assert weighted['estimated_snr'] == pytest.approx(10*np.sqrt(100/30))
-    assert summarise(quality, False)['effective_frames'] == pytest.approx(4)
     assert 'est. SNR' in describe(weighted) and 'linear quality' in describe(weighted)
 
 
@@ -50,7 +49,7 @@ def test_alignment_points_report_their_own_frames():
     # Point 0 keeps frames 0 and 1; point 1 keeps 2 and 4 (frame 3 was rejected).
     local = SimpleNamespace(row={0: 0, 1: 1, 2: 2, 3: 3, 4: 4},
                             chosen=np.array([[1, 0], [1, 0], [0, 1], [1, 1], [0, 1]], bool))
-    summary = summarise(quality, True, local_selection=local, frame_snr={'snr': 5.})
+    summary = summarise(quality, local_selection=local, frame_snr={'snr': 5.})
     points = summary['alignment_points']
     assert points['frames_per_point'] == {'median': 2., 'minimum': 2., 'maximum': 2.}
     assert points['effective_frames']['minimum'] == pytest.approx(9/5)

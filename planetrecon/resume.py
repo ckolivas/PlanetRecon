@@ -41,11 +41,6 @@ def identity(source,config,calibration,should_cancel=None):
     for key in ('normalise_brightness', 'normalise_percent'):
         settings.pop(key)
         capture['config'].pop(key)
-    # Existing checkpoints used quality weights. Only the opt-out changes
-    # accumulator meaning and must be bound explicitly to the identity.
-    if config.quality_weighting:
-        settings.pop('quality_weighting')
-        capture['config'].pop('quality_weighting')
     # Compensation changes frame scores, so it binds only jobs that use it.
     if not config.transparency_compensation:
         settings.pop('transparency_compensation')

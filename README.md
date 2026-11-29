@@ -391,7 +391,7 @@ A finished stack reports its **stack quality** under the result (and in the
 command-line output, beneath each capture in the batch queue, and the result
 provenance as `stack_quality`):
 
-- frames stacked out of those screened, the weighting (linear quality or equal),
+- frames stacked out of those screened, the weighting (linear quality, or the Fourier weighting power),
   and the **effective frame count** (Σw)²/Σw² — the number of equally weighted
   frames giving the same noise reduction. With alignment points every point
   stacks its own best frames, so frames, effective frames and quality are

@@ -303,7 +303,7 @@ def _stack_source(
 
     snapshot_provenance = capture_provenance(source, config, calibration)
     snapshot_provenance["preprocessing_cache"] = cache_status
-    snapshot_provenance["scalar_frame_weight"] = "linear quality" if config.quality_weighting else "equal"
+    snapshot_provenance["scalar_frame_weight"] = "linear quality"
     snapshot_provenance['frame_brightness'] = 'recorded detector values; explicit calibration only; no per-frame brightness normalisation'
     if selection is not None:
         snapshot_provenance['preprocessing'] = selection.summary
@@ -746,7 +746,6 @@ def _stack_source(
             index = kept[k][0]
             score = max(selection.measurements[index, 0], 1e-12)
             pending_quality[index] = score
-            score = score if config.quality_weighting else 1.
             indices.append(index)
             scores.append(score)
             terms = (local_selection.pairs(index, device_sums.main) if local_selection is not None
@@ -827,8 +826,6 @@ def _stack_source(
         if not np.isfinite(score):
             return None
         pending_quality[int(index)] = score
-        if not config.quality_weighting:
-            score = 1.
         moon_contributions(index, calibrated, plane, shift, score)
         if local_matcher is not None:
             if local_matcher.use_cuda != (backend.name == 'cuda'):
@@ -1169,7 +1166,7 @@ def _stack_quality(source, calibration, config, frame_quality, screened_selectio
     if screened_selection is not None:
         screened = np.where(screened_selection.accepted, screened_selection.measurements[:, 0], np.nan)
     used = np.flatnonzero(np.isfinite(frame_quality))
-    return summarise(frame_quality, config.quality_weighting, screened=screened, local_selection=local_selection,
+    return summarise(frame_quality, screened=screened, local_selection=local_selection,
                      frame_snr=single_frame_snr(source, calibration, used),
                      fourier_power=config.fourier_power if fourier else None)
 

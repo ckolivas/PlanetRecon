@@ -31,7 +31,6 @@ class ReconstructionConfig:
     recover_complete_frames: bool = False
     reject_saturated: bool = True
     frame_preselection: bool = True
-    quality_weighting: bool = True
     transparency_compensation: bool = False
     moon_stacking: bool = True
     normalise_brightness: bool = False
@@ -164,8 +163,6 @@ class ReconstructionConfig:
             raise ValueError('normalise_brightness must be a bool')
         if type(self.normalise_percent) is not int or not 1 <= self.normalise_percent <= 100:
             raise ValueError('normalise_percent must be an integer from 1 to 100')
-        if type(self.quality_weighting) is not bool:
-            raise ValueError('quality_weighting must be a bool')
         if type(self.transparency_compensation) is not bool:
             raise ValueError('transparency_compensation must be a bool')
         if type(self.moon_stacking) is not bool:
@@ -370,6 +367,11 @@ class ReconstructionConfig:
             if data["squared_quality_weights"] is not False:
                 raise ValueError("Stronger quality weighting was removed; create a new stacking job with standard weights")
             data = {key: value for key, value in data.items() if key != "squared_quality_weights"}
+        # Frames are always weighted by quality. Never run a job that chose equal weights as
+        # though it had; its accumulated sums mean something else.
+        if data.get("quality_weighting", True) is not True:
+            raise ValueError("Equal frame weights were removed; create a new stacking job, which weights frames by quality")
+        data = {key: value for key, value in data.items() if key != "quality_weighting"}
         # Local quality is always used with alignment points, over every screened
         # frame. Never silently run a job that explicitly disabled it.
         if data.get("local_quality", True) is not True:

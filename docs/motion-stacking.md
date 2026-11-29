@@ -56,7 +56,7 @@ fully observed reference/search footprints. The residual field is inverted and
 composed with the geometric mapping before the original detector samples are
 scattered once. Missing or unreliable AP measurements retain the model motion.
 There is no added output filter or per-frame brightness normalization. Cached
-quality weights, or equal weights when disabled, apply to motion stacking too.
+quality weights apply to motion stacking too.
 
 Surface, Combined and Saturn run projection, accumulation and alignment points
 on CUDA. Field-only motion currently runs on CPU. The reference

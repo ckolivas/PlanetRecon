@@ -52,8 +52,7 @@ def test_stack_motion_reference_cutoff_and_resume(tmp_path, mode):
         field_center_x=40.5, field_center_y=32.5, equatorial_radius_px=21.,
         sub_obs_lat_rad=.4, ring_inner_radius_px=25. if mode == 'saturn' else None,
         ring_outer_radius_px=30. if mode == 'saturn' else None,
-        local_alignment=True, ap_size=32,
-        quality_weighting=False, frame_selection_mode='frame_count', stack_percent=25)
+        local_alignment=True, ap_size=32, frame_selection_mode='frame_count', stack_percent=25)
     with SERSource(capture(tmp_path)) as source:
         selection = preprocess_source(source, cfg)
         result = stack_source(source, cfg)
@@ -98,8 +97,7 @@ def test_rotating_surface_improves_against_independent_midpoint_truth():
     frames = np.array([sphere(t, rate=rate) for t in times])
     source = ArraySource(frames, bit_depth=32, timestamps=times)
     cfg = replace(config(rate=rate), frame_preselection=True, local_alignment=True, motion_reference='midpoint',
-                  ap_size=32, reference_epoch_s=4.,
-                  quality_weighting=False)
+                  ap_size=32, reference_epoch_s=4.)
     selection = selected(source, cfg)
     selection.measurements[:, 0] = 1.
     from planetrecon.pipeline.preprocess_cache import selection_digest

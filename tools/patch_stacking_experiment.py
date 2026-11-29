@@ -183,7 +183,7 @@ def stack(args, source, config, reference, centres, footprint, original, mapping
         displacement = torch.as_tensor(shifts[i],**kwargs)
         patches = sample(raw,cy+py+displacement[:,1,None,None],cx+px+displacement[:,0,None,None])
         supports = sample(ones,cy+py+displacement[:,1,None,None],cx+px+displacement[:,0,None,None])
-        score = float(saved['global_weights'][i]) if config.quality_weighting else 1.
+        score = float(saved['global_weights'][i])
         factors = torch.as_tensor(masks[:,i],**kwargs)[:,:,None,None]*score
         sums[:4] += factors[:4]*patches[None]
         weights[:4] += factors[:4]*supports[None]

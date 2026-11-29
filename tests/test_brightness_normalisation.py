@@ -32,10 +32,9 @@ def config(**kwargs):
 
 @pytest.mark.parametrize('bits', [8, 16])
 @pytest.mark.parametrize('colour', ['mono', 'RGB', 'RGGB'])
-@pytest.mark.parametrize('weighted', [False, True])
-def test_normalised_output_is_exactly_one_gain_of_intrinsic_brightness_stack(bits, colour, weighted):
+def test_normalised_output_is_exactly_one_gain_of_intrinsic_brightness_stack(bits, colour):
     src = source(bits, colour)
-    cfg = config(quality_weighting=weighted)
+    cfg = config()
     original_frames = src._frames.copy()
     raw = stack_source(src, cfg)
     snapshots = []

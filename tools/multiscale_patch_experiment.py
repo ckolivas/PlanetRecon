@@ -239,7 +239,7 @@ def stack(args, source, base, reference, config):
     for i,index in enumerate(base['indices']):
         if not any(item['masks'][:,i].any() for item in resident):continue
         raw=torch.as_tensor(source.read_raw(int(index)).astype(float),**kwargs)
-        score=float(base['global_weights'][i]) if config.quality_weighting else 1.
+        score=float(base['global_weights'][i])
         for item in resident:
             if not item['masks'][:,i].any():continue
             shift=torch.as_tensor(item['saved']['local_shifts'][i],**kwargs)

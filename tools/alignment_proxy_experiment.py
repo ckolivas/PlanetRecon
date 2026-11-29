@@ -73,7 +73,7 @@ def main():
             image = torch.as_tensor(raw.astype(np.float64), device='cuda:0')
             cross = torch.fft.fft2(image-image.mean())*spectrum
             correlations = torch.fft.ifft2(cross[None]*filters).real.cpu().numpy()
-            score = max(float(quality[n]), 1e-12) if config.quality_weighting else 1.
+            score = max(float(quality[n]), 1e-12)
             for j, corr in enumerate(correlations):
                 displacement = correlation_peak(corr)
                 shifts[n, j] = displacement

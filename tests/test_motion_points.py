@@ -148,7 +148,7 @@ def field_seeing_capture(tmp_path, n=8, colour='mono'):
     path = write_ser(tmp_path/'field.ser', np.clip(frames, 0, 65535).astype('u2'),
                      color_id=NAME_TO_COLOR[colour], timestamps=np.arange(n)*10000000)
     cfg = replace(points_config(), geometry_mode='field', field_rate_rad_s=FIELD_RATE, surface_rate_rad_s=None,
-                  equatorial_radius_px=None, stack_percent=100, quality_weighting=False)
+                  equatorial_radius_px=None, stack_percent=100)
     return path, cfg
 
 

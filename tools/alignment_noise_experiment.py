@@ -126,7 +126,7 @@ def main():
             assert state['ready'] and color == 'mono'
             index = int(indices[state['count']])
             np.testing.assert_array_equal(raw, source.read_raw(index))
-            score = max(selection.measurements[index, 0], 1e-12) if config.quality_weighting else 1.
+            score = max(selection.measurements[index, 0], 1e-12)
             half = state['count'] % 2
             local = original_project(backend, raw, shift, color)
             # Only the displacement supplied to the same raw backprojector changes.

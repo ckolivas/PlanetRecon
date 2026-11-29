@@ -51,8 +51,6 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument('--stack-percent', type=int, default=100,
                     help='upper quality-range or ranked frame-count percentage (1-100; default 100, with Fourier '
                          'weighting deciding how much each frame contributes at each scale); 100 keeps all screened frames; below 100 requires preprocessing; ignored with --no-frame-preselection')
-    st.add_argument('--quality-weighting', action=argparse.BooleanOptionalAction, default=True,
-                    help='weight retained frames by quality (default); --no-quality-weighting gives retained frames equal weight')
     st.add_argument('--transparency-compensation', action=argparse.BooleanOptionalAction, default=False,
                     help='rank, screen and weight frames by sharpness alone when cloud or haze varies the brightness: '
                          'preprocessing quality less its noise, per squared disc brightness (default off: dimmer frames rank lower)')
@@ -277,7 +275,6 @@ def main(argv: list[str] | None = None) -> int:
             threads=applied_threads,
             batch_frames=args.batch,
             frame_preselection=not args.no_frame_preselection,
-            quality_weighting=args.quality_weighting,
             transparency_compensation=args.transparency_compensation,
             moon_stacking=args.moon_stacking,
             normalise_brightness=args.normalise_brightness,

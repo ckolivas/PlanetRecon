@@ -369,7 +369,7 @@ Further checks:
   limited to 1.5x the selection 378 / 107 / 11.8; 2x 399 / 115 / 13.2; 3x 413 /
   119 / 14.1; every screened frame 438 / 137 / 12.0 from about 24,000 frames.
 - Linear quality weights beat equal weights by 3–4% both with and without
-  local quality, so quality weighting remains on.
+  local quality, so frames are always weighted by quality (the equal-weight option was removed).
 - 48 px and 64 px points perform within a few percent; 64 px is the default
   (AS4's smallest grid size in the Saturn R session).
 - A synthetic capture with known truth (tip/tilt, smooth local distortion,
