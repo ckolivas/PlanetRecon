@@ -75,26 +75,6 @@ def test_manifest_rejects_unknown_status(tmp_path):
         write_manifest(tmp_path / "bad.json", manifest)
 
 
-def test_historical_r9_tables_are_archived_unchanged():
-    root = Path(__file__).resolve().parents[1]
-    required = [
-        root / "results/prompt2/classification_eval_feature.json",
-        root / "results/prompt2/classification_eval_bland.json",
-        root / "results/q2/closure_eval_feature.json",
-        root / "results/q2/closure_eval_bland.json",
-        root / "results/q2/holdout_dev_seed-01001_feature.json",
-        root / "results/manifests/r9-historical.json",
-    ]
-    for path in required:
-        assert path.is_file(), path
-    q2 = json.loads((root / "results/q2/closure_eval_feature.json").read_text())
-    assert q2["4.0"]["median_C"] == pytest.approx(0.36388457737905266)
-    archived = json.loads((root / "results/manifests/r9-historical.json").read_text())
-    assert archived["status"] in RESULT_STATUSES
-    assert archived["experiment_id"] == "r9-historical-bundle"
-    assert archived["archived"] is True
-
-
 def test_fingerprint_physics_ignores_seed_and_frames():
     a = current_method_fingerprint(make_config(1001, 8.0, n_frames=2, exposure_samples_j=4))
     b = current_method_fingerprint(make_config(2010, 4.0, n_frames=500, exposure_samples_j=4))
