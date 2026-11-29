@@ -24,7 +24,8 @@ def test_period_rate_direction_and_pixel_scale(planet):
         globe = GlobeParams(radius, surface_rate_rad_s=rate)
         x, y, valid, _ = body_to_sky(0., 0., globe, 360.)
         assert valid
-        assert x == pytest.approx(-radius*math.sin(rate*360), abs=1e-12)
+        # Prograde (positive) at PA 0: the surface moves right, toward +x.
+        assert x == pytest.approx(radius*math.sin(rate*360), abs=1e-12)
 
 
 def test_preset_and_explicit_zero_override_are_distinct_and_serializable():
@@ -152,3 +153,42 @@ def test_saturn_bands_can_stack_with_preset_when_texture_spin_is_unresolved():
     assert actual.provenance['geometry']['surface_origin'] == 'planet_preset'
     np.testing.assert_array_equal(actual.image, explicit.image)
     np.testing.assert_array_equal(actual.coverage, explicit.coverage)
+
+
+@pytest.mark.parametrize('pa', [-.05, math.pi - .05])
+def test_prograde_spin_and_saturns_near_ring_share_one_handedness(pa):
+    # Seen from south of the ring plane, the near ring lies on the side away from the visible
+    # (south) pole, and prograde rotation carries the near-side surface toward the image's
+    # right when north is up. A 2026-11-24 capture with north at the bottom shows the near
+    # ring below the disc and its near-side moons moving left; the model must agree.
+    import numpy as np
+    from planetrecon.geometry.coords import detector_xy_grids
+    from planetrecon.geometry.globe import GlobeParams
+    from planetrecon.geometry.model import OblateGlobeModel
+    from planetrecon.geometry.pose import FramePose
+    from planetrecon.geometry.rings import RingParams
+    from planetrecon.geometry.saturn import LAYER_NEAR_RING, SaturnSceneModel
+    rate = rotation_preset('saturn')['surface_rate_rad_s']
+    globe = GlobeParams(50., flattening=.1, pole_pa_rad=pa, sub_obs_lat_rad=-.13, surface_rate_rad_s=rate)
+    pose = FramePose(0., 0., 100., 60.)
+    x, y = detector_xy_grids(120, 200)
+    info = SaturnSceneModel(globe, RingParams(75., 110., .35, None, None)).classify_detector(x, y, pose)
+    near_over_globe = (info['labels'] == LAYER_NEAR_RING) & info['on_globe']
+    near_below = np.mean(y[near_over_globe]) > pose.cy  # Image rows grow downward.
+    dx, *_ = OblateGlobeModel(globe).src_to_ref(np.array([100.5]), np.array([60.5]), pose,
+                                                 FramePose(60., 0., 100., 60.))
+    moves_right = dx[0] > 100.5
+    north_up = math.cos(pa) > 0
+    assert near_below == (not north_up) and moves_right == north_up
+
+
+def test_estimates_from_the_old_spin_convention_are_converted():
+    from planetrecon.geometry.discovery import SPIN_CONVENTION
+    from planetrecon.pipeline.preprocess_cache import _with_spin_convention
+    by_sense = _with_spin_convention({'spin_sense': 1, 'suggestions': {'pole_pa_rad': .3, 'surface_rate_rad_s': 2e-4}})
+    assert by_sense['suggestions'] == {'pole_pa_rad': pytest.approx(.3 - math.pi), 'surface_rate_rad_s': 2e-4}
+    measured = _with_spin_convention({'suggestions': {'pole_pa_rad': .3, 'surface_rate_rad_s': 2e-4}})
+    assert measured['suggestions'] == {'pole_pa_rad': .3, 'surface_rate_rad_s': -2e-4}
+    assert by_sense['spin_convention'] == measured['spin_convention'] == SPIN_CONVENTION
+    current = {'spin_convention': SPIN_CONVENTION, 'spin_sense': 1, 'suggestions': {'pole_pa_rad': .3}}
+    assert _with_spin_convention(current) is current

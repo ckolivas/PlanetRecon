@@ -23,6 +23,9 @@ SATURN_VIEW_DEPENDENT_KEYS = ('sub_obs_lat_rad', 'surface_rate_rad_s',
 # v3: no free translation in the spin fit; a known spin sense picks the pole branch.
 # v4: globe centre and radius from the limb, not brightness moments or silhouette width.
 MOTION_METHOD = 'projected spherical texture motion v4'
+# Positive surface rates are prograde (geometry.globe.GlobeParams.sub_obs_lon). Estimates
+# without this mark were measured when positive meant the reverse (see preprocess_cache).
+SPIN_CONVENTION = 'positive rate is prograde v2'
 
 
 def without_assumed_saturn_view(estimate):
@@ -132,7 +135,7 @@ def _discover_geometry(source, config, selection, calibration=None, should_cance
     saturn_target = config.geometry_mode == 'saturn' or config.rotation_planet == 'saturn'
     shape = estimate_flattening(selection, config)
     report = {'method': MOTION_METHOD, 'suggestions': dict(shape['suggestions']),
-              'status': 'unresolved', 'notes': [], 'sample_indices': []}
+              'status': 'unresolved', 'notes': [], 'sample_indices': [], 'spin_convention': SPIN_CONVENTION}
     report['exposure'] = exposure
     report['flattening_estimate'] = {k: v for k, v in shape.items() if k != 'suggestions'}
     report['notes'].extend(shape['notes'])
@@ -345,14 +348,15 @@ def _discover_geometry(source, config, selection, calibration=None, should_cance
         # branch; otherwise keep the configured branch and report a signed rate.
         spin = config.effective_surface_rate()
         if spin:
-            if np.sign(spin) * float(surface @ np.array([np.cos(pa), np.sin(pa)])) > 0:
+            # A positive (prograde) rate moves the surface along (cos pa, sin pa).
+            if np.sign(spin) * float(surface @ np.array([np.cos(pa), np.sin(pa)])) < 0:
                 pa += np.pi
             report['spin_sense'] = int(np.sign(spin))
             report['pole_branch'] = 'spin sense of the ' + (
                 'explicit surface rate' if config.surface_rate_rad_s is not None else 'planet preset')
         elif np.cos(pa - (config.pole_pa_rad-known_field)) < 0:
             pa += np.pi
-        signed_rate = -float(surface @ np.array([np.cos(pa), np.sin(pa)])) / radius
+        signed_rate = float(surface @ np.array([np.cos(pa), np.sin(pa)])) / radius
         report['surface_direction'] = ('left' if surface[0] < 0 else 'right') + (' / up' if surface[1] < 0 else ' / down')
         lat = config.sub_obs_lat_rad
         if lat is None:
@@ -366,7 +370,7 @@ def _discover_geometry(source, config, selection, calibration=None, should_cance
             report['notes'].append('Near pole-on view: surface rate cannot be recovered reliably.')
             return report
         signed_rate /= np.cos(lat)
-        field_rate = float(rate[2] + signed_rate*np.sin(lat))
+        field_rate = float(rate[2] - signed_rate*np.sin(lat))  # Less the spin's apparent roll.
         epoch_angle = config.field_angle0_rad
         if time_origin != 'inferred':
             epoch_angle += (config.field_rate_rad_s if config.field_rate_rad_s is not None else field_rate) * (sample_times[1]-config.reference_epoch_s)

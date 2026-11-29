@@ -116,20 +116,43 @@ of steps where the ring crosses the globe, both obvious after sharpening; each
 capture alone was clean.
 
 Each sample's weight now falls from 1 to 0 as the distance between its deposited
-and spin positions grows from 1 to 3 px (`limb.PLACEMENT_PX`). The distance is
+and spin positions grows from 0.5 to 1.5 px (`limb.PLACEMENT_PX`). The distance is
 the spin displacement less the part the map applies; inside the near ring's
 edges (fading over 2 px) the light is mostly ring, which ring alignment places
 correctly, so it is not counted. Those bands then come from the frames nearest
 the output epoch. Captures differ, though: seeing blurs each one's limb
 differently. When a frame's weight switched within a pixel, the switch from one
 mix of frames to another left a line of its own. So each frame's lost weight is
-widened by 6 px and its edge smoothed by a 3 px Gaussian, and the blurred limb
-just outside the disc comes from the same frames as the light just inside it. On
-a 1-in-50 subsample of the set, the arc and steps are gone with a 1-3 px
-tolerance. At 2-5 px they start to return. At 0.5-1.5 px they are also gone, but
-the bands are noisier, since fewer frames contribute. A capture of a few
-minutes misplaces limb light by under 1 px, so only the bands beside Saturn's
-ring change. There, frames more than about 1-2 minutes from the epoch count less.
+widened by 9 px and its edge smoothed by a 6 px Gaussian, and the blurred limb
+just outside the disc comes from the same frames as the light just inside it.
+
+On a 1-in-50 subsample of the set, the arc and steps went with a 1-3 px tolerance
+and a 6 px / 3 px spread (2-5 px let them back), but light up to 1 px off still left
+a faint ripple where the taper begins: the mean high-passed brightness at mu
+0.32-0.36 was 0.5 per mille of the disc above the middle capture stacked alone.
+A 0.5-1.5 px tolerance removed it but moved a ripple of the same size to mu
+0.44-0.52, where the mix of frames changed; widening that change (9 px, 6 px
+Gaussian) brought every mu band within 0.3 per mille of the single capture. The
+bands are noisier, since fewer frames contribute. A capture of a few minutes
+misplaces limb light by at most about 0.6 px, so its end frames lose at most a few
+per cent near the limb; the bands beside Saturn's ring change more, where frames
+more than about a minute from the epoch count less.
+
+**Spin sense.** A positive surface rate is prograde: counterclockwise seen from
+the north pole, so with north up the near side moves right in an unmirrored image
+(`GlobeParams.sub_obs_lon`). It used to mean the reverse. A capture with north at
+the bottom then matched its surface motion only with the pole set north-up, which
+put Saturn's near ring on the wrong side of the disc: the 2026-11-24 L3 captures
+(near ring below the disc, near-side moons moving left, north at the bottom) were
+stacked with the ring in front treated as the hidden far half, leaving marks where
+it crosses the limb. Discovery chooses the pole's end from the measured drift in
+the corrected sense; cached estimates from before are converted when loaded (a
+pole end chosen from the spin sense turns 180 degrees, and a signed rate measured
+on the configured end changes sign). A disc's outline cannot tell its poles apart,
+and Saturn's belts rarely show drift, so a Saturn capture's pole may still need
+**Flip pole** in the Geometry tab: north is the end away from the near ring when the
+Earth is south of the ring plane (negative viewing latitude), and toward it when
+north.
 
 **Ring motion (Saturn).** Ring material turns with the planet. Spokes form
 near synchronous orbit and follow the planet's rotation: one tracked through

@@ -42,7 +42,10 @@ class GlobeParams:
         return float(self.equatorial_radius_px) * (1.0 - float(self.flattening))
 
     def sub_obs_lon(self, t_s: float) -> float:
-        return float(self.sub_obs_lon0_rad) + float(self.surface_rate_rad_s) * (
+        """Sub-observer east longitude. A positive rate is prograde (counterclockwise seen from
+        the north pole), so the longitude facing the observer decreases: with north up the
+        surface moves right (toward the image's +x), as an unmirrored image shows it."""
+        return float(self.sub_obs_lon0_rad) - float(self.surface_rate_rad_s) * (
             float(t_s) - float(self.reference_epoch_s)
         )
 

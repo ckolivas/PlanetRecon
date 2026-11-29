@@ -19,7 +19,7 @@ def frame(t):
     sx, sy = x+.5-C, C-y-.5
     inside = sx*sx + sy*sy < R*R
     z = np.sqrt(np.maximum(R*R - sx*sx - sy*sy, 0.))
-    lon, lat = np.arctan2(sx, z) + RATE*t, np.arcsin(np.clip(sy/R, -1, 1))
+    lon, lat = np.arctan2(sx, z) - RATE*t, np.arcsin(np.clip(sy/R, -1, 1))  # Prograde spin.
     texture = 100 + 25*np.cos(9*lon)*np.cos(3*lat) + 15*np.sin(10*lat) + 15*np.sin(17*lon - 5*lat)
     return gaussian_filter(np.where(inside, texture*(z/R)**.4, 0.), 2.) + 2
 

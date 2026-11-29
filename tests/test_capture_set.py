@@ -36,7 +36,7 @@ def globe(t, rate, turn=0., dx=0., dy=0.):
     v = -np.sin(turn)*sx + np.cos(turn)*sy
     inside = u*u + v*v < 42**2
     z = np.sqrt(np.maximum(42**2 - u*u - v*v, 0.))
-    lon = np.arctan2(u, z) + rate*t
+    lon = np.arctan2(u, z) - rate*t  # Prograde: the surface moves right with north up.
     lat = np.arcsin(np.clip(v/42, -1., 1.))
     texture = 100 + 20*np.cos(12*lon)*np.cos(3*lat) + 15*np.sin(14*lat + 2*lon)
     return gaussian_filter(np.where(inside, texture, 0.), 1.5*n).reshape(128, n, 128, n).mean((1, 3))

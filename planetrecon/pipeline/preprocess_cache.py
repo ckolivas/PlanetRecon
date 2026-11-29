@@ -209,6 +209,25 @@ def effective_selection(selection, report, config):
                   'transparency_compensation': view.summary['transparency_compensation']}
 
 
+def _with_spin_convention(estimate):
+    """An estimate measured when a positive surface rate meant retrograde, in today's convention.
+
+    The measured drift is unchanged. A pole end chosen from the spin sense of a preset or
+    explicit rate is now the other end; a signed rate measured on the configured pole end
+    changes sign. The line-of-sight roll removed from the field rate is the same either way.
+    """
+    from planetrecon.geometry.discovery import SPIN_CONVENTION
+    if not estimate or estimate.get('spin_convention') == SPIN_CONVENTION:
+        return estimate
+    suggestions = dict(estimate.get('suggestions', {}))
+    if estimate.get('spin_sense'):
+        if 'pole_pa_rad' in suggestions:
+            suggestions['pole_pa_rad'] = float((suggestions['pole_pa_rad'] + 2*np.pi) % (2*np.pi) - np.pi)
+    elif 'surface_rate_rad_s' in suggestions:
+        suggestions['surface_rate_rad_s'] = -suggestions['surface_rate_rad_s']
+    return {**estimate, 'suggestions': suggestions, 'spin_convention': SPIN_CONVENTION}
+
+
 def _with_spin_sense(estimate, config):
     """A measured drift with the opposite spin sense (reversed preset, rate sign) is the other pole end."""
     sense, spin = estimate.get('spin_sense'), config.effective_surface_rate()
@@ -223,7 +242,7 @@ def _with_spin_sense(estimate, config):
 
 
 def cache_report(selection, path=None, config=None, source=None):
-    estimate = selection.summary.get('geometry_estimate', {})
+    estimate = _with_spin_convention(selection.summary.get('geometry_estimate', {}))
     if config is not None:
         if config.geometry_mode == 'saturn':
             from planetrecon.geometry.discovery import without_assumed_saturn_view

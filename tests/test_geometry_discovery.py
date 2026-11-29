@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 from scipy.ndimage import shift
 
-from planetrecon.geometry.discovery import discover_geometry
+from planetrecon.geometry.discovery import SPIN_CONVENTION, discover_geometry
 from planetrecon.geometry.globe import GlobeParams, render_globe_texture
 from planetrecon.io.source import ArraySource
 from planetrecon.pipeline.preprocess import screen_source
@@ -191,7 +191,7 @@ def test_saturn_cache_filters_equator_on_assumptions_without_changing_measuremen
     src = recording()
     cfg = ReconstructionConfig(device='cpu', threads=2, equatorial_radius_px=40)
     selection = screen_source(src, cfg)
-    selection.summary['geometry_estimate'] = {'suggestions': {
+    selection.summary['geometry_estimate'] = {'spin_convention': SPIN_CONVENTION, 'suggestions': {
         'sub_obs_lat_rad': 0., 'surface_rate_rad_s': .002, 'field_rate_rad_s': .001,
         'pole_pa_rad': .4, 'field_center_x': 64., 'field_center_y': 56.}}
     before = deepcopy(selection.summary)

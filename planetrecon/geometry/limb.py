@@ -32,19 +32,21 @@ LIMB_TAPER_MU = 0.4
 # Saturn by ~9 degrees, ~14 px at the disc centre, leaving arcs and steps in those
 # bands. Each sample's weight falls from 1 to 0 as that misplacement grows from
 # PLACEMENT_PX[0] to PLACEMENT_PX[1], so those bands come from frames near the epoch.
-# A single capture of a few minutes misplaces under PLACEMENT_PX[0] at the limbs. Looser
-# tolerances let the arcs and steps back; tighter ones only add noise to those bands.
-PLACEMENT_PX = (1.0, 3.0)
+# A single capture of a few minutes misplaces under about PLACEMENT_PX[0] at the limbs.
+# With 1-3 px, light 1 px off still entered and left a faint ripple where the taper
+# begins (mu 0.4); tighter tolerances only move the ripple to where the mix of frames
+# changes, which the spread below removes.
+PLACEMENT_PX = (0.5, 1.5)
 # Captures differ (seeing blurs each one's limb differently), so where a frame's share
 # changes the stack changes from one mix of frames to another. A share that switched
 # within a pixel would leave that step as a line after sharpening: each frame's lost
 # share is widened by PLACEMENT_SPREAD_PX[0] px and its edge smoothed by a Gaussian of
 # PLACEMENT_SPREAD_PX[1] px, so the mix changes gradually (and the blurred limb outside
 # the disc comes from the same frames as the light just inside it).
-PLACEMENT_SPREAD_PX = (6, 3.)
-PLACEMENT_POLICY = ('sample weight 1 - smoothstep((e - 1) / 2) for e px of globe light kept off its spin '
+PLACEMENT_SPREAD_PX = (9, 6.)
+PLACEMENT_POLICY = ('sample weight 1 - smoothstep((e - 0.5) / 1) for e px of globe light kept off its spin '
                     'position by the limb taper (and, for Saturn, beside the near ring over the globe); the lost '
-                    'share widened by 6 px and smoothed by a 3 px Gaussian')
+                    'share widened by 9 px and smoothed by a 6 px Gaussian')
 
 
 def placement_share(error):

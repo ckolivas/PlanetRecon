@@ -37,7 +37,12 @@ def motion_reference_plan(source, config, selection=None):
             raise ValueError('no usable frames remain for the motion reference')
         member = min(usable, key=lambda k: (distance(k), k))
     lo, hi = ranges[member]
-    plan = _plan(times[lo:hi], origin, accepted[lo:hi], quality[lo:hi], config, lo)
+    # The capture's own times, bit for bit: in the set's time base a frame equidistant from
+    # the capture's midpoint could round to the other side and choose a different anchor.
+    own, _ = source_times_s(source.members[member], cadence_s=config.cadence_s)
+    plan = _plan(own, origin, accepted[lo:hi], quality[lo:hi], config, lo)
+    shift = float(times[lo] - own[0])
+    plan.update(anchor_time=plan['anchor_time'] + shift, target_time=plan['target_time'] + shift)
     plan.update(capture_set_member=member, set_target_time=middle,
                 window=plan['window'].replace('capture', 'reference capture'))
     return plan

@@ -25,7 +25,7 @@ def sphere(t, rate=.1, dx=0., dy=0., field_rate=0.):
     v = -np.sin(angle)*sx + np.cos(angle)*sy
     inside = u*u+v*v < 42**2
     z = np.sqrt(np.maximum(42**2-u*u-v*v, 0.))
-    lon = np.arctan2(u, z)+rate*t
+    lon = np.arctan2(u, z)-rate*t  # Prograde: the surface moves right with north up.
     lat = np.arcsin(np.clip(v/42, -1., 1.))
     texture = 100+20*np.cos(12*lon)*np.cos(3*lat)+15*np.sin(14*lat+2*lon)
     return np.where(inside, texture, 0.)
@@ -111,7 +111,7 @@ def test_newly_visible_brightness_cannot_pull_reference_surface():
     y, x = np.indices(reference.shape)
     u, v = x+.5-64, 64-y-.5
     on_globe = u*u+v*v < 42**2
-    longitude = np.arctan2(u, np.sqrt(np.maximum(42**2-u*u-v*v, 0.)))+.6
+    longitude = np.arctan2(u, np.sqrt(np.maximum(42**2-u*u-v*v, 0.)))-.6  # Prograde: 6 s at 0.1 rad/s.
     newly_visible = on_globe & (np.cos(longitude) < 0)
     assert newly_visible.any()
     original = surface_displacement(reference, frame, model, pose, anchor)

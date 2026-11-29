@@ -283,7 +283,9 @@ def test_reversed_spin_sense_takes_the_other_pole_end_without_preprocessing_agai
     analysed = ReconstructionConfig(geometry_mode='combined', rotation_planet='jupiter', sub_obs_lat_rad=0.)
     selection = screen_source(oblate_capture(), analysed)
     selection.summary['geometry_analysis_config'] = {key: getattr(analysed, key) for key in GEOMETRY_KEYS}
-    selection.summary['geometry_estimate'] = {'method': MOTION_METHOD, 'spin_sense': 1, 'suggestions': {
+    from planetrecon.geometry.discovery import SPIN_CONVENTION
+    selection.summary['geometry_estimate'] = {'method': MOTION_METHOD, 'spin_sense': 1,
+                                              'spin_convention': SPIN_CONVENTION, 'suggestions': {
         'pole_pa_rad': -2.1, 'surface_rate_rad_s': 1.7e-4, 'field_center_x': 20.}}
     same = cache_report(selection, config=analysed)['geometry_estimate']
     assert same['suggestions']['pole_pa_rad'] == -2.1

@@ -105,8 +105,8 @@ def test_sampled_and_later_green_failure_track_colour_per_frame(monkeypatch, ind
     error = np.sqrt(np.mean((result.image[mask]-oracle.image[mask])**2))
     assert error < .15
     if index == 3 and pattern == 'RGGB':
-        # Previously switching every frame to RGB gave 0.02603 / 0.03158.
-        assert error < (.030 if field_rate else .024)
+        # Switching every frame to RGB gives 0.03013 / 0.03139 (per-frame: 0.02806 / 0.02905).
+        assert error < (.030 if field_rate else .0295)
 
 
 def test_colour_retry_resume_and_reference_support_identity(tmp_path):

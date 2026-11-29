@@ -42,8 +42,8 @@ def rotation_preset(planet, *, reverse=False, radius_px=None):
         'reversed': reverse, 'equatorial_radius_px': radius_px,
         'equator_on_speed_px_s': None if radius_px is None else abs(rate)*radius_px,
         'note': 'Bulk sidereal rotation, not measured cloud motion. Pole orientation and viewing latitude '
-                'are separate inputs. Positive rate at pole PA 0 moves central texture left; '
-                'reverse for the opposite apparent direction. Radius scales pixel motion, not the period.',
+                'are separate inputs. Positive rate is prograde: with the pole at PA 0 (north up) central '
+                'texture moves right in an unmirrored image; reverse only for a mirrored image. Radius scales pixel motion, not the period.',
     }
 
 
