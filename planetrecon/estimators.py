@@ -1,60 +1,11 @@
-"""Gate-1 known-transfer estimators: E1, E2a0, E2a, E2b, A1o."""
+"""Gate-1 known-transfer estimators: E1, E2a0, E2a, E2b."""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-
 import numpy as np
-from scipy.ndimage import fourier_shift
 from scipy.sparse.linalg import LinearOperator, cg
 
 from planetrecon import constants as C
-from planetrecon.config import SimConfig
-from planetrecon.metric import frequency_radii
-
-
-def _fourier_shift_array(freq: np.ndarray, shift_xy) -> np.ndarray:
-    """Shift a DC-at-[0,0] Fourier array by ``(sx, sy)`` detector pixels."""
-    sx, sy = float(shift_xy[0]), float(shift_xy[1])
-    return np.asarray(fourier_shift(freq, shift=(sy, sx)), dtype=np.complex128)
-
-
-def fourier_shift_image(image: np.ndarray, shift_xy) -> np.ndarray:
-    return np.fft.ifft2(_fourier_shift_array(np.fft.fft2(image), shift_xy)).real
-
-
-def shift_otf(otf: np.ndarray, shift_xy) -> np.ndarray:
-    return _fourier_shift_array(otf, shift_xy)
-
-
-def register_images(images: np.ndarray, shifts: np.ndarray) -> np.ndarray:
-    out = np.empty_like(images, dtype=np.float64)
-    for k in range(images.shape[0]):
-        out[k] = fourier_shift_image(images[k], (-shifts[k, 0], -shifts[k, 1]))
-    return out
-
-
-def register_otfs(otfs: np.ndarray, shifts: np.ndarray) -> np.ndarray:
-    out = np.empty_like(otfs, dtype=np.complex128)
-    for k in range(otfs.shape[0]):
-        out[k] = shift_otf(otfs[k], (-shifts[k, 0], -shifts[k, 1]))
-    return out
-
-
-def lambda_field(
-    cfg: SimConfig,
-    n: int,
-    lam_rel: float,
-    lam_grad: float = 0.0,
-) -> np.ndarray:
-    rho = frequency_radii(cfg, n) / cfg.f_c
-    return np.asarray(lam_rel + lam_grad * rho**2, dtype=np.float64)
-
-
-def frame_noise_variance(expected: np.ndarray, read_rms: float = C.READ_NOISE_E) -> np.ndarray:
-    """Spatially averaged Poisson+read variance per frame (e^-²)."""
-    means = np.mean(np.clip(expected, 0.0, None), axis=(-2, -1))
-    return np.asarray(means + read_rms**2, dtype=np.float64)
 
 
 def wiener_num_den(
@@ -83,15 +34,6 @@ def e1(
     return np.fft.ifft2(num / den).real
 
 
-def _normal_matvec(vec, shape, otfs, sigma2, lam_f):
-    o = vec.reshape(shape)
-    of = np.fft.fft2(o)
-    w = 1.0 / np.clip(sigma2.astype(np.float64), C.DEN_FLOOR, None)
-    w = w[:, None, None]
-    den = np.sum(np.abs(otfs) ** 2 * w, axis=0) + lam_f
-    return np.fft.ifft2(den * of).real.ravel()
-
-
 def e2a0(
     otfs: np.ndarray,
     images: np.ndarray,
@@ -102,13 +44,15 @@ def e2a0(
     x0: np.ndarray | None = None,
 ) -> tuple[np.ndarray, dict]:
     """Conjugate-gradient numerical realisation of the E1 objective (§8.2)."""
-    num, _den = wiener_num_den(otfs, images, sigma2, lam_f)
+    w = (1.0 / np.clip(sigma2.astype(np.float64), C.DEN_FLOOR, None))[:, None, None]
+    num = np.sum(np.conj(otfs) * np.fft.fft2(images, axes=(-2, -1)) * w, axis=0)
+    den = np.sum(np.abs(otfs) ** 2 * w, axis=0) + lam_f
     b = np.fft.ifft2(num).real.ravel()
     shape = images.shape[-2:]
     n = int(np.prod(shape))
 
     def matvec(v):
-        return _normal_matvec(v, shape, otfs, sigma2, lam_f)
+        return np.fft.ifft2(den * np.fft.fft2(v.reshape(shape))).real.ravel()
 
     A = LinearOperator((n, n), matvec=matvec, dtype=np.float64)
     x0v = None if x0 is None else np.asarray(x0, dtype=np.float64).ravel()
@@ -209,13 +153,13 @@ def project_positivity_support(
         )
         x = z
         pos = positivity_violation(x)
+        if pos <= C.FEASIBLE_POS_TOL and last < tol and dual_delta < tol:
+            leak = out_of_support_fraction(x, support)
+            if leak <= C.FEASIBLE_SUPPORT_TOL:
+                converged = True
+                break
+    if not converged:
         leak = out_of_support_fraction(x, support)
-        converged = bool(
-            pos <= C.FEASIBLE_POS_TOL and leak <= C.FEASIBLE_SUPPORT_TOL
-            and last < tol and dual_delta < tol
-        )
-        if converged:
-            break
     info = {
         "n_iter": int(n_iter),
         "rel_delta": last,
@@ -230,11 +174,6 @@ def project_positivity_support(
     return x, info
 
 
-def _project_e2a(image: np.ndarray, support: np.ndarray) -> np.ndarray:
-    projected, _info = project_positivity_support(image, support)
-    return projected
-
-
 def constraint_diagnostics(image: np.ndarray, support: np.ndarray) -> dict:
     pos = positivity_violation(image)
     leak = out_of_support_fraction(image, support)
@@ -243,16 +182,6 @@ def constraint_diagnostics(image: np.ndarray, support: np.ndarray) -> dict:
         "out_of_support": leak,
         "feasible": bool(pos <= C.FEASIBLE_POS_TOL and leak <= C.FEASIBLE_SUPPORT_TOL),
     }
-
-
-def isotropic_tv(image: np.ndarray, eps: float = C.E2B_TV_EPS) -> float:
-    """Charbonnier isotropic TV with forward differences and replicate edges."""
-    o = np.asarray(image, dtype=np.float64)
-    dx = np.zeros_like(o)
-    dy = np.zeros_like(o)
-    dx[:, :-1] = o[:, 1:] - o[:, :-1]
-    dy[:-1, :] = o[1:, :] - o[:-1, :]
-    return float(np.sum(np.sqrt(dx * dx + dy * dy + eps * eps)))
 
 
 def isotropic_tv_grad(image: np.ndarray, eps: float = C.E2B_TV_EPS) -> np.ndarray:
@@ -426,59 +355,3 @@ def e2b(
     info["prior"] = "charbonnier_isotropic_tv"
     info["tv_eps"] = float(tv_eps)
     return recon, info
-
-
-def a1o(
-    otfs: np.ndarray,
-    images: np.ndarray,
-    sigma2: np.ndarray,
-    lam_f: np.ndarray,
-    support: np.ndarray,
-    shifts: np.ndarray | None = None,
-    maxiter: int = C.E2A_FISTA_MAXITER,
-    tol: float = C.E2A_FISTA_TOL,
-) -> tuple[np.ndarray, dict]:
-    """Registered uniform stack reconstructed with the true mean transfer (§8.6).
-
-    If ``shifts`` is None the arrays are assumed already registered.
-    """
-    if shifts is not None:
-        images = register_images(images, shifts)
-        otfs = register_otfs(otfs, shifts)
-    n_sel = images.shape[0]
-    stack = np.mean(images, axis=0, dtype=np.float64)
-    h_eff = np.mean(otfs, axis=0)
-    sigma2_stack = float(np.mean(sigma2) / max(n_sel, 1))
-    recon, info = e2a(
-        h_eff[None, ...],
-        stack[None, ...],
-        np.array([sigma2_stack]),
-        lam_f,
-        support,
-        maxiter=maxiter,
-        tol=tol,
-    )
-    info = dict(info)
-    info["H_eff"] = h_eff
-    info["n_selected"] = int(n_sel)
-    info["sigma2_stack"] = sigma2_stack
-    return recon, info
-
-
-@dataclass(frozen=True)
-class Regularisation:
-    e1_lambda_rel: float = C.E1_LAMBDA_REL
-    e2a_lambda_rel: float = C.E2A_LAMBDA_REL
-    e1_lambda_grad: float = C.E1_LAMBDA_GRAD
-    e2b_lambda_rel: float = C.E2B_LAMBDA_REL
-    e2b_tv: float = C.E2B_TV
-    e2b_tv_eps: float = C.E2B_TV_EPS
-
-    def field_e1(self, cfg: SimConfig, n: int) -> np.ndarray:
-        return lambda_field(cfg, n, self.e1_lambda_rel, self.e1_lambda_grad)
-
-    def field_e2a(self, cfg: SimConfig, n: int) -> np.ndarray:
-        return lambda_field(cfg, n, self.e2a_lambda_rel, self.e1_lambda_grad)
-
-    def field_e2b(self, cfg: SimConfig, n: int) -> np.ndarray:
-        return lambda_field(cfg, n, self.e2b_lambda_rel, self.e1_lambda_grad)

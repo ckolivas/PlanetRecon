@@ -89,55 +89,82 @@ def export_filtered_ser(source_path, destination, config, *, cache_path=None,
         options = dict(bayer_override=config.bayer_override, endian_override=config.endian_override,
                        endian_convention=config.endian_convention,
                        recover_complete_frames=config.recover_complete_frames)
-        with open_source(source_path, region=config.region, **options) as measured, \
-                SERSource(source_path, **options) as raw:
-            progress('Validating capture', 0, raw.n_frames())
-            selection, report = load_cache(measured, config, path=cache_path, validation=validation,
-                verify=verify_cache, should_cancel=should_cancel, on_progress=lambda done, total: progress('Validating capture', done, total))
-            if selection is None:
-                raise ValueError(report.get('reason', 'Preprocess this capture before exporting'))
-            if expected_digest is not None and selection.digest != expected_digest:
-                raise ValueError('Preprocessing changed; reload the quality graph before exporting')
-            selection, report = effective_selection(selection, report, config)
-            indices = np.flatnonzero(export_frame_mask(selection, config.stack_percent,
-                                                       config.frame_selection_mode, minimum_quality))
-            if not indices.size:
-                raise ValueError('No frames remain inside the selected quality and size limits')
-            timestamps = raw.timestamps()
-            # Preserve opaque header text bytes rather than decoding/re-encoding.
-            with source_path.open('rb') as stream:
-                header = bytearray(stream.read(SER_HEADER_SIZE))
-            struct.pack_into('<i', header, 18, NAME_TO_COLOR[raw.color_mode()])
-            struct.pack_into('<i', header, 22, 0 if raw._little() else 1)
-            struct.pack_into('<i', header, 38, len(indices))
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(mode='wb', dir=destination.parent,
-                    prefix='.'+destination.name+'.', suffix='.tmp', delete=False) as output:
-                temporary = Path(output.name)
-                output.write(header)
-                progress('Exporting SER', 0, len(indices))
-                for count, index in enumerate(indices, 1):
-                    cancelled()
-                    output.write(raw.read_frame_bytes(int(index)))
-                    if count == len(indices) or count % max(1, len(indices)//100) == 0:
-                        progress('Exporting SER', count, len(indices))
-                if timestamps is not None:
-                    output.write(np.asarray(timestamps[indices], dtype='<i8').tobytes())
-                output.flush()
-                os.fsync(output.fileno())
-            cancelled()
-            raw._check_input()
-            if stamp() != before:
-                raise OSError('Input capture changed during export; output was not published')
-            if overwrite:
-                os.replace(temporary, destination)
-            else:
-                # Atomic no-clobber publication also handles another writer
-                # creating the destination after the initial existence check.
-                os.link(temporary, destination)
-                temporary.unlink()
-            temporary = None
-            return SERExportReport(destination, raw.n_frames(), len(indices), timestamps is not None)
+        with SERSource(source_path, **options) as raw:
+            measured = raw if config.region is None else open_source(source_path, region=config.region, **options)
+            try:
+                progress('Validating capture', 0, raw.n_frames())
+                selection, report = load_cache(measured, config, path=cache_path, validation=validation,
+                    verify=verify_cache, should_cancel=should_cancel, on_progress=lambda done, total: progress('Validating capture', done, total))
+                if selection is None:
+                    raise ValueError(report.get('reason', 'Preprocess this capture before exporting'))
+                if expected_digest is not None and selection.digest != expected_digest:
+                    raise ValueError('Preprocessing changed; reload the quality graph before exporting')
+                selection, report = effective_selection(selection, report, config)
+                indices = np.flatnonzero(export_frame_mask(selection, config.stack_percent,
+                                                           config.frame_selection_mode, minimum_quality))
+                if not indices.size:
+                    raise ValueError('No frames remain inside the selected quality and size limits')
+                timestamps = raw.timestamps()
+                # Preserve opaque header text bytes rather than decoding/re-encoding.
+                raw._file.seek(0)
+                header = bytearray(raw._file.read(SER_HEADER_SIZE))
+                struct.pack_into('<i', header, 18, NAME_TO_COLOR[raw.color_mode()])
+                struct.pack_into('<i', header, 22, 0 if raw._little() else 1)
+                struct.pack_into('<i', header, 38, len(indices))
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                frame_bytes = raw.header.frame_bytes
+                # Coalesce contiguous runs into bounded buffer copies (max ~8 MiB).
+                max_run = max(1, (8 * 1024 * 1024) // max(frame_bytes, 1))
+                buf = bytearray(min(max_run, len(indices)) * frame_bytes)
+                mv = memoryview(buf)
+                n_total = len(indices)
+                report_step = max(1, n_total // 100)
+                with tempfile.NamedTemporaryFile(mode='wb', dir=destination.parent,
+                        prefix='.'+destination.name+'.', suffix='.tmp', delete=False) as output:
+                    temporary = Path(output.name)
+                    output.write(header)
+                    progress('Exporting SER', 0, n_total)
+                    pos = 0
+                    next_report = report_step
+                    while pos < n_total:
+                        cancelled()
+                        start_idx = int(indices[pos])
+                        end_pos = pos + 1
+                        limit = min(n_total, pos + max_run)
+                        while end_pos < limit and int(indices[end_pos]) == start_idx + (end_pos - pos):
+                            end_pos += 1
+                        run_len = end_pos - pos
+                        need = run_len * frame_bytes
+                        raw._file.seek(SER_HEADER_SIZE + start_idx * frame_bytes)
+                        view = mv[:need]
+                        got = raw._file.readinto(view)
+                        if got != need:
+                            raise OSError('SER frame truncated while open')
+                        output.write(view)
+                        pos = end_pos
+                        if pos >= next_report or pos == n_total:
+                            progress('Exporting SER', pos, n_total)
+                            next_report = pos + report_step
+                    if timestamps is not None:
+                        output.write(np.asarray(timestamps[indices], dtype='<i8').tobytes())
+                    output.flush()
+                    os.fsync(output.fileno())
+                cancelled()
+                raw._check_input()
+                if stamp() != before:
+                    raise OSError('Input capture changed during export; output was not published')
+                if overwrite:
+                    os.replace(temporary, destination)
+                else:
+                    # Atomic no-clobber publication also handles another writer
+                    # creating the destination after the initial existence check.
+                    os.link(temporary, destination)
+                    temporary.unlink()
+                temporary = None
+                return SERExportReport(destination, raw.n_frames(), len(indices), timestamps is not None)
+            finally:
+                if measured is not raw:
+                    measured.close()
     except InterruptedError as exc:
         raise ExportCancelled('SER export cancelled') from exc
     finally:

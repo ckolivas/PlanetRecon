@@ -4,23 +4,29 @@ from __future__ import annotations
 
 import numpy as np
 from scipy.ndimage import map_coordinates
-from scipy.signal import resample
 
 from planetrecon.rank import laplacian_score
 
 
-def fit_disc_ellipse(image: np.ndarray) -> dict:
-    """Background-subtracted centre and moment-equivalent ellipse semiaxes."""
+def as_luma_plane(image: np.ndarray) -> np.ndarray:
     img = np.asarray(image, dtype=np.float64)
     if img.ndim == 3:
-        img = 0.5 * img[..., 1] + 0.25 * img[..., 0] + 0.25 * img[..., 2]
-    if img.size == 0 or not np.any(np.isfinite(img)):
+        return 0.5 * img[..., 1] + 0.25 * img[..., 0] + 0.25 * img[..., 2]
+    return img
+
+
+def fit_disc_ellipse(image: np.ndarray) -> dict:
+    """Background-subtracted centre and moment-equivalent ellipse semiaxes."""
+    img = as_luma_plane(image)
+    if img.size == 0:
         return {"ok": False, "degeneracy": ("no_disc",)}
-    finite = img[np.isfinite(img)]
-    sky = float(np.percentile(finite, 10))
-    peak = float(np.percentile(finite, 99))
+    finite_mask = np.isfinite(img)
+    if not np.any(finite_mask):
+        return {"ok": False, "degeneracy": ("no_disc",)}
+    finite = img[finite_mask]
+    sky, peak = (float(v) for v in np.percentile(finite, (10, 99)))
     thresh = sky + 0.25 * (peak - sky)
-    mask = np.isfinite(img) & (img > thresh)
+    mask = finite_mask & (img > thresh)
     if int(mask.sum()) < 9:
         return {"ok": False, "degeneracy": ("no_disc",)}
     yy, xx = np.nonzero(mask)
@@ -77,26 +83,10 @@ def _conic_ellipse(x, y):
     return ox + u0*scale, oy + v0*scale, float(semi[0]), float(semi[1]), pa
 
 
-def fit_limb_ellipse(image: np.ndarray, *, rays: int = 180) -> dict:
-    """Geometric limb ellipse: the steepest outward edge along rays, fitted robustly.
-
-    ``fit_disc_ellipse`` weights by brightness, so belts, zones, limb darkening and
-    phase pull its centre towards the brighter side (3 px on a 2021 Jupiter stack),
-    and its moment semi-axes fall well inside a limb-darkened limb. Motion models
-    need the limb itself: light there must stay where the globe ends. Weak edges
-    (a soft terminator, the frame border) and outliers are excluded; the result
-    keeps ``fit_disc_ellipse``'s pixel-edge coordinates. Seeing blur moves a
-    limb-darkened limb's steepest edge inwards evenly (about 1 px at sigma 2.5 px),
-    so the centre is unbiased and the radius slightly small. Phase moves the
-    terminator side's edge inwards by R(1 - cos phase): 0.7 px at Jupiter's 5°.
-    """
+def _fit_limb_ellipse(img: np.ndarray, moments: dict, *, rays: int = 180) -> dict:
     from scipy.ndimage import gaussian_filter
-    moments = fit_disc_ellipse(image)
     if not moments["ok"]:
         return moments
-    img = np.asarray(image, dtype=np.float64)
-    if img.ndim == 3:
-        img = 0.5 * img[..., 1] + 0.25 * img[..., 0] + 0.25 * img[..., 2]
     h, w = img.shape
     cx, cy = moments["cx"] - .5, moments["cy"] - .5
     reach = float(np.sqrt(moments["n_pix"] / np.pi))  # The quarter-brightness outline's radius.
@@ -106,22 +96,25 @@ def fit_limb_ellipse(image: np.ndarray, *, rays: int = 180) -> dict:
     # edge; the search stays near the outline, away from belt edges inside the disc.
     img = gaussian_filter(np.where(np.isfinite(img), img, 0.), max(1., reach/80))
     angles = np.linspace(0, 2*np.pi, rays, endpoint=False)
+    cos_a = np.cos(angles)
+    sin_a = np.sin(angles)
     step = .25
     radii = np.arange(.75*reach, 1.3*reach, step)
+    r_idx = np.arange(len(radii))[None, :]
+    rows = np.arange(rays)
     fit = None
     for _ in range(2):  # Rays from the moment centre, then again from the fitted centre.
-        ys = cy + np.sin(angles)[:, None] * radii
-        xs = cx + np.cos(angles)[:, None] * radii
+        ys = cy + sin_a[:, None] * radii
+        xs = cx + cos_a[:, None] * radii
         # Each ray ends at the frame. Its edge must lie inside with sky beyond
         # (3 px), so a limb cut by the frame border never counts.
         within = (xs >= 0) & (xs <= w-1) & (ys >= 0) & (ys <= h-1)
         ends = np.where(within.all(axis=1), len(radii), np.argmin(within, axis=1))
         profiles = map_coordinates(img, (ys, xs), order=1, mode="nearest")
         slope = -np.gradient(profiles, step, axis=1)
-        slope[np.arange(len(radii))[None, :] >= ends[:, None]] = -np.inf
+        slope[r_idx >= ends[:, None]] = -np.inf
         k = np.clip(np.argmax(slope, axis=1), 1, len(radii) - 2)
         inside = k < ends - 3/step
-        rows = np.arange(rays)
         s0, s1, s2 = (np.where(inside, slope[rows, k+j], 0.) for j in (-1, 0, 1))
         curve = s0 - 2*s1 + s2
         offset = np.where(inside & (curve < 0),
@@ -129,7 +122,7 @@ def fit_limb_ellipse(image: np.ndarray, *, rays: int = 180) -> dict:
         edge = radii[k] + offset*step
         strength = np.where(inside, s1, 0.)
         keep = inside & (strength > .5*np.median(strength[inside])) if inside.any() else inside
-        x, y = cx + np.cos(angles)*edge, cy + np.sin(angles)*edge
+        x, y = cx + cos_a*edge, cy + sin_a*edge
         for _ in range(4):
             if keep.sum() < max(12, rays // 3):
                 return {**moments, "ok": False, "degeneracy": ("unconstrained_limb",)}
@@ -138,7 +131,8 @@ def fit_limb_ellipse(image: np.ndarray, *, rays: int = 180) -> dict:
                 return {**moments, "ok": False, "degeneracy": ("unconstrained_limb",)}
             ex, ey, a, b, pa = fit
             # Radial distance of each edge point from the fitted ellipse along its own ray.
-            ca, sa = np.cos(np.arctan2(y-ey, x-ex) - pa), np.sin(np.arctan2(y-ey, x-ex) - pa)
+            ang = np.arctan2(y - ey, x - ex) - pa
+            ca, sa = np.cos(ang), np.sin(ang)
             residual = np.hypot(x-ex, y-ey) - a*b/np.hypot(b*ca, a*sa)
             spread = 1.4826*np.median(abs(residual[keep] - np.median(residual[keep])))
             refined = keep & (abs(residual) <= max(3*spread, 1.5))
@@ -166,15 +160,34 @@ def fit_limb_ellipse(image: np.ndarray, *, rays: int = 180) -> dict:
     }
 
 
+def fit_limb_ellipse(image: np.ndarray, *, rays: int = 180) -> dict:
+    """Geometric limb ellipse: the steepest outward edge along rays, fitted robustly.
+
+    ``fit_disc_ellipse`` weights by brightness, so belts, zones, limb darkening and
+    phase pull its centre towards the brighter side (3 px on a 2021 Jupiter stack),
+    and its moment semi-axes fall well inside a limb-darkened limb. Motion models
+    need the limb itself: light there must stay where the globe ends. Weak edges
+    (a soft terminator, the frame border) and outliers are excluded; the result
+    keeps ``fit_disc_ellipse``'s pixel-edge coordinates. Seeing blur moves a
+    limb-darkened limb's steepest edge inwards evenly (about 1 px at sigma 2.5 px),
+    so the centre is unbiased and the radius slightly small. Phase moves the
+    terminator side's edge inwards by R(1 - cos phase): 0.7 px at Jupiter's 5°.
+    """
+    img = as_luma_plane(image)
+    return _fit_limb_ellipse(img, fit_disc_ellipse(img), rays=rays)
+
+
 def fit_globe_disc(image: np.ndarray) -> dict:
     """The geometric limb ellipse when it is constrained, otherwise the moment ellipse."""
-    limb = fit_limb_ellipse(image)
+    img = as_luma_plane(image)
+    moments = fit_disc_ellipse(img)
+    limb = _fit_limb_ellipse(img, moments)
     if limb["ok"]:
         return {**limb, "method": "limb edges"}
-    moments = fit_disc_ellipse(image)
     return {**moments, "method": "brightness moments",
             "degeneracy": tuple(dict.fromkeys([*moments["degeneracy"], *limb["degeneracy"]]))
             if moments["ok"] else moments["degeneracy"]}
+
 
 def estimate_field_angle(
     reference: np.ndarray,
@@ -186,23 +199,24 @@ def estimate_field_angle(
     frame_center: tuple[float, float] | None = None,
 ) -> dict:
     """Polar correlation around the disc. Circular featureless discs are unconstrained."""
-    estimate = _field_angle(reference, frame, cx, cy, radius, frame_center, dense=False)
+    ref = as_luma_plane(reference)
+    img = as_luma_plane(frame)
+    disc_score = laplacian_score(ref)
+    estimate = _field_angle(ref, img, cx, cy, radius, frame_center, dense=False, disc_score=disc_score)
     if not estimate['degeneracy']:
         return estimate
     # Sparse radii can miss observed narrow detail. Retry an unresolved fit
     # with detector-scale sampling and cubic interpolation of estimation pixels.
     # A blanket replacement biases already-resolved Bayer drift estimates.
-    retry = _field_angle(reference, frame, cx, cy, radius, frame_center, dense=True)
+    retry = _field_angle(ref, img, cx, cy, radius, frame_center, dense=True, disc_score=disc_score)
     return retry if not retry['degeneracy'] else estimate
 
 
-def _field_angle(reference, frame, cx, cy, radius, frame_center, *, dense):
-    ref = np.asarray(reference, dtype=np.float64)
-    img = np.asarray(frame, dtype=np.float64)
-    if ref.ndim == 3:
-        ref = 0.5 * ref[..., 1] + 0.25 * ref[..., 0] + 0.25 * ref[..., 2]
-    if img.ndim == 3:
-        img = 0.5 * img[..., 1] + 0.25 * img[..., 0] + 0.25 * img[..., 2]
+def _field_angle(ref, img, cx, cy, radius, frame_center, *, dense, disc_score=None):
+    ref = as_luma_plane(ref)
+    img = as_luma_plane(img)
+    if disc_score is None:
+        disc_score = laplacian_score(ref)
     # Only complete circles have comparable angular support after rotation.
     # Off-detector padding is not observed dark sky: correlating it would lock
     # onto the fixed capture boundary instead of the planet's orientation.
@@ -216,7 +230,7 @@ def _field_angle(reference, frame, cx, cy, radius, frame_center, *, dense):
         return {
             "angle_rad": 0.0, "peak": 0.0,
             "degeneracy": ("roll_unconstrained",),
-            "texture": laplacian_score(ref),
+            "texture": disc_score,
             "polar_energy": 0.0, "polar_rel_energy": 0.0,
         }
     # Resolve detector-scale structure at the outer sampled radius. A fixed
@@ -253,7 +267,6 @@ def _field_angle(reference, frame, cx, cy, radius, frame_center, *, dense):
     mean_ref = float(np.mean(polar_ref))
     energy = float(np.mean(a*a))
     rel_energy = energy / (mean_ref * mean_ref + 1e-15)
-    disc_score = laplacian_score(ref)
     if rel_energy < 1e-4:
         return {
             "angle_rad": 0.0,
@@ -263,13 +276,13 @@ def _field_angle(reference, frame, cx, cy, radius, frame_center, *, dense):
             "polar_energy": energy,
             "polar_rel_energy": rel_energy,
         }
-    corr = np.fft.ifft(np.sum(np.fft.fft(b, axis=1)
-        * np.conj(np.fft.fft(a, axis=1)), axis=0)).real
-    # Compare peaks between angular bins before choosing a winner. With fine
-    # repeated texture, the correct peak can lie between bins while a weaker
-    # competing peak happens to land on one. Refining only that winner is too late.
-    corr = resample(corr, 8*n_theta)
-    n_theta = len(corr)
+    # Zero-pad the cross-spectrum directly to 8x resolution via rfft/irfft.
+    # n_theta is a power of 2 >= 128, so halving Nyquist matches scipy.signal.resample.
+    cross = np.sum(np.fft.rfft(b, axis=1) * np.conj(np.fft.rfft(a, axis=1)), axis=0)
+    cross[-1] *= 0.5
+    n_fine = 8 * n_theta
+    corr = np.fft.irfft(cross, n=n_fine) * 8.0
+    n_theta = n_fine
     peak_i = int(np.argmax(corr))
     peak = float(corr[peak_i])
     shift = peak_i if peak_i < n_theta / 2.0 else peak_i - n_theta
@@ -329,13 +342,6 @@ def sequence_degeneracy(
     return tuple(dict.fromkeys(flags))
 
 
-def _as_plane(image: np.ndarray) -> np.ndarray:
-    img = np.asarray(image, dtype=np.float64)
-    if img.ndim == 3:
-        return 0.5 * img[..., 1] + 0.25 * img[..., 0] + 0.25 * img[..., 2]
-    return img
-
-
 # Confidence that a fitted field rotation is real before it is applied. With a
 # few angle samples the residual scatter is itself uncertain (one or two degrees
 # of freedom), so the threshold is Student's t, not a fixed number of errors.
@@ -353,15 +359,17 @@ def field_rate_fit(times, angles) -> tuple[float, dict]:
     from scipy.stats import t as student_t
     t = np.asarray(times, dtype=np.float64)
     a = np.asarray(angles, dtype=np.float64)
-    spread = float(np.sum((t - t.mean()) ** 2))
-    slope = float(np.sum((t - t.mean()) * (a - a.mean())) / spread)
+    dt = t - t.mean()
+    spread = float(np.sum(dt * dt))
+    slope = float(np.sum(dt * (a - a.mean())) / spread)
     fit = {'method': 'least-squares slope of sampled angles', 'samples': len(t), 'slope_rad_s': slope}
     if len(t) < 3:
         return slope, fit
-    residual = a - (a.mean() + slope * (t - t.mean()))
+    residual = a - (a.mean() + slope * dt)
     error = float(np.sqrt(np.sum(residual ** 2) / (len(t) - 2) / spread))
     threshold = float(student_t.ppf(.5 + FIELD_RATE_CONFIDENCE / 2, len(t) - 2)) * error
     fit.update(standard_error_rad_s=error, residual_rms_rad=float(np.sqrt(np.mean(residual ** 2))),
+               max_residual_rad=float(np.max(np.abs(residual))),
                significance_threshold_rad_s=threshold)
     if abs(slope) <= threshold:
         fit['applied'] = f'0: not significant at {FIELD_RATE_CONFIDENCE:.0%} confidence'

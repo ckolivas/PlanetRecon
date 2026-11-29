@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import numpy as np
 
-from scipy.ndimage import shift as ndshift
-
 
 BAYER_PATTERNS = {
     "RGGB": (("R", "G"), ("G", "B")),
@@ -41,25 +39,49 @@ def channel_mask(labels: np.ndarray, channel: str) -> np.ndarray:
 
 def extract_green_proxy(raw: np.ndarray, pattern: str, origin_xy=(0, 0)) -> np.ndarray:
     """Full-res green field: measured G sites, neighbour mean elsewhere."""
+    if pattern not in BAYER_PATTERNS:
+        raise ValueError(f"unknown Bayer pattern {pattern!r}")
     raw = np.asarray(raw, dtype=np.float64)
-    labels = cfa_labels(raw.shape[0], raw.shape[1], pattern, origin_xy)
-    gmask = channel_mask(labels, "G")
-    out = np.zeros_like(raw, dtype=np.float64)
-    out[gmask] = raw[gmask]
-    filled = out.copy()
-    # 4-neighbour fill for missing green
-    acc = np.zeros_like(out)
-    w = np.zeros_like(out)
-    acc[:-1] += out[1:]
-    w[:-1] += gmask[1:]
-    acc[1:] += out[:-1]
-    w[1:] += gmask[:-1]
-    acc[:, :-1] += out[:, 1:]
-    w[:, :-1] += gmask[:, 1:]
-    acc[:, 1:] += out[:, :-1]
-    w[:, 1:] += gmask[:, :-1]
-    missing = ~gmask
-    filled[missing] = acc[missing] / np.clip(w[missing], 1.0, None)
+    h, w = raw.shape
+    ox, oy = int(origin_xy[0]) % 2, int(origin_xy[1]) % 2
+    g_parity = (0 if pattern in ("GRBG", "GBRG") else 1) ^ ((ox + oy) & 1)
+    filled = raw.copy()
+    if h == 0 or w == 0:
+        return filled
+    for sy, sx in ((0, 1 - g_parity), (1, g_parity)):
+        if sy >= h or sx >= w:
+            continue
+        ny = (h - sy + 1) // 2
+        nx = (w - sx + 1) // 2
+        acc = np.zeros((ny, nx), dtype=np.float64)
+        w_row = np.zeros(ny, dtype=np.float64)
+        w_col = np.zeros(nx, dtype=np.float64)
+        # Below: y + 1 < h
+        n_below = (h - 1 - sy + 1) // 2 if sy + 1 < h else 0
+        if n_below:
+            acc[:n_below] += raw[sy + 1 : sy + 1 + 2 * n_below : 2, sx::2]
+            w_row[:n_below] += 1.0
+        # Above: y - 1 >= 0
+        if sy == 1:
+            acc += raw[0 : 2 * ny : 2, sx::2]
+            w_row += 1.0
+        elif ny > 1:
+            acc[1:] += raw[1 : 2 * ny - 1 : 2, sx::2]
+            w_row[1:] += 1.0
+        # Right: x + 1 < w
+        n_right = (w - 1 - sx + 1) // 2 if sx + 1 < w else 0
+        if n_right:
+            acc[:, :n_right] += raw[sy::2, sx + 1 : sx + 1 + 2 * n_right : 2]
+            w_col[:n_right] += 1.0
+        # Left: x - 1 >= 0
+        if sx == 1:
+            acc += raw[sy::2, 0 : 2 * nx : 2]
+            w_col += 1.0
+        elif nx > 1:
+            acc[:, 1:] += raw[sy::2, 1 : 2 * nx - 1 : 2]
+            w_col[1:] += 1.0
+        denom = np.maximum(w_row[:, None] + w_col[None, :], 1.0)
+        filled[sy::2, sx::2] = acc / denom
     return filled
 
 
@@ -92,9 +114,8 @@ def _demosaic_with_geometry(raw, geometry):
         plane = np.zeros_like(raw)
         plane[mask] = raw[mask]
         acc = _neighbour_sum(plane)
-        filled = plane.copy()
-        filled[missing] = acc[missing] / divisor
-        rgb[..., idx] = filled
+        plane[missing] = acc[missing] / divisor
+        rgb[..., idx] = plane
     return rgb
 
 
@@ -150,6 +171,38 @@ def nearest_debayer_preview(raw: np.ndarray, pattern: str, origin_xy=(0, 0), str
     return rgb
 
 
+def bilinear_shift_zero(array: np.ndarray, shift_yx: tuple[float, float]) -> np.ndarray:
+    """Bilinear translation with zero exterior, matching scipy.ndimage.shift(order=1, mode='grid-constant')."""
+    src = np.asarray(array, dtype=np.float64)
+    h, w = src.shape[:2]
+    # ndimage.shift(..., shift=(dy, dx)) samples src at (y - dy, x - dx).
+    sy, sx = -float(shift_yx[0]), -float(shift_yx[1])
+    fy = int(np.floor(sy))
+    fx = int(np.floor(sx))
+    wy = sy - fy
+    wx = sx - fx
+    out = np.zeros_like(src, dtype=np.float64)
+    for oy, cy in ((fy, 1.0 - wy), (fy + 1, wy)):
+        if cy == 0.0:
+            continue
+        dst_y0 = max(0, -oy)
+        dst_y1 = min(h, h - oy)
+        if dst_y0 >= dst_y1:
+            continue
+        src_y = slice(dst_y0 + oy, dst_y1 + oy)
+        dst_y = slice(dst_y0, dst_y1)
+        for ox, cx in ((fx, 1.0 - wx), (fx + 1, wx)):
+            wt = cy * cx
+            if wt == 0.0:
+                continue
+            dst_x0 = max(0, -ox)
+            dst_x1 = min(w, w - ox)
+            if dst_x0 >= dst_x1:
+                continue
+            out[dst_y, dst_x0:dst_x1] += wt * src[src_y, dst_x0 + ox : dst_x1 + ox]
+    return out
+
+
 def cfa_accumulate(
     raw: np.ndarray,
     shift_xy: tuple[float, float],
@@ -160,16 +213,46 @@ def cfa_accumulate(
 
     Green G1 and G2 update the same green radiance field.
     """
+    if pattern not in BAYER_PATTERNS:
+        raise ValueError(f"unknown Bayer pattern {pattern!r}")
     raw = np.asarray(raw, dtype=np.float64)
     h, w = raw.shape
-    labels = cfa_labels(h, w, pattern, origin_xy)
+    ox, oy = int(origin_xy[0]) % 2, int(origin_xy[1]) % 2
+    tiles = BAYER_PATTERNS[pattern]
     rgb = np.zeros((h, w, 3), dtype=np.float64)
     weight = np.zeros((h, w, 3), dtype=np.float64)
     sy, sx = float(shift_xy[1]), float(shift_xy[0])
-    ones = np.ones((h, w), dtype=np.float64)
-    for name, idx in CHANNEL_INDEX.items():
-        mask = channel_mask(labels, name).astype(np.float64)
-        plane = raw * mask
-        rgb[..., idx] = ndshift(plane, shift=(-sy, -sx), order=1, prefilter=False, mode="grid-constant")
-        weight[..., idx] = ndshift(mask * ones, shift=(-sy, -sx), order=1, prefilter=False, mode="grid-constant")
+    # ndimage.shift(..., shift=(-sy, -sx)) samples src at (y + sy, x + sx).
+    fy = int(np.floor(sy))
+    fx = int(np.floor(sx))
+    wy = sy - fy
+    wx = sx - fx
+    planes = np.zeros((h, w, 3), dtype=np.float64)
+    masks = np.zeros((h, w, 3), dtype=np.float64)
+    for y_sub in range(2):
+        for x_sub in range(2):
+            idx = CHANNEL_INDEX[tiles[(y_sub + oy) % 2][(x_sub + ox) % 2]]
+            planes[y_sub::2, x_sub::2, idx] = raw[y_sub::2, x_sub::2]
+            masks[y_sub::2, x_sub::2, idx] = 1.0
+    for off_y, cy in ((fy, 1.0 - wy), (fy + 1, wy)):
+        if cy == 0.0:
+            continue
+        dst_y0 = max(0, -off_y)
+        dst_y1 = min(h, h - off_y)
+        if dst_y0 >= dst_y1:
+            continue
+        src_y = slice(dst_y0 + off_y, dst_y1 + off_y)
+        dst_y = slice(dst_y0, dst_y1)
+        for off_x, cx in ((fx, 1.0 - wx), (fx + 1, wx)):
+            wt = cy * cx
+            if wt == 0.0:
+                continue
+            dst_x0 = max(0, -off_x)
+            dst_x1 = min(w, w - off_x)
+            if dst_x0 >= dst_x1:
+                continue
+            src_x = slice(dst_x0 + off_x, dst_x1 + off_x)
+            dst_x = slice(dst_x0, dst_x1)
+            rgb[dst_y, dst_x] += wt * planes[src_y, src_x]
+            weight[dst_y, dst_x] += wt * masks[src_y, src_x]
     return rgb, weight

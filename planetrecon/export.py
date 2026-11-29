@@ -106,28 +106,27 @@ def _prepare(result, config):
     if result.channel_order != expected_order:
         raise ValueError("image shape and channel order disagree; expected mono or RGB")
     image = np.array(image, dtype=np.float64, copy=True)
-    coverage = np.array(result.coverage, dtype=np.float64, copy=True)
-    valid = np.array(result.validity, copy=True)
+    coverage = np.asarray(result.coverage, dtype=np.float64)
+    valid_raw = np.asarray(result.validity)
     allowed = (image.shape, image.shape[:2])
-    if valid.shape not in allowed or valid.dtype.kind != "b" or coverage.shape not in allowed:
+    if valid_raw.shape not in allowed or valid_raw.dtype.kind != "b" or coverage.shape not in allowed:
         raise ValueError("validity must be boolean and masks must match image or spatial shape")
     if not np.all(np.isfinite(coverage)) or np.any(coverage < 0):
         raise ValueError("coverage must be finite and non-negative")
     if image.ndim == 3:
-        if valid.ndim == 2:
-            valid = valid[..., None]
+        if valid_raw.ndim == 2:
+            valid_raw = valid_raw[..., None]
         if coverage.ndim == 2:
             coverage = coverage[..., None]
-    coverage = np.broadcast_to(coverage, image.shape).copy()
-    valid = np.broadcast_to(valid, image.shape).copy()
     nonfinite = ~np.isfinite(image)
-    valid &= ~nonfinite & (coverage > 0)
+    valid = np.broadcast_to(valid_raw, image.shape) & ~nonfinite & (coverage > 0)
     layers = {}
     for name, array in result.layer_coverage.items():
-        arr = np.array(array, dtype=np.float64, copy=True)
+        arr = np.asarray(array, dtype=np.float64)
         if arr.shape != image.shape[:2] or not np.all(np.isfinite(arr)) or np.any(arr < 0):
             raise ValueError(f"invalid coverage for layer {name!r}")
-        layers[name] = arr
+        if config.coverage:
+            layers[name] = arr.copy()
     stats = {"invalid_samples": int(np.count_nonzero(~valid)),
              "nonfinite_samples": int(np.count_nonzero(nonfinite)),
              "invalid_pixels": int(np.count_nonzero(np.any(~valid, axis=-1) if image.ndim == 3 else ~valid)),
@@ -190,14 +189,19 @@ def _prepare(result, config):
         metadata['transfer']['colour_primaries'] = ('sRGB assumed for editing; no camera colour calibration'
                                                   if image.ndim == 3 else 'not applicable (monochrome)')
         metadata['transfer']['icc_profile'] = 'sRGB' if image.ndim == 3 else 'gray D65 with sRGB transfer'
-    return pixels, _collapse_replicated_rgb(valid), _collapse_replicated_rgb(coverage), layers, metadata
+    if config.coverage:
+        cov_out = _collapse_replicated_rgb(np.broadcast_to(coverage, image.shape).copy())
+        val_out = _collapse_replicated_rgb(valid)
+    else:
+        cov_out = val_out = None
+    return pixels, val_out, cov_out, layers, metadata
 
 
 def _chunk(stream, kind, payload):
     stream.write(struct.pack(">I", len(payload)))
     stream.write(kind)
     stream.write(payload)
-    stream.write(struct.pack(">I", zlib.crc32(kind + payload) & 0xffffffff))
+    stream.write(struct.pack(">I", zlib.crc32(payload, zlib.crc32(kind)) & 0xffffffff))
 
 
 def _write_png(stream, pixels, metadata, check_cancel=lambda: None):
@@ -210,9 +214,16 @@ def _write_png(stream, pixels, metadata, check_cancel=lambda: None):
     # thumbnails) re-encode the linear codes for the screen and show them far too bright.
     _chunk(stream, b"iTXt", b"PlanetRecon\0\0\0\0\0" + _json(metadata))
     compressor = zlib.compressobj()
-    for row in pixels:
+    row_bytes = width * (2 if pixels.ndim == 2 else 6)
+    be_pixels = np.ascontiguousarray(pixels, dtype=">u2").view(np.uint8).reshape(height, row_bytes)
+    block_rows = 64
+    for start in range(0, height, block_rows):
         check_cancel()
-        encoded = compressor.compress(b"\0" + row.astype(">u2").tobytes())
+        chunk = be_pixels[start : start + block_rows]
+        buf = np.empty((len(chunk), row_bytes + 1), dtype=np.uint8)
+        buf[:, 0] = 0
+        buf[:, 1:] = chunk
+        encoded = compressor.compress(memoryview(buf))
         if encoded:
             _chunk(stream, b"IDAT", encoded)
     _chunk(stream, b"IDAT", compressor.flush())

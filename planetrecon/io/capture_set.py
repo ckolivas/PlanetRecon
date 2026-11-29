@@ -14,13 +14,14 @@ measures one orientation per member against the reference member
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 import json
 import re
-from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
 
+from planetrecon.io.ser import ticks_to_utc_datetime
 from planetrecon.io.source import FieldValue, FrameSource, ObservationMetadata
 
 SET_SUFFIX = '.planetrecon-set'
@@ -81,14 +82,6 @@ def write_capture_set(path, members) -> Path:
     return path
 
 
-def _ticks_time(tick) -> datetime | None:
-    lo = (datetime(1900, 1, 1) - datetime(1, 1, 1)).days * 864000000000
-    hi = (datetime(2101, 1, 1) - datetime(1, 1, 1)).days * 864000000000
-    if not lo <= int(tick) < hi:
-        return None
-    return datetime(1, 1, 1) + timedelta(microseconds=int(tick) // 10)
-
-
 def default_set_path(members, **options) -> Path:
     """Beside the first member, named like a capture at the set's midpoint (WinJUPOS time)."""
     from planetrecon.io.source import open_source
@@ -106,7 +99,7 @@ def default_set_path(members, **options) -> Path:
     stem = first.stem
     match = _WINJUPOS_TIME.search(stem)
     middle = (spans[0][0] + max(s[1] for s in spans)) // 2
-    time = _ticks_time(middle) if spans[0][2] == _TICK_S else None
+    time = ticks_to_utc_datetime(middle) if spans[0][2] == _TICK_S else None
     if match is not None and time is not None:
         stem = stem[:match.start()] + f'{time:%Y-%m-%d-%H%M}_{time.second // 6}' + stem[match.end():]
     else:
@@ -157,33 +150,37 @@ class CaptureSet(FrameSource):
 
     def _init_members(self, sources):
         first = sources[0]
-        reference = (tuple(first.frame_shape()), first.color_mode(), first.metadata().bit_depth,
-                     first.metadata().units)
+        first_meta = first.metadata()
+        first_name = Path(first_meta.path).name
+        first_scale = first.timestamp_scale_s()
+        reference = (tuple(first.frame_shape()), first.color_mode(), first_meta.bit_depth, first_meta.units)
         timed = []
         for source in sources:
-            name = Path(source.metadata().path).name
-            found = (tuple(source.frame_shape()), source.color_mode(), source.metadata().bit_depth,
-                     source.metadata().units)
+            meta = first_meta if source is first else source.metadata()
+            name = Path(meta.path).name
+            found = (tuple(source.frame_shape()), source.color_mode(), meta.bit_depth, meta.units)
             if found != reference:
-                raise ValueError(f'{name} differs from {Path(first.metadata().path).name} in frame size, '
+                raise ValueError(f'{name} differs from {first_name} in frame size, '
                                  'colour, bit depth or units; a capture set needs matching captures')
             ticks = source.timestamps()
             if ticks is None or len(ticks) != source.n_frames() or not len(ticks):
                 raise ValueError(f'{name} records no frame times; stacking several captures needs them')
-            if source.timestamp_scale_s() != first.timestamp_scale_s():
+            if source.timestamp_scale_s() != first_scale:
                 raise ValueError(f'{name} records frame times in different units')
-            timed.append((ticks[0], ticks[-1], source, np.asarray(ticks)))
+            timed.append((ticks[0], ticks[-1], source, np.asarray(ticks), meta))
         timed.sort(key=lambda t: t[0])
-        for (_, end, a, _), (start, _, b, _) in zip(timed, timed[1:]):
+        for (_, end, _a, _, meta_a), (start, _, _b, _, meta_b) in zip(timed, timed[1:]):
             if start <= end:
-                raise ValueError(f'{Path(a.metadata().path).name} and {Path(b.metadata().path).name} '
+                raise ValueError(f'{Path(meta_a.path).name} and {Path(meta_b.path).name} '
                                  'overlap in time; a capture set needs separate captures')
         self.members = [t[2] for t in timed]
-        ticks = [t[3] for t in timed]
-        self._ticks = np.concatenate(ticks)
+        self._member_metas = [t[4] for t in timed]
+        self._ticks = np.concatenate([t[3] for t in timed])
         counts = np.array([s.n_frames() for s in self.members], dtype=np.int64)
         self.starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+        self._starts_list = self.starts.tolist()
         self._n = int(counts.sum())
+        self._metadata_cache: ObservationMetadata | None = None
         if self.region is not None:
             self.region = self.members[0].region
             self.window = self.members[0].window
@@ -200,22 +197,24 @@ class CaptureSet(FrameSource):
         return np.searchsorted(self.starts, np.asarray(indices), side='right') - 1
 
     def member_names(self) -> list[str]:
-        return [Path(m.metadata().path).name for m in self.members]
+        return [Path(meta.path).name for meta in self._member_metas]
 
     def backing_files(self) -> list[Path]:
-        return [Path(m.metadata().path) for m in self.members]
+        return [Path(meta.path) for meta in self._member_metas]
 
     # FrameSource --------------------------------------------------------------------------------
 
     def metadata(self) -> ObservationMetadata:
+        if self._metadata_cache is not None:
+            return self._metadata_cache
         from planetrecon.geometry.pose import capture_timing
-        first = self.members[0].metadata()
+        first = self._member_metas[0]
         extras = {k: v for k, v in first.extras.items()
                   if k in ('color_id', 'little_endian_flag', 'endian_convention', 'observer', 'instrument',
                            'telescope', 'datetime_utc_ticks', 'ser_operator_version', 'bayer_override',
                            'endian_override', 'mono_or_bayer_choice')}
-        exposures = {m.metadata().extras['exposure_s'].value if 'exposure_s' in m.metadata().extras else None
-                     for m in self.members}
+        exposures = {meta.extras['exposure_s'].value if 'exposure_s' in meta.extras else None
+                     for meta in self._member_metas}
         warnings = []
         if len(exposures) == 1 and None not in exposures:
             extras['exposure_s'] = first.extras['exposure_s']
@@ -227,13 +226,17 @@ class CaptureSet(FrameSource):
         if 'stack_region' in first.extras:
             extras['stack_region'] = first.extras['stack_region']
         extras['capture_set'] = FieldValue([
-            {'path': str(m.metadata().path), 'first_frame': int(s), 'n_frames': int(m.n_frames())}
-            for s, m in zip(self.starts, self.members)], 'user', 'Member captures in time order.')
+            {'path': str(meta.path), 'first_frame': int(s), 'n_frames': int(m.n_frames())}
+            for s, m, meta in zip(self.starts, self.members, self._member_metas)],
+            'user', 'Member captures in time order.')
         if warnings:
             extras['warnings'] = FieldValue(warnings, 'inferred')
-        return ObservationMetadata(path=str(self.path), n_frames=self._n, width=first.width, height=first.height,
-                                   color_mode=first.color_mode, bit_depth=first.bit_depth, endian=first.endian,
-                                   units=first.units, extras=extras)
+        self._metadata_cache = ObservationMetadata(
+            path=str(self.path), n_frames=self._n, width=first.width, height=first.height,
+            color_mode=first.color_mode, bit_depth=first.bit_depth, endian=first.endian,
+            units=first.units, extras=extras,
+        )
+        return self._metadata_cache
 
     def n_frames(self) -> int:
         return self._n
@@ -254,8 +257,8 @@ class CaptureSet(FrameSource):
         index = int(index)
         if index < 0 or index >= self._n:
             raise IndexError(index)
-        k = int(self.member_of(index))
-        return self.members[k].read_raw(index - int(self.starts[k]))
+        k = bisect_right(self._starts_list, index) - 1
+        return self.members[k].read_raw(index - self._starts_list[k])
 
     def close(self) -> None:
         for member in self.members:

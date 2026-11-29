@@ -22,6 +22,25 @@ class Calibration:
             return "approximate-noise"
         return "calibrated"
 
+    def flat_scale(self, shape: tuple[int, ...]) -> np.ndarray | None:
+        if self.flat is None:
+            return None
+        cached = self.__dict__.get("_flat_scale")
+        if cached is not None:
+            if cached.shape != shape:
+                raise ValueError('flat must be finite, positive and match the raw detector frame shape')
+            return cached
+        flat = np.asarray(self.flat, dtype=np.float64)
+        if flat.shape != shape or not np.isfinite(flat).all() or np.any(flat <= 0):
+            raise ValueError('flat must be finite, positive and match the raw detector frame shape')
+        # Flat illumination has arbitrary units. Form relative sensitivity
+        # before correcting observations; an absolute floor changes the image
+        # when the same flat is saved on a smaller numeric scale.
+        relative = flat / flat.max()
+        scale = float(np.median(relative)) / relative
+        object.__setattr__(self, "_flat_scale", scale)
+        return scale
+
 
 def load_calibration(config, shape: tuple[int, ...], window=None) -> Calibration | None:
     """Load detector-lattice NPY tables, without broadcasting or pickle objects.
@@ -48,32 +67,23 @@ def load_calibration(config, shape: tuple[int, ...], window=None) -> Calibration
 
 
 def apply_calibration(frame: np.ndarray, cal: Calibration | None) -> tuple[np.ndarray, dict]:
-    work = np.asarray(frame, dtype=np.float64)
-    info = {"mode": "approximate-noise", "saturated": False}
+    raw = np.asarray(frame)
     if cal is None:
-        return work, info
+        return np.asarray(raw, dtype=np.float64), {"mode": "approximate-noise", "saturated": False}
+    sat = bool(np.any(raw >= cal.saturate_adu)) if cal.saturate_adu is not None else False
+    needs_mut = (cal.bias is not None or cal.dark is not None
+                 or cal.flat is not None or cal.gain_e_per_adu is not None)
+    work = np.array(raw, dtype=np.float64, copy=True) if needs_mut else np.asarray(raw, dtype=np.float64)
     if cal.bias is not None:
-        work = work - cal.bias
+        work -= cal.bias
     if cal.dark is not None:
-        work = work - cal.dark
-    if cal.flat is not None:
-        flat = np.asarray(cal.flat, dtype=np.float64)
-        if flat.shape != work.shape or not np.isfinite(flat).all() or np.any(flat <= 0):
-            raise ValueError('flat must be finite, positive and match the raw detector frame shape')
-        # Flat illumination has arbitrary units. Form relative sensitivity
-        # before correcting observations; an absolute floor changes the image
-        # when the same flat is saved on a smaller numeric scale.
-        relative = flat / flat.max()
-        work = work * (float(np.median(relative)) / relative)
-    sat = False
-    if cal.saturate_adu is not None:
-        sat = bool(np.any(np.asarray(frame) >= cal.saturate_adu))
+        work -= cal.dark
+    flat_scale = cal.flat_scale(work.shape)
+    if flat_scale is not None:
+        work *= flat_scale
     if cal.gain_e_per_adu is not None:
-        work = work * float(cal.gain_e_per_adu)
-        info["mode"] = "calibrated"
-        info["units"] = "e-"
+        work *= float(cal.gain_e_per_adu)
+        units = "e-"
     else:
-        info["units"] = "adu"
-    info["saturated"] = sat
-    info["mode"] = cal.mode
-    return work, info
+        units = "adu"
+    return work, {"mode": cal.mode, "saturated": sat, "units": units}

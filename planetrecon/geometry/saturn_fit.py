@@ -91,7 +91,7 @@ def _ellipse_edges(image, initial, choose, contrast, *, lock_angle=False, axis_r
         indices = [0, 1, 2, 4] if axis_ratio is not None else list(range(4 if lock_angle else 5))
         fit = least_squares(residual, p[indices], bounds=(np.array(lo)[indices], np.array(hi)[indices]),
                             loss='soft_l1', f_scale=.3, max_nfev=100)
-        if not fit.success or np.median(abs(residual(fit.x))) > 1.5:
+        if not fit.success or np.median(abs(fit.fun)) > 1.5:
             raise ValueError('Saturn limb ellipse fit is inconsistent.')
         if axis_ratio is not None:
             p = np.array([*fit.x[:3], fit.x[2]*axis_ratio, fit.x[3]])
@@ -106,9 +106,10 @@ def fit_saturn_geometry(image, *, opening_rad=None):
     Input is a mono/RGB estimation plane, never an unconverted Bayer mosaic.
     Radii refer to visible edges, not invisible material below the noise floor.
     """
+    from planetrecon.geometry.fit import as_luma_plane
     img = np.asarray(image, dtype=float)
     if img.ndim == 3 and img.shape[-1] == 3:
-        img = .25*img[..., 0]+.5*img[..., 1]+.25*img[..., 2]
+        img = as_luma_plane(img)
     failure = {'ok': False, 'ring_inner': None, 'ring_outer': None,
                'opening_rad': 0., 'degeneracy': ('saturn_geometry_unresolved',)}
     if img.ndim != 2 or min(img.shape) < 12 or not np.isfinite(img).all():

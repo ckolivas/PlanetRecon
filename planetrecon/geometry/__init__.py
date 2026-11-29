@@ -21,7 +21,6 @@ from planetrecon.geometry.rings import RingParams
 from planetrecon.geometry.saturn import SaturnSceneModel, render_saturn
 from planetrecon.geometry.model import (
     SceneModel,
-    compose_src_to_ref,
     render_observed,
 )
 from planetrecon.geometry.pose import FramePose, build_frame_poses, source_times_s, unwrap_angles
@@ -38,7 +37,6 @@ __all__ = [
     "bilinear_sample_adjoint",
     "body_to_sky",
     "build_frame_poses",
-    "compose_src_to_ref",
     "detector_to_sky",
     "detector_xy_grids",
     "estimate_field_angle",

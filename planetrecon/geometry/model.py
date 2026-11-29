@@ -11,7 +11,6 @@ from planetrecon.geometry.globe import GlobeParams, body_to_sky, field_rotate_sk
 from planetrecon.geometry.limb import LIMB_TAPER_MU, ld_ratio, limb_blend
 from planetrecon.geometry.pose import FramePose
 from planetrecon.geometry.warp import bilinear_sample
-from planetrecon.operators import adjoint_relative_error
 
 
 class SceneModel(ABC):
@@ -92,16 +91,14 @@ class OblateGlobeModel(SceneModel):
             sky_x, sky_y = field_rotate_sky(sx, sy, -src.field_angle_rad)
         else:
             sky_x, sky_y = sx, sy
-        t_src = src.t_s if self.apply_surface else self.globe.reference_epoch_s
-        t_ref = ref.t_s if self.apply_surface else self.globe.reference_epoch_s
-        lon, lat, on_globe, mu_src = sky_to_body(sky_x, sky_y, self.globe, t_src)
-        rx_g, ry_g, vis_ref, mu_ref = body_to_sky(lon, lat, self.globe, t_ref)
+        lon, lat, on_globe, mu_src = sky_to_body(sky_x, sky_y, self.globe, src.t_s)
+        rx_g, ry_g, vis_ref, mu_ref = body_to_sky(lon, lat, self.globe, ref.t_s)
         if self.apply_field:
             det_sx, det_sy = field_rotate_sky(rx_g, ry_g, ref.field_angle_rad)
-            bg_sx, bg_sy = field_rotate_sky(sky_x, sky_y, ref.field_angle_rad)
+            bg_sx, bg_sy = field_rotate_sky(sx, sy, ref.field_angle_rad - src.field_angle_rad)
         else:
             det_sx, det_sy = rx_g, ry_g
-            bg_sx, bg_sy = sky_x, sky_y
+            bg_sx, bg_sy = sx, sy
         use_globe = on_globe & vis_ref
         if self.limb_taper_mu:
             # Light newly visible, about to be hidden or blurred across the limb keeps
@@ -167,17 +164,6 @@ def select_scene_model(
     raise ValueError(f"unknown geometry_mode {mode!r}")
 
 
-def compose_src_to_ref(
-    mode: str,
-    globe: GlobeParams | None,
-    x,
-    y,
-    src: FramePose,
-    ref: FramePose,
-):
-    return select_scene_model(mode, globe).src_to_ref(x, y, src, ref)
-
-
 def render_observed(
     reference: np.ndarray,
     model: SceneModel,
@@ -194,13 +180,18 @@ def render_observed(
     """
     h, w = reference.shape[:2]
     x, y = detector_xy_grids(h, w)
-    sx, sy, valid, gain = model.src_to_ref(x, y, src, ref, gain=True)
+    need_gain = gain_channels != 0 and bool(getattr(model, "ld_power", 0.0))
+    if need_gain:
+        sx, sy, valid, gain = model.src_to_ref(x, y, src, ref, gain=True)
+    else:
+        sx, sy, valid = model.src_to_ref(x, y, src, ref, gain=False)
+        gain = None
     sampled = bilinear_sample(reference, sy - 0.5, sx - 0.5, fill=0.0)
-    if gain_channels is None:
-        sampled = sampled / (gain[..., None] if sampled.ndim == 3 else gain)
-    elif gain_channels:
-        sampled = sampled.copy()
-        sampled[..., :gain_channels] /= gain[..., None]
+    if gain is not None:
+        if gain_channels is None:
+            sampled /= gain[..., None] if sampled.ndim == 3 else gain
+        elif gain_channels:
+            sampled[..., :gain_channels] /= gain[..., None]
     if sampled.ndim == 3:
         return np.where(valid[..., None], sampled, 0.0)
     return np.where(valid, sampled, 0.0)
@@ -215,6 +206,7 @@ def warp_adjoint_error(
 ) -> float:
     """Relative adjoint error of dest-driven sampling through the composed map."""
     from planetrecon.geometry.warp import bilinear_sample_adjoint
+    from planetrecon.operators import adjoint_relative_error
 
     h, w = shape
     x, y = detector_xy_grids(h, w)

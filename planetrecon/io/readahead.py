@@ -65,9 +65,10 @@ class _Worker:
         self.stopping.set()
         while self.thread.is_alive():
             try:
-                self.queue.get(timeout=.05)
+                while True:
+                    self.queue.get_nowait()
             except queue.Empty:
-                pass
+                self.thread.join(timeout=.01)
         self.thread.join()
 
 

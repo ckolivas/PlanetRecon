@@ -75,8 +75,9 @@ def input_frame_preview(source, index=0, limit=512):
     step = max(1, int(np.ceil(max(raw.shape[:2]) / limit)))
     bayer = is_bayer(color)
     preview = nearest_debayer_preview(raw, color, stride=step) if bayer else np.array(raw[::step, ::step], copy=True)
+    input_max = float(raw.max()) if (raw.size and raw.dtype.kind in "iu") else float(np.max(raw, where=np.isfinite(raw), initial=0))
     return {'input_image': preview, 'input_frame_index': index,
-            'input_max': float(np.max(raw, where=np.isfinite(raw), initial=0)),
+            'input_max': input_max,
             'input_stride': step, 'input_view': 'nearest-neighbour Bayer RGB' if bayer else color}
 
 
@@ -122,7 +123,6 @@ def _worker_run(
     preprocess_only: bool = False,
     auto_output_epoch: bool = False,
     emit_previews: bool = True,
-    preview_frame: int | None = None,
     cache_validation=None,
     measure_geometry: bool = True,
     verify_cache: bool = True,
@@ -162,9 +162,7 @@ def _worker_run(
                              endian_override=config.endian_override, bayer_override=config.bayer_override,
                              recover_complete_frames=config.recover_complete_frames) as whole:
                 return input_frame_preview(whole, index)
-        if preview_frame is not None:
-            emit('completed', whole_frame_preview(preview_frame))
-            return
+        timing = None
         if auto_output_epoch and (inspect_only or preprocess_only):
             from dataclasses import replace
             from planetrecon.geometry.pose import capture_timing
@@ -174,9 +172,10 @@ def _worker_run(
         emit("progress", {"stage": "scan", "fraction": 0.0})
         if (snapshot_request is not None or inspect_only or preprocess_only) and not cancel_event.is_set():
             from planetrecon.geometry.pose import capture_timing
-
+            if timing is None:
+                timing = capture_timing(source, cadence_s=config.cadence_s)
             payload = {**whole_frame_preview(), 'source_metadata': source.metadata().as_dict(),
-                       'capture_timing': capture_timing(source, cadence_s=config.cadence_s)}
+                       'capture_timing': timing}
             if inspect_only:
                 from planetrecon.pipeline.preprocess_cache import (load_cache, calibration_for, quality_plot_data,
                                                                    effective_selection)
@@ -228,19 +227,12 @@ def _worker_run(
             if result.stage == 'cache_ready':
                 emit('preprocessing_cache', result.provenance.get('preprocessing_cache', {}))
                 return
-            if result.stage == 'preprocessing':
-                if 'geometry_estimate' in info:
-                    emit('geometry_estimate', info['geometry_estimate'])
-                emit('progress', {'stage': 'preprocessing: ' + info.get('phase', 'quality and planet size'),
-                    'fraction': info.get('n_processed', 0) / max(info.get('n_total', 1), 1),
-                    'n_used': 0, 'backend': 'cpu'})
-                return
             if snapshot_request is not None and snapshot_request.is_set() and result.n_used:
                 snapshot_request.clear()
                 if not emit("snapshot", result_payload(result)):
                     snapshot_request.set()
             if emit_previews:
-                preview = result.copy_preview()
+                preview = result.copy_preview(include_provenance=False)
                 emit(
                     "preview",
                     {
@@ -468,7 +460,6 @@ def start_stack_job(
     preprocess_only: bool = False,
     auto_output_epoch: bool = False,
     emit_previews: bool = True,
-    preview_frame: int | None = None,
     cache_validation=None,
     measure_geometry: bool = True,
     verify_cache: bool = True,
@@ -480,12 +471,6 @@ def start_stack_job(
     when cache validation is turned off, and records the cache unverified."""
     ctx = multiprocessing.get_context("spawn")
     job_id = job_id or f"job-{os.getpid()}-{int(time.time() * 1000)}"
-    if preview_frame is not None:
-        if type(preview_frame) is not int or preview_frame < 0:
-            raise ValueError('preview frame must be a nonnegative integer')
-        if inspect_only or preprocess_only or auto_output_epoch or any(
-                value is not None for value in (resume_from, state_checkpoint, checkpoint_dir)):
-            raise ValueError('frame preview cannot be combined with processing or checkpoint options')
     if inspect_only and preprocess_only:
         raise ValueError('choose inspection or preprocessing')
     if not measure_geometry and not preprocess_only:
@@ -519,7 +504,6 @@ def start_stack_job(
             preprocess_only,
             auto_output_epoch,
             emit_previews,
-            preview_frame,
             cache_validation,
             measure_geometry,
             verify_cache,

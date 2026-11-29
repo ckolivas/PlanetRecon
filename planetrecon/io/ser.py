@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import re
 import struct
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -15,6 +18,25 @@ from planetrecon.io.source import FieldValue, FrameSource, ObservationMetadata
 SER_HEADER_SIZE = 178
 SER_FILE_ID = b"LUCAM-RECORDER"
 _HEADER_STRUCT = struct.Struct("<14siiiiiii40s40s40sqq")
+
+# SER trailer timestamps are unsigned 100 ns ticks from 0001-01-01 UTC.
+SER_TICKS_PER_DAY = 864_000_000_000
+SER_TICKS_1900 = (datetime(1900, 1, 1) - datetime(1, 1, 1)).days * SER_TICKS_PER_DAY
+SER_TICKS_2101 = (datetime(2101, 1, 1) - datetime(1, 1, 1)).days * SER_TICKS_PER_DAY
+
+_EXPOSURE_NUMBER = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
+_EXPOSURE_RE = re.compile(
+    rf"\s*fps=({_EXPOSURE_NUMBER})\s*gain=({_EXPOSURE_NUMBER})\s*exp=({_EXPOSURE_NUMBER})\s*",
+    flags=re.IGNORECASE,
+)
+
+
+def ticks_to_utc_datetime(tick: int) -> datetime | None:
+    """Convert an absolute SER 100 ns UTC tick (years 1900..2100) to datetime, else None."""
+    value = int(tick)
+    if not SER_TICKS_1900 <= value < SER_TICKS_2101:
+        return None
+    return datetime(1, 1, 1) + timedelta(microseconds=value // 10)
 
 COLOR_MONO = 0
 COLOR_RGGB = 8
@@ -238,42 +260,56 @@ class SERSource(FrameSource):
             raise ValueError("unknown endian override")
         if bayer_override not in (None, "mono", "RGGB", "GRBG", "GBRG", "BGGR"):
             raise ValueError("unknown Bayer override")
-        with self.path.open("rb") as fh:
-            header_blob = fh.read(SER_HEADER_SIZE)
-        self.header = parse_header(header_blob, endian_convention=endian_convention)
-        if self.header.color_id not in COLOR_NAMES:
-            raise ValueError(
-                f"SER ColorID {self.header.color_id} is not a recognised mono/Bayer/RGB id"
-            )
-        if bayer_override and self.header.planes != 1:
-            raise ValueError("Bayer override requires single-plane data")
-        self._file_size = self.path.stat().st_size
-        self._n_declared = self.header.frame_count
-        # timestamps occupy 8 bytes/frame after image data if present
-        image_bytes = self._n_declared * self.header.frame_bytes
-        available = self._file_size - SER_HEADER_SIZE
-        if available < image_bytes:
-            n_complete = available // self.header.frame_bytes
-            if not self.recover_complete_frames:
-                raise ValueError(
-                    f"{self.path} is truncated: declared {self._n_declared} frames, "
-                    f"only {n_complete} complete frames present"
-                )
-            self._n = int(n_complete)
-            self._has_trailer = False
-        else:
-            self._n = int(self._n_declared)
-            extra = available - image_bytes
-            if extra not in (0, 8 * self._n):
-                raise ValueError("SER timestamp trailer is truncated or has unexpected extra bytes")
-            self._has_trailer = self._n > 0 and extra == 8 * self._n
         # Buffered reads fail normally on truncation instead of SIGBUS from mmap.
         self._file = self.path.open("rb")
-        stat = self.path.stat()
-        self._identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
-        self._timestamp_offset = SER_HEADER_SIZE + image_bytes if self._has_trailer else None
+        try:
+            header_blob = self._file.read(SER_HEADER_SIZE)
+            self.header = parse_header(header_blob, endian_convention=endian_convention)
+            if self.header.color_id not in COLOR_NAMES:
+                raise ValueError(
+                    f"SER ColorID {self.header.color_id} is not a recognised mono/Bayer/RGB id"
+                )
+            if bayer_override and self.header.planes != 1:
+                raise ValueError("Bayer override requires single-plane data")
+            stat = os.fstat(self._file.fileno())
+            self._file_size = stat.st_size
+            self._n_declared = self.header.frame_count
+            # timestamps occupy 8 bytes/frame after image data if present
+            image_bytes = self._n_declared * self.header.frame_bytes
+            available = self._file_size - SER_HEADER_SIZE
+            if available < image_bytes:
+                n_complete = available // self.header.frame_bytes
+                if not self.recover_complete_frames:
+                    raise ValueError(
+                        f"{self.path} is truncated: declared {self._n_declared} frames, "
+                        f"only {n_complete} complete frames present"
+                    )
+                self._n = int(n_complete)
+                self._has_trailer = False
+            else:
+                self._n = int(self._n_declared)
+                extra = available - image_bytes
+                if extra not in (0, 8 * self._n):
+                    raise ValueError("SER timestamp trailer is truncated or has unexpected extra bytes")
+                self._has_trailer = self._n > 0 and extra == 8 * self._n
+            self._identity = (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+            self._timestamp_offset = SER_HEADER_SIZE + image_bytes if self._has_trailer else None
+            self._timestamps_cache: np.ndarray | None = None
+            self._metadata_cache: tuple[tuple, ObservationMetadata] | None = None
+            self._sample_dtype = (
+                np.dtype(np.uint8)
+                if self.header.bytes_per_sample == 1
+                else np.dtype("<u2" if self._little() else ">u2")
+            )
+            self._row_bytes = self.header.width * self.header.planes * self.header.bytes_per_sample
+        except BaseException:
+            self._file.close()
+            raise
 
     def metadata(self) -> ObservationMetadata:
+        key = (self.header, self.bayer_override, self.endian_override)
+        if self._metadata_cache is not None and self._metadata_cache[0] == key:
+            return self._metadata_cache[1]
         from planetrecon.geometry.pose import capture_timing
         color = self.color_mode()
         endian = "little" if self._little() else "big"
@@ -305,7 +341,7 @@ class SERSource(FrameSource):
                 "header",
                 "writer labelled mono; user may select a Bayer pattern",
             )
-        return ObservationMetadata(
+        meta = ObservationMetadata(
             path=str(self.path),
             n_frames=self._n,
             width=self.header.width,
@@ -315,6 +351,8 @@ class SERSource(FrameSource):
             endian=endian,
             extras=extras,
         )
+        self._metadata_cache = (key, meta)
+        return meta
 
     def n_frames(self) -> int:
         return self._n
@@ -336,11 +374,13 @@ class SERSource(FrameSource):
         if self._timestamp_offset is None:
             return None
         self._check_input()
-        self._file.seek(self._timestamp_offset)
-        raw = self._file.read(8 * self._n)
-        if len(raw) != 8 * self._n:
-            raise OSError("SER timestamp trailer changed while open")
-        return np.frombuffer(raw, dtype="<i8").copy()
+        if self._timestamps_cache is None:
+            self._file.seek(self._timestamp_offset)
+            raw = self._file.read(8 * self._n)
+            if len(raw) != 8 * self._n:
+                raise OSError("SER timestamp trailer changed while open")
+            self._timestamps_cache = np.frombuffer(raw, dtype="<i8").copy()
+        return self._timestamps_cache.copy()
 
     def _check_input(self):
         stat = self.path.stat()
@@ -365,13 +405,30 @@ class SERSource(FrameSource):
             raise OSError("SER frame truncated while open")
         return data
 
+    def read_region(self, index: int, x: int, y: int, w: int, h: int) -> np.ndarray:
+        """Read only the rows spanning ``[y:y+h, x:x+w]`` of frame ``index``."""
+        if index < 0 or index >= self._n:
+            raise IndexError(index)
+        self._check_input()
+        row_bytes = self._row_bytes
+        offset = SER_HEADER_SIZE + index * self.header.frame_bytes + y * row_bytes
+        need = h * row_bytes
+        self._file.seek(offset)
+        data = self._file.read(need)
+        if len(data) != need:
+            raise OSError("SER frame truncated while open")
+        samples = np.frombuffer(data, dtype=self._sample_dtype)
+        if self.header.planes == 3:
+            cropped = samples.reshape(h, self.header.width, 3)[:, x : x + w]
+            if self.color_mode() == "BGR":
+                cropped = cropped[..., ::-1]
+        else:
+            cropped = samples.reshape(h, self.header.width)[:, x : x + w]
+        return np.ascontiguousarray(cropped, dtype=np.uint16)
+
     def read_raw(self, index: int) -> np.ndarray:
         data = self.read_frame_bytes(index)
-        if self.header.bytes_per_sample == 1:
-            samples = np.frombuffer(data, dtype=np.uint8).astype(np.uint16, copy=False)
-        else:
-            dt = np.dtype("<u2" if self._little() else ">u2")
-            samples = np.frombuffer(data, dtype=dt).astype(np.uint16, copy=False)
+        samples = np.frombuffer(data, dtype=self._sample_dtype).astype(np.uint16, copy=False)
         h, w = self.header.height, self.header.width
         if self.header.planes == 3:
             packed = samples.reshape(h, w, 3)
@@ -390,10 +447,7 @@ def header_exposure_s(telescope: str) -> float | None:
     SER has no dedicated exposure field. These writers store milliseconds in
     the complete fps/gain/exp settings string. Never substitute frame cadence.
     """
-    import re
-    number = r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?"
-    match = re.fullmatch(rf"\s*fps=({number})\s*gain=({number})\s*exp=({number})\s*",
-                         telescope, flags=re.IGNORECASE)
+    match = _EXPOSURE_RE.fullmatch(telescope)
     if match is None:
         return None
     fps, gain, exposure_ms = map(float, match.groups())

@@ -24,22 +24,8 @@ def circular_convolve(image: np.ndarray, otf: np.ndarray) -> np.ndarray:
     return np.fft.ifft2(otf * np.fft.fft2(image)).real
 
 
-def circular_convolve_adjoint(image: np.ndarray, otf: np.ndarray) -> np.ndarray:
-    return circular_convolve(image, np.conj(otf))
-
-
 def circular_psf_convolve(image: np.ndarray, psf: np.ndarray) -> np.ndarray:
     return circular_convolve(image, otf_from_centered_psf(psf))
-
-
-def _same_slices(in_shape: tuple[int, int], h_shape: tuple[int, int]):
-    full = (in_shape[0] + h_shape[0] - 1, in_shape[1] + h_shape[1] - 1)
-    start = ((full[0] - in_shape[0]) // 2, (full[1] - in_shape[1]) // 2)
-    sl = (
-        slice(start[0], start[0] + in_shape[0]),
-        slice(start[1], start[1] + in_shape[1]),
-    )
-    return sl, full
 
 
 def linear_convolve_same(image: np.ndarray, psf: np.ndarray) -> np.ndarray:
@@ -203,34 +189,6 @@ def padded_detector_crop_adjoint(
     det = crop_xy_adjoint(residual, origin_xy, (det_ny, det_nx))
     optical = bin_box_adjoint(float(flux) * det, bin_factor)
     return linear_convolve_same_adjoint(optical, psf4)
-
-
-@dataclass(frozen=True)
-class InteriorMismatch:
-    interior_rel: float
-    full_rel: float
-    border_rel: float
-    interior_ok: bool
-
-
-def circular_vs_linear_mismatch(
-    image: np.ndarray,
-    psf: np.ndarray,
-    border: int = 6,
-    interior_tol: float = 0.02,
-) -> InteriorMismatch:
-    linear = linear_convolve_same(image, psf)
-    circular = circular_psf_convolve(image, psf)
-    mask = interior_mask(image.shape[0], border)
-    interior = relative_l2(circular, linear, mask)
-    full = relative_l2(circular, linear)
-    border_rel = relative_l2(circular, linear, ~mask)
-    return InteriorMismatch(
-        interior_rel=interior,
-        full_rel=full,
-        border_rel=border_rel,
-        interior_ok=interior < interior_tol,
-    )
 
 
 def scalar_noise_mismatch(

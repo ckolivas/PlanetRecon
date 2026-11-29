@@ -84,36 +84,56 @@ def globe_hit(
     """Near-side spheroid hit. Returns lon, lat, visible, μ, observer-z."""
     sx = np.asarray(sx, dtype=np.float64)
     sy = np.asarray(sy, dtype=np.float64)
+    sx, sy = np.broadcast_arrays(sx, sy)
+    shape = sx.shape
     a = float(globe.equatorial_radius_px)
     c = float(globe.polar_radius_px)
     r = body_to_obs_matrix(globe.pole_pa_rad, globe.sub_obs_lat_rad, globe.sub_obs_lon(t_s))
     rt = r.T
-    q = np.stack(
-        [rt[0, 0] * sx + rt[0, 1] * sy, rt[1, 0] * sx + rt[1, 1] * sy, rt[2, 0] * sx + rt[2, 1] * sy],
-        axis=0,
-    )
+    q0 = rt[0, 0] * sx + rt[0, 1] * sy
+    q1 = rt[1, 0] * sx + rt[1, 1] * sy
+    q2 = rt[2, 0] * sx + rt[2, 1] * sy
     d = rt[:, 2]
     inv_a2 = 1.0 / (a * a)
     inv_c2 = 1.0 / (c * c)
     A = (d[0] * d[0] + d[1] * d[1]) * inv_a2 + d[2] * d[2] * inv_c2
-    B = 2.0 * ((q[0] * d[0] + q[1] * d[1]) * inv_a2 + q[2] * d[2] * inv_c2)
-    C = (q[0] * q[0] + q[1] * q[1]) * inv_a2 + q[2] * q[2] * inv_c2 - 1.0
+    B = 2.0 * ((q0 * d[0] + q1 * d[1]) * inv_a2 + q2 * d[2] * inv_c2)
+    C = (q0 * q0 + q1 * q1) * inv_a2 + q2 * q2 * inv_c2 - 1.0
     disc = B * B - 4.0 * A * C
-    visible = disc >= 0.0
-    sqrt_disc = np.sqrt(np.clip(disc, 0.0, None))
-    # Near side is the larger observer-z root; p_obs_z = t.
-    t_hit = np.where(visible, (-B + sqrt_disc) / np.maximum(2.0 * A, 1e-30), np.nan)
-    xb = q[0] + t_hit * d[0]
-    yb = q[1] + t_hit * d[1]
-    zb = q[2] + t_hit * d[2]
-    n_obs_z = r[2, 0] * (xb * inv_a2) + r[2, 1] * (yb * inv_a2) + r[2, 2] * (zb * inv_c2)
-    visible = visible & np.isfinite(t_hit) & (n_obs_z >= -1e-12)
-    lon, lat = _lon_lat(xb, yb, zb, a, c)
-    nlen = np.sqrt((xb * inv_a2) ** 2 + (yb * inv_a2) ** 2 + (zb * inv_c2) ** 2)
-    mu = np.where(visible, np.clip(n_obs_z / np.maximum(nlen, 1e-30), 0.0, None), 0.0)
-    lon = np.where(visible, lon, np.nan)
-    lat = np.where(visible, lat, np.nan)
-    t_hit = np.where(visible, t_hit, np.nan)
+    hit = disc >= 0.0
+    lon = np.full(shape, np.nan, dtype=np.float64)
+    lat = np.full(shape, np.nan, dtype=np.float64)
+    mu = np.zeros(shape, dtype=np.float64)
+    t_hit = np.full(shape, np.nan, dtype=np.float64)
+    visible = np.zeros(shape, dtype=bool)
+    if np.any(hit):
+        inv_2A = 1.0 / max(2.0 * A, 1e-30)
+        t_v = (-B[hit] + np.sqrt(disc[hit])) * inv_2A
+        xb = q0[hit] + t_v * d[0]
+        yb = q1[hit] + t_v * d[1]
+        zb = q2[hit] + t_v * d[2]
+        nxa = xb * inv_a2
+        nya = yb * inv_a2
+        nzc = zb * inv_c2
+        n_obs_z = r[2, 0] * nxa + r[2, 1] * nya + r[2, 2] * nzc
+        ok = np.isfinite(t_v) & (n_obs_z >= -1e-12)
+        if np.any(ok):
+            nlen = np.sqrt(nxa[ok] ** 2 + nya[ok] ** 2 + nzc[ok] ** 2)
+            lon_ok, lat_ok = _lon_lat(xb[ok], yb[ok], zb[ok], a, c)
+            mu_ok = np.clip(n_obs_z[ok] / np.maximum(nlen, 1e-30), 0.0, None)
+            if ok.all():
+                visible[hit] = True
+                lon[hit] = lon_ok
+                lat[hit] = lat_ok
+                mu[hit] = mu_ok
+                t_hit[hit] = t_v[ok]
+            else:
+                idx = tuple(arr[ok] for arr in np.nonzero(hit))
+                visible[idx] = True
+                lon[idx] = lon_ok
+                lat[idx] = lat_ok
+                mu[idx] = mu_ok
+                t_hit[idx] = t_v[ok]
     return lon, lat, visible, mu, t_hit
 
 
@@ -137,22 +157,39 @@ def body_to_sky(
     """Project body lon/lat to sky. Far-side points are marked not visible."""
     lon = np.asarray(lon, dtype=np.float64)
     lat = np.asarray(lat, dtype=np.float64)
+    lon, lat = np.broadcast_arrays(lon, lat)
+    shape = lon.shape
+    xo = np.full(shape, np.nan, dtype=np.float64)
+    yo = np.full(shape, np.nan, dtype=np.float64)
+    visible = np.zeros(shape, dtype=bool)
+    mu = np.zeros(shape, dtype=np.float64)
+    active = np.isfinite(lon) & np.isfinite(lat)
+    if not np.any(active):
+        return xo, yo, visible, mu
     a = float(globe.equatorial_radius_px)
     c = float(globe.polar_radius_px)
-    clat = np.cos(lat)
-    xb = a * clat * np.cos(lon)
-    yb = a * clat * np.sin(lon)
-    zb = c * np.sin(lat)
+    lv = lon[active]
+    bv = lat[active]
+    clat = np.cos(bv)
+    xb = a * clat * np.cos(lv)
+    yb = a * clat * np.sin(lv)
+    zb = c * np.sin(bv)
     r = body_to_obs_matrix(globe.pole_pa_rad, globe.sub_obs_lat_rad, globe.sub_obs_lon(t_s))
-    xo = r[0, 0] * xb + r[0, 1] * yb + r[0, 2] * zb
-    yo = r[1, 0] * xb + r[1, 1] * yb + r[1, 2] * zb
+    xo_v = r[0, 0] * xb + r[0, 1] * yb + r[0, 2] * zb
+    yo_v = r[1, 0] * xb + r[1, 1] * yb + r[1, 2] * zb
     inv_a2 = 1.0 / (a * a)
     inv_c2 = 1.0 / (c * c)
-    n_obs_z = r[2, 0] * (xb * inv_a2) + r[2, 1] * (yb * inv_a2) + r[2, 2] * (zb * inv_c2)
-    nlen = np.sqrt((xb * inv_a2) ** 2 + (yb * inv_a2) ** 2 + (zb * inv_c2) ** 2)
-    mu = n_obs_z / np.maximum(nlen, 1e-30)
-    visible = np.isfinite(xo) & (mu >= -1e-12)
-    mu = np.where(visible, np.clip(mu, 0.0, None), 0.0)
+    nxa = xb * inv_a2
+    nya = yb * inv_a2
+    nzc = zb * inv_c2
+    n_obs_z = r[2, 0] * nxa + r[2, 1] * nya + r[2, 2] * nzc
+    nlen = np.sqrt(nxa * nxa + nya * nya + nzc * nzc)
+    mu_v = n_obs_z / np.maximum(nlen, 1e-30)
+    vis_v = np.isfinite(xo_v) & (mu_v >= -1e-12)
+    xo[active] = xo_v
+    yo[active] = yo_v
+    visible[active] = vis_v
+    mu[active] = np.where(vis_v, np.clip(mu_v, 0.0, None), 0.0)
     return xo, yo, visible, mu
 
 

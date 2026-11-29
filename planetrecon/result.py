@@ -42,29 +42,32 @@ class ReconstructionResult:
                          if key not in ("image", "coverage", "validity", "layer_coverage")}
                         | {"layer_names": sorted(self.layer_coverage)})
 
-    def copy_preview(self, max_side: int = 512) -> ReconstructionResult:
-        img = np.asarray(self.image, dtype=np.float64)
-        cov = np.asarray(self.coverage, dtype=np.float64)
-        vis = np.asarray(self.validity)
-        h, w = img.shape[:2]
+    def copy_preview(self, max_side: int = 512, *, include_provenance: bool = True) -> ReconstructionResult:
+        raw_img = np.asarray(self.image)
+        raw_cov = np.asarray(self.coverage)
+        raw_vis = np.asarray(self.validity)
+        h, w = raw_img.shape[:2]
         scale = max(h, w) / float(max_side) if max(h, w) > max_side else 1.0
         layers = {}
         step = 1
         if scale > 1.0:
             step = int(np.ceil(scale))
             sl = (slice(None, None, step), slice(None, None, step))
-            img = img[sl]
-            cov = cov[sl]
-            vis = vis[sl]
+            img = np.array(raw_img[sl], dtype=np.float64, copy=True)
+            cov = np.array(raw_cov[sl], dtype=np.float64, copy=True)
+            vis = np.array(raw_vis[sl], copy=True)
             for key, arr in self.layer_coverage.items():
                 layers[key] = np.array(np.asarray(arr)[sl], copy=True)
         else:
+            img = np.array(raw_img, dtype=np.float64, copy=True)
+            cov = np.array(raw_cov, dtype=np.float64, copy=True)
+            vis = np.array(raw_vis, copy=True)
             for key, arr in self.layer_coverage.items():
                 layers[key] = np.array(arr, copy=True)
         return ReconstructionResult(
-            image=np.array(img, copy=True),
-            coverage=np.array(cov, copy=True),
-            validity=np.array(vis, copy=True),
+            image=img,
+            coverage=cov,
+            validity=vis,
             units=self.units,
             channel_order=self.channel_order,
             backend=self.backend,
@@ -74,7 +77,7 @@ class ReconstructionResult:
             reference_epoch=self.reference_epoch,
             n_used=self.n_used,
             n_rejected=self.n_rejected,
-            provenance=deepcopy(self.provenance),
+            provenance=deepcopy(self.provenance) if include_provenance else {},
             warnings=list(self.warnings),
             layer_coverage=layers,
             spatial_stride=self.spatial_stride * step,

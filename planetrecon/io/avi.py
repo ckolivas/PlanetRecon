@@ -5,10 +5,8 @@ Compressed, YUV, audio/multiple-stream and OpenDML inputs fail explicitly.
 """
 from __future__ import annotations
 
-import os
 from pathlib import Path
 import struct
-import tempfile
 
 import numpy as np
 
@@ -21,7 +19,7 @@ class AVISource(FrameSource):
             raise ValueError('AVI does not support Bayer/endian overrides; use raw SER')
         self.path = Path(path)
         self._file = self.path.open('rb')
-        self._index = tempfile.TemporaryFile()
+        self._offsets = np.empty(0, dtype=np.int64)
         self._identity = self._stat()
         try:
             self._parse()
@@ -97,7 +95,7 @@ class AVISource(FrameSource):
             expected = b''.join(bytes((i, i, i, 0)) for i in range(256))
             if palette != expected:
                 raise ValueError('AVI palette must be complete identity grayscale')
-        self._n = 0
+        offsets: list[int] = []
         def scan(lo, hi, depth=0):
             if depth > 8:
                 raise ValueError('AVI nesting is too deep')
@@ -109,14 +107,14 @@ class AVISource(FrameSource):
                 elif tag in (b'00db', b'00dc'):
                     if length != self._stride * self._h:
                         raise ValueError('AVI frame size disagrees with uncompressed pixel format')
-                    self._index.write(struct.pack('<Q', pos))
-                    self._n += 1
+                    offsets.append(pos)
                 elif tag != b'JUNK':
                     raise ValueError(f'unsupported AVI movie chunk {tag!r}')
         scan(*movies[0])
+        self._n = len(offsets)
         if self._n == 0 or self._n != declared:
             raise ValueError('AVI frame count disagrees with header (dropped/empty frames unsupported)')
-        self._index.flush()
+        self._offsets = np.asarray(offsets, dtype=np.int64)
 
     def metadata(self):
         return ObservationMetadata(str(self.path), self._n, self._w, self._h,
@@ -136,13 +134,31 @@ class AVISource(FrameSource):
     def frame_shape(self):
         return (self._h, self._w, 3) if self._channels == 3 else (self._h, self._w)
 
+    def read_region(self, index, x, y, w, h):
+        if not 0 <= index < self._n:
+            raise IndexError(index)
+        if self._stat() != self._identity:
+            raise OSError('AVI input changed while open')
+        offset = int(self._offsets[index])
+        file_y = (self._h - y - h) if self._bottom_up else y
+        rows = np.frombuffer(
+            self._read(offset + file_y * self._stride, h * self._stride), dtype=np.uint8
+        ).reshape(h, self._stride)
+        rows = rows[:, :self._w * self._channels]
+        if self._bottom_up:
+            rows = rows[::-1]
+        if self._channels == 3:
+            rows = rows.reshape(h, self._w, 3)[:, x : x + w, ::-1]
+        else:
+            rows = rows[:, x : x + w]
+        return np.ascontiguousarray(rows)
+
     def read_raw(self, index):
         if not 0 <= index < self._n:
             raise IndexError(index)
         if self._stat() != self._identity:
             raise OSError('AVI input changed while open')
-        self._index.seek(index * 8)
-        offset, = struct.unpack('<Q', self._index.read(8))
+        offset = int(self._offsets[index])
         rows = np.frombuffer(self._read(offset, self._h * self._stride), dtype=np.uint8).reshape(self._h, self._stride)
         rows = rows[:, :self._w * self._channels]
         if self._bottom_up:
@@ -153,4 +169,3 @@ class AVISource(FrameSource):
 
     def close(self):
         self._file.close()
-        self._index.close()

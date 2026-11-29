@@ -79,12 +79,14 @@ def fit_projected_motion(reference, moving, center, radius, should_cancel=None):
     u, v = x[yy, xx], y[yy, xx]
     depth = np.sqrt(1 - r2[yy, xx])
     target = ref[yy, xx]
+    from scipy.ndimage import spline_filter
+    mov_spline = spline_filter(mov, order=3, mode='nearest')
     def residual(p):
         if should_cancel and should_cancel():
             raise InterruptedError('geometry discovery cancelled')
         a, b, roll = p
-        return map_coordinates(mov, (yy + b*depth - roll*u, xx + a*depth + roll*v),
-                               order=3, mode='nearest') - target
+        return map_coordinates(mov_spline, (yy + b*depth - roll*u, xx + a*depth + roll*v),
+                               order=3, mode='nearest', prefilter=False) - target
     bounds = np.array([.3*radius, .3*radius, .15])
     fit = least_squares(residual, np.zeros(3), bounds=(-bounds, bounds),
                         loss='soft_l1', f_scale=.25, max_nfev=80,
@@ -95,7 +97,7 @@ def fit_projected_motion(reference, moving, center, radius, should_cancel=None):
     singular = np.linalg.svd(fit.jac, compute_uv=False)
     if singular[-1] <= 0 or singular[0]/singular[-1] > 1e5:
         return None
-    variance = float(np.mean(residual(fit.x)**2))
+    variance = float(np.mean(fit.fun**2))
     covariance = np.linalg.pinv(fit.jac.T @ fit.jac) * variance
     return {'parameters': fit.x, 'stderr': np.sqrt(np.maximum(np.diag(covariance), 0)),
             'rms': np.sqrt(variance)}
@@ -249,11 +251,9 @@ def _discover_geometry(source, config, selection, calibration=None, should_cance
                 if len(good) == 3 and time_origin != 'inferred' and np.ptp(fit_times) > 0:
                     from planetrecon.geometry.fit import field_rate_fit
                     unwrapped = np.unwrap(2*angles)/2
-                    elapsed = fit_times-np.mean(fit_times)
-                    slope, intercept = np.polyfit(elapsed, unwrapped, 1)
-                    residual = float(np.max(abs(unwrapped-(intercept+slope*elapsed))))
                     # Ring axes drift with noise and seeing; an equatorial mount has no rotation.
                     slope, rate_fit = field_rate_fit(fit_times, unwrapped)
+                    residual = float(rate_fit['max_residual_rad'])
                     report['saturn_geometry']['field_rate_fit'] = rate_fit
                     # Ring axes are measurable even with no azimuthal texture.
                     # Reject inconsistent or large inter-window rotations; the

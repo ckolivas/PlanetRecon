@@ -68,12 +68,25 @@ def _lost(error):
     return u * u * (3. - 2. * u)
 
 
-def _spread(lost, spread):
-    """``lost`` widened by ``spread[0]`` px and smoothed by a Gaussian of ``spread[1]`` px."""
-    radius, sigma = spread
+_SPREAD_TAPS: dict[float, tuple[int, np.ndarray]] = {}
+_TORCH_SPREAD_KERNELS: dict[tuple, object] = {}
+
+
+def _spread_taps(sigma: float) -> tuple[int, np.ndarray]:
+    cached = _SPREAD_TAPS.get(sigma)
+    if cached is not None:
+        return cached
     reach = int(np.ceil(3 * sigma))
     taps = np.exp(-.5 * (np.arange(-reach, reach + 1) / sigma) ** 2)
     taps /= taps.sum()
+    _SPREAD_TAPS[sigma] = (reach, taps)
+    return reach, taps
+
+
+def _spread(lost, spread):
+    """``lost`` widened by ``spread[0]`` px and smoothed by a Gaussian of ``spread[1]`` px."""
+    radius, sigma = spread
+    reach, taps = _spread_taps(sigma)
     if isinstance(lost, np.ndarray):
         from scipy.ndimage import convolve1d, maximum_filter
         lost = maximum_filter(lost, size=[1] * (lost.ndim - 2) + [2 * radius + 1] * 2, mode='constant')
@@ -85,7 +98,11 @@ def _spread(lost, spread):
     shape = lost.shape
     lost = lost.reshape(-1, 1, *shape[-2:])
     lost = F.max_pool2d(lost, 2 * radius + 1, stride=1, padding=radius)
-    kernel = torch.as_tensor(taps, dtype=lost.dtype, device=lost.device)
+    key = (sigma, lost.dtype, lost.device)
+    kernel = _TORCH_SPREAD_KERNELS.get(key)
+    if kernel is None:
+        kernel = torch.as_tensor(taps, dtype=lost.dtype, device=lost.device)
+        _TORCH_SPREAD_KERNELS[key] = kernel
     lost = F.conv2d(lost, kernel.view(1, 1, 1, -1), padding=(0, reach))
     lost = F.conv2d(lost, kernel.view(1, 1, -1, 1), padding=(reach, 0))
     return lost.clamp(0., 1.).reshape(shape)
@@ -127,12 +144,13 @@ def fit_limb_darkening(plane, globe, cx, cy, field_angle_rad=0., rings=None):
     plane = np.asarray(plane, dtype=np.float64)
     x, y = detector_xy_grids(*plane.shape)
     sx, sy = field_rotate_sky(*detector_to_sky(x, y, cx, cy), -float(field_angle_rad))
-    _lon, lat, visible, mu, _t = globe_hit(sx, sy, globe, globe.reference_epoch_s)
+    _lon, lat, visible, mu, t_globe = globe_hit(sx, sy, globe, globe.reference_epoch_s)
     use = visible & (mu >= FIT_MU_MIN) & np.isfinite(plane) & (plane > 0)
     if rings is not None:
-        from planetrecon.geometry.saturn import classify_layers
-        info = classify_layers(sx, sy, globe, rings, globe.reference_epoch_s)
-        use &= ~info['on_ring'] & ~info['ring_shadow']
+        from planetrecon.geometry.rings import intersect_ring, ring_shadow_on_globe
+        _r, _az, _t_ring, on_ring, _edge_on = intersect_ring(sx, sy, globe, rings)
+        r_shadow = ring_shadow_on_globe(sx, sy, t_globe, visible, globe, rings)
+        use &= ~on_ring & ~r_shadow
     band = np.floor(np.where(use, lat, 0.) / FIT_LATITUDE_BAND_RAD).astype(np.int64)
     band = band[use]
     lx, ly = np.log(mu[use]), np.log(plane[use])

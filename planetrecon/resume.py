@@ -109,15 +109,15 @@ def load(path,expected,shape,n_frames,bayer,*,geometry=False,bins=0):
             raise ValueError('legacy state checkpoints require CPU execution')
         names=meta.get('arrays',[])
         # Translation stacks no longer keep the demosaic-first comparison sums (older checkpoints may).
-        required={'accum','weight'} | ({'demosaic_accum','demosaic_weight'} if bayer and geometry else set())
+        required={'accum','weight'}
         if geometry:required|={'globe_weight','ring_weight'}
         if bins:required|=set(BIN_ARRAYS)
         elif set(BIN_ARRAYS) & set(names):
             raise ValueError('state checkpoint arrays are incomplete or unknown')
         if not required.issubset(names) or set(names)-set(allowed_arrays)-{FRAME_QUALITY}-set(MOON_ARRAYS):
             raise ValueError('state checkpoint arrays are incomplete or unknown')
-        state={name:(data[name].copy() if name in names else None) for name in allowed_arrays}
-        state[FRAME_QUALITY]=data[FRAME_QUALITY].copy() if FRAME_QUALITY in names else None
+        state={name:(data[name] if name in names else None) for name in allowed_arrays}
+        state[FRAME_QUALITY]=data[FRAME_QUALITY] if FRAME_QUALITY in names else None
         moons=meta.get('moons')
         if moons is not None and not (isinstance(moons,dict) and isinstance(moons.get('moons'),list)):
             raise ValueError('invalid state checkpoint moons')
@@ -126,7 +126,7 @@ def load(path,expected,shape,n_frames,bayer,*,geometry=False,bins=0):
             raise ValueError('state checkpoint moon arrays are incomplete')
         state['moons']=moons
         for name in MOON_ARRAYS:
-            arr=data[name].copy() if name in names else None
+            arr=data[name] if name in names else None
             if arr is not None and (arr.ndim not in (3,4) or arr.shape[0]!=count or arr.dtype!=np.float64
                                     or not np.isfinite(arr).all() or ('weight' in name and (arr<0).any())):
                 raise ValueError(f'invalid state checkpoint array {name}')

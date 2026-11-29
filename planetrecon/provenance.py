@@ -7,10 +7,12 @@ import json
 import math
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterable
+from typing import TYPE_CHECKING, Any, Iterable
 
 from planetrecon import constants as C
-from planetrecon.config import SimConfig
+
+if TYPE_CHECKING:
+    from planetrecon.config import SimConfig
 
 
 MANIFEST_SCHEMA = "planetrecon-evidence-manifest"
@@ -235,18 +237,6 @@ def fingerprint_mismatch(
 def certificate_is_current(stored: dict[str, Any], current: dict[str, Any] | None = None) -> bool:
     current = current_method_fingerprint() if current is None else current
     return fingerprints_compatible(stored, current)
-
-
-def current_fingerprint_for_file(fp: dict[str, Any]) -> dict[str, Any]:
-    """Current implementation evaluated at the file's numerical configuration."""
-    cfg = SimConfig(
-        seed=int(fp['seed']), dr0=float(fp['Dr0']), n_frames=int(fp['N_frames']),
-        n_diam=int(fp['n_diam']), pupil_pad_factor=float(fp['pupil_pad_factor']),
-        exposure_samples_j=int(fp['exposure_samples_J']),
-        padding_detector_px=int(fp['padding_detector_px']),
-        subharmonic_levels=int(fp['subharmonic_levels']), eval_size=int(fp['eval_size']),
-    )
-    return current_method_fingerprint(cfg)
 
 
 def validate_status(status: str) -> str:

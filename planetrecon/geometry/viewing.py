@@ -31,28 +31,27 @@ def capture_epoch_jd(source, cadence_s=None):
     Relative/synthetic ticks and missing dates cannot authorize an ephemeris.
     Restrict automatic lookup to the modern imaging era (1900--2100).
     """
+    from planetrecon.io.ser import SER_TICKS_1900, SER_TICKS_2101, SER_TICKS_PER_DAY
     meta = source.metadata()
     field = meta.extras.get('datetime_utc_ticks')
     if field is None or source.timestamp_scale_s() != 1e-7:
         raise ValueError('SER absolute UTC capture date is unavailable')
-    lo = (datetime(1900, 1, 1) - datetime(1, 1, 1)).days * 864000000000
-    hi = (datetime(2101, 1, 1) - datetime(1, 1, 1)).days * 864000000000
     times = source.timestamps()
     if times is not None and len(times):
         if np.any(times[1:] < times[:-1]):
             raise ValueError('SER timestamps must be nondecreasing')
         first, last = int(times[0]), int(times[-1])
-        if lo <= first <= last < hi:
+        if SER_TICKS_1900 <= first <= last < SER_TICKS_2101:
             ticks = (first + last) // 2
-            return 1721425.5 + ticks / 864000000000
+            return 1721425.5 + ticks / SER_TICKS_PER_DAY
     start = field.value
-    if not isinstance(start, (int, np.integer)) or not lo <= start < hi:
+    if not isinstance(start, (int, np.integer)) or not SER_TICKS_1900 <= start < SER_TICKS_2101:
         raise ValueError('SER absolute UTC capture date is unavailable (supported years 1900–2100)')
     from planetrecon.geometry.pose import source_times_s
     relative, origin = source_times_s(source, cadence_s=cadence_s)
     duration = float(relative[-1]) if len(relative) and origin != 'inferred' else 0.
-    jd = 1721425.5 + int(start) / 864000000000 + duration / 172800
-    if not math.isfinite(jd) or jd >= 1721425.5 + hi / 864000000000:
+    jd = 1721425.5 + int(start) / SER_TICKS_PER_DAY + duration / 172800
+    if not math.isfinite(jd) or jd >= 1721425.5 + SER_TICKS_2101 / SER_TICKS_PER_DAY:
         raise ValueError('SER capture midpoint is outside supported years 1900–2100')
     return jd
 
@@ -125,8 +124,9 @@ def fetch_response(planet, jd):
     return json.loads(data)
 
 
-def viewing_geometry(source, planet, cadence_s=None):
-    jd = capture_epoch_jd(source, cadence_s)
+def viewing_geometry(source, planet, cadence_s=None, *, jd=None):
+    if jd is None:
+        jd = capture_epoch_jd(source, cadence_s)
     path = Path(source.metadata().path)
     cache = path.with_name(path.name + '.planetrecon-viewing.json') if path.is_file() else None
     key = {'schema': SCHEMA, 'planet': planet, 'epoch_jd_utc': jd}
@@ -172,12 +172,12 @@ def resolve_viewing(source, config, *, strict=True, for_preprocessing=False):
         # Preserve existing unknown-date surface workflows; Saturn cannot
         # assume edge-on rings. A dated, identified target must use its view.
         try:
-            capture_epoch_jd(source, config.cadence_s)
+            jd = capture_epoch_jd(source, config.cadence_s)
         except ValueError:
             if config.geometry_mode != 'saturn':
                 return config, None
             raise
-        record = viewing_geometry(source, planet, config.cadence_s)
+        record = viewing_geometry(source, planet, config.cadence_s, jd=jd)
     except (OSError, ValueError, TypeError) as exc:
         message = ('Automatic planetary viewing latitude unavailable: ' + str(exc)
                    + '. Supply the planet-facing latitude override, or retry with valid SER UTC and an internet connection (cached results work offline).')

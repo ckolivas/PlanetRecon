@@ -121,11 +121,8 @@ def run(path, out, capture_id, *, threads=2, sample_frames=128, max_frames=None,
         halves=[stack_source(IndexedSource(source,idx),config) for idx in (indices[::2],indices[1::2])]
         split=split_half_metric(*halves)
         residual=raw_residual(source,result,indices,config)
-        try:
-            import resource
-            rss=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss*(1 if platform.system()=='Darwin' else 1024)
-        except ImportError:
-            rss=None
+        from planetrecon.memory import peak_rss_bytes
+        rss = peak_rss_bytes()
         report={'status':'diagnostic','capture_id':capture_id,'input_sha256':protocol['input_sha256'],
             'source_hash':protocol['source_hash'],'hardware':{'system':platform.system(),'machine':platform.machine(),'processor':platform.processor()},
             'backend':result.backend,'precision':result.precision,'threads':threads,'requested_device':device,

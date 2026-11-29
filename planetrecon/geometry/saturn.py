@@ -182,18 +182,21 @@ class SaturnSceneModel(SceneModel):
             if rings.sun_lon_rad is not None or rings.sun_lat_rad is not None:
                 self.ring_clearance.append((body_direction(sun_direction_obs(globe, rings)), True))
 
-    def ring_motion_weight(self, sx, sy, chord=0.0):
-        """Share of ring motion (0..1) at field-free sky offsets from the centre; numpy or torch.
-
-        ``chord`` (ring_turn_chord) is the frame's in-plane shift per unit ring radius;
-        it lengthens the clearance fade. Scalar, or per pose broadcastable against sx.
-        """
+    def _ring_plane_coords(self, sx, sy):
         rt, (px, py) = self.ring_body, self.ring_plane
         z = px * sx + py * sy
         xb = rt[0, 0] * sx + rt[0, 1] * sy + rt[0, 2] * z
         yb = rt[1, 0] * sx + rt[1, 1] * sy + rt[1, 2] * z
         r2 = xb * xb + yb * yb
-        r = r2 ** 0.5
+        return z, xb, yb, r2, r2 ** 0.5
+
+    def ring_motion_weight(self, sx, sy, chord=0.0, *, _coords=None):
+        """Share of ring motion (0..1) at field-free sky offsets from the centre; numpy or torch.
+
+        ``chord`` (ring_turn_chord) is the frame's in-plane shift per unit ring radius;
+        it lengthens the clearance fade. Scalar, or per pose broadcastable against sx.
+        """
+        _z, xb, yb, r2, r = self._ring_plane_coords(sx, sy) if _coords is None else _coords
         lo, hi = RING_MOTION_EDGE_PX
         weight = (_smoothstep((r - (self.rings.inner_radius_px - hi)) / (hi - lo))
                   * _smoothstep((self.rings.outer_radius_px + hi - r) / (hi - lo)))
@@ -208,32 +211,24 @@ class SaturnSceneModel(SceneModel):
             weight = weight * _smoothstep((clear - lo) / span)
         return weight
 
-    def front_ring_cover(self, sx, sy):
+    def front_ring_cover(self, sx, sy, *, _coords=None):
         """Share (0..1) of ring alignment at field-free sky offsets where the near ring crosses
         the globe (1 on the ring, fading beyond its edges); numpy or torch. Zero for edge-on rings."""
         if self.edge_on:
             return 0.0 * sx
-        rt, (px, py) = self.ring_body, self.ring_plane
-        z = px * sx + py * sy
-        xb = rt[0, 0] * sx + rt[0, 1] * sy + rt[0, 2] * z
-        yb = rt[1, 0] * sx + rt[1, 1] * sy + rt[1, 2] * z
-        r = (xb * xb + yb * yb) ** 0.5
+        z, _xb, _yb, _r2, r = self._ring_plane_coords(sx, sy) if _coords is None else _coords
         beyond = ((self.rings.inner_radius_px - r).clip(0.0, None)
                   + (r - self.rings.outer_radius_px).clip(0.0, None)) * self.ring_foreshortening
         lo, hi = RING_FRONT_EDGE_PX
         # Only the near half lies in front of the disc; the far half is hidden behind it.
         return (1.0 - _smoothstep((beyond - lo) / (hi - lo))) * (z >= 0)
 
-    def front_ring_inside(self, sx, sy):
+    def front_ring_inside(self, sx, sy, *, _coords=None):
         """Share (0..1) of ring light where the near ring crosses the globe: 1 from
         RING_FRONT_INSIDE_PX inside its edges, 0 outside them; numpy or torch. Zero for edge-on rings."""
         if self.edge_on:
             return 0.0 * sx
-        rt, (px, py) = self.ring_body, self.ring_plane
-        z = px * sx + py * sy
-        xb = rt[0, 0] * sx + rt[0, 1] * sy + rt[0, 2] * z
-        yb = rt[1, 0] * sx + rt[1, 1] * sy + rt[1, 2] * z
-        r = (xb * xb + yb * yb) ** 0.5
+        z, _xb, _yb, _r2, r = self._ring_plane_coords(sx, sy) if _coords is None else _coords
         inside, outside = r - self.rings.inner_radius_px, self.rings.outer_radius_px - r
         depth = (inside - (inside - outside).clip(0.0, None)) * self.ring_foreshortening  # The nearer edge.
         return _smoothstep(depth / RING_FRONT_INSIDE_PX) * (z >= 0)
@@ -305,18 +300,22 @@ class SaturnSceneModel(SceneModel):
         """With ``placement`` (and ``gain``) a fifth and sixth array: px each globe sample is kept off
         its spin position by the limb taper and the near ring's alignment, and the part of that the
         ring alignment holds beside the ring (``limb.placement_weight``)."""
-        field_src = src if self.apply_field else replace(src, field_angle_rad=0.0)
-        field_ref = ref if self.apply_field else replace(ref, field_angle_rad=0.0)
-        fx, fy, fv = self.field_model.src_to_ref(x, y, field_src, field_ref)
+        from planetrecon.geometry.limb import limb_blend
+        sx0, sy0 = detector_to_sky(x, y, src.cx, src.cy)
+        if self.apply_field:
+            sx, sy = field_rotate_sky(sx0, sy0, -src.field_angle_rad)
+            frx, fry = field_rotate_sky(sx0, sy0, ref.field_angle_rad - src.field_angle_rad)
+        else:
+            sx, sy = sx0, sy0
+            frx, fry = sx0, sy0
+        fx, fy = sky_to_detector(frx, fry, ref.cx, ref.cy)
+        fv = np.isfinite(fx) & np.isfinite(fy)
         info = self.classify_detector(x, y, src) if self.moon is not None or self.edge_on else None
         valid = fv if info is None else fv & ~info['moon'] & ~info['ring_degenerate']
         if not self.apply_surface or self.globe.surface_rate_rad_s*(src.t_s-ref.t_s) == 0:
             if placement:
                 return fx, fy, valid, np.ones(np.shape(fx)), np.zeros(np.shape(fx)), np.zeros(np.shape(fx))
             return (fx, fy, valid, np.ones(np.shape(fx))) if gain else (fx, fy, valid)
-        sx, sy = detector_to_sky(x, y, src.cx, src.cy)
-        if self.apply_field:
-            sx, sy = field_rotate_sky(sx, sy, -src.field_angle_rad)
         if info is None:
             # Ring and illumination classification is unnecessary for the
             # smooth globe warp. Keep the same ray intersection and visibility.
@@ -330,21 +329,17 @@ class SaturnSceneModel(SceneModel):
         # between independent measurements. Taper only the differential spin
         # displacement at BOTH visible limbs; retain ordinary field alignment
         # wherever surface correspondence is uncertain or newly visible.
-        blend = np.ones_like(fx)
-        for mu in (info['mu'],mu_ref):
-            u = np.clip(np.where(info['on_globe'] & visible, mu, 0.) / LIMB_TAPER_MU, 0., 1.)**2
-            blend *= u*u*(3.-2.*u)
-        # mu is proportional to sqrt(distance from the projected limb).
-        # Squaring it before smoothstep also makes the displacement's first
-        # derivative continuous there, avoiding an edge after sharpening.
+        use = info['on_globe'] & visible
+        blend = limb_blend(info['mu'], mu_ref, use, LIMB_TAPER_MU)
         dx = fx + blend*np.where(blend > 0, gx-fx, 0.)
         dy = fy + blend*np.where(blend > 0, gy-fy, 0.)
+        coords = None if self.edge_on else self._ring_plane_coords(sx, sy)
         # The near ring in front of the globe keeps ring alignment, not the globe's spin.
-        keep = 1. - self.front_ring_cover(sx, sy)
+        keep = 1. - self.front_ring_cover(sx, sy, _coords=coords)
         dx, dy = fx + keep*(dx - fx), fy + keep*(dy - fy)
         if self.ring_motion:
             # Ring points turn about the pole; zero weight on and near the globe.
-            weight = self.ring_motion_weight(sx, sy, self.ring_turn_chord(src.t_s, ref.t_s))
+            weight = self.ring_motion_weight(sx, sy, self.ring_turn_chord(src.t_s, ref.t_s), _coords=coords)
             m = self.ring_turn(src.t_s, ref.t_s)
             rx, ry = m[0, 0]*sx + m[0, 1]*sy, m[1, 0]*sx + m[1, 1]*sy
             if self.apply_field:
@@ -363,23 +358,20 @@ class SaturnSceneModel(SceneModel):
         if not placement:
             return dx, dy, valid, scale
         # Globe light deposited at fx + keep*blend*(g - f) belongs at g.
-        use = info['on_globe'] & visible
-        spin = np.where(use, np.hypot(gx - fx, gy - fy), 0.) * (1. - self.front_ring_inside(sx, sy))
+        spin = np.where(use, np.hypot(gx - fx, gy - fy), 0.) * (1. - self.front_ring_inside(sx, sy, _coords=coords))
         return dx, dy, valid, scale, (1. - keep*blend) * spin, (1. - keep) * blend * spin
 
 
 def fit_saturn_geometry(image: np.ndarray) -> dict:
     """Globe from the inner disc; rings from the outer bright annulus. Ansae do not set the globe radius."""
+    from planetrecon.geometry.fit import as_luma_plane
     base = fit_disc_ellipse(image)
     if not base["ok"]:
         return {**base, "opening_rad": 0.0, "ring_inner": None, "ring_outer": None}
-    img = np.asarray(image, dtype=np.float64)
-    if img.ndim == 3:
-        img = 0.5 * img[..., 1] + 0.25 * img[..., 0] + 0.25 * img[..., 2]
-    finite = img[np.isfinite(img)]
-    sky = float(np.percentile(finite, 10))
-    peak = float(np.percentile(finite, 99))
-    mask = np.isfinite(img) & (img > sky + 0.25 * (peak - sky))
+    img = as_luma_plane(image)
+    finite_mask = np.isfinite(img)
+    sky, peak = (float(v) for v in np.percentile(img[finite_mask], (10, 99)))
+    mask = finite_mask & (img > sky + 0.25 * (peak - sky))
     yy, xx = np.indices(img.shape, dtype=np.float64)
     cx, cy = float(base["cx"]), float(base["cy"])
     rr = np.hypot(xx + 0.5 - cx, yy + 0.5 - cy)

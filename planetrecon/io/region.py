@@ -92,6 +92,9 @@ class RegionSource(FrameSource):
         return self.base.timestamp_scale_s()
 
     def read_raw(self, index: int) -> np.ndarray:
+        read_region = getattr(self.base, 'read_region', None)
+        if read_region is not None:
+            return read_region(index, *self.region)
         return np.ascontiguousarray(self.base.read_raw(index)[self.window])
 
     def close(self) -> None:

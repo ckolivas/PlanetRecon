@@ -33,15 +33,14 @@ def detected_thread_count() -> int:
 
 
 def default_thread_count() -> int:
+    detected = detected_thread_count()
     raw = os.environ.get("PLANETRECON_THREADS")
-    n = detected_thread_count()
     if raw:
         try:
-            n = int(raw)
+            return max(1, min(int(raw), detected))
         except ValueError:
-            n = detected_thread_count()
-    n = max(1, min(int(n), MAX_CPU_THREADS))
-    return min(n, detected_thread_count())
+            pass
+    return detected
 
 
 def apply_thread_limits(n: int | None = None) -> int:
@@ -73,9 +72,11 @@ def merge_thread_env(
     hide_gpu: bool = False,
 ) -> dict[str, str]:
     out = dict(os.environ if env is None else env)
-    out.update(thread_env(n))
     applied = default_thread_count() if n is None else max(1, min(int(n), MAX_CPU_THREADS))
-    out["PLANETRECON_THREADS"] = str(applied)
+    value = str(applied)
+    for key in THREAD_ENV_KEYS:
+        out[key] = value
+    out["PLANETRECON_THREADS"] = value
     if hide_gpu:
         out["CUDA_VISIBLE_DEVICES"] = ""
         out["HIP_VISIBLE_DEVICES"] = ""
