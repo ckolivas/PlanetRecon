@@ -370,8 +370,21 @@ means and population standard deviations (`ddof=0`). Make one simultaneous,
 non-iterative selection:
 
 - Reject quality **below mean − 2σ**. High-quality frames are retained.
-- Reject either apparent dimension **outside mean ± 2σ**.
+- Reject either apparent dimension **outside mean ± 2σ**, with the mean and σ of
+  the frames within 6 robust σ (1.4826 × the median absolute deviation) of the
+  median (all frames when over half measure identically).
 - Keep equality at the boundary and constant/single-frame populations.
+
+The size gate keeps a run of gross outliers from widening the bounds until they
+pass. In 2026-11-24-1050_3 an obstruction sweeps across Saturn over the last
+~9000 frames. Their shrinking silhouettes raised the width σ from 2.2 px to 53 px,
+so 267 frames with a cut ring ansa (312–413 px wide against 424 px) were accepted.
+With the gate all of them are rejected, along with about 5250 marginal-size frames
+the inflated bound had admitted. The other four captures of that night change by
+0–6 frames. A cache screened with the earlier ungated bounds is screened again
+from its stored measurements when it is next loaded, with no frame reread, and
+saved with a new digest. Capture-set caches built on it then become stale and
+are merged again.
 
 With the **Moon (surface fills frame)** preset (docs/rotation-presets.md) there is no
 silhouette: quality covers the whole frame, width and height are the frame's own and no

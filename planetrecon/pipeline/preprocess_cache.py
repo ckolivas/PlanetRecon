@@ -136,6 +136,18 @@ def _source_validation_digest(selection, key):
                                     sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _current_screening(selection):
+    """``selection`` itself when screened with the current size bounds, else rescreened from its measurements."""
+    from planetrecon.pipeline.preprocess import SIZE_BOUNDS, rescreen
+    summary = selection.summary
+    # Only a screening summary has bounds to update (not, e.g., a supplied selection).
+    if summary.get('size_bounds') == SIZE_BOUNDS or 'statistics' not in summary or 'sigma' not in summary:
+        return selection
+    screened = rescreen(selection)
+    screened.digest = selection_digest(screened)
+    return screened
+
+
 def selection_digest(selection):
     h = hashlib.sha256(json.dumps({'identity': selection.identity, 'summary': selection.summary},
                                 sort_keys=True, allow_nan=False).encode())
@@ -383,6 +395,7 @@ def load_cache(source, config, calibration=None, *, path=None, should_cancel=Non
             expected = selection.validation_identity or selection.identity
             if any(expected.get(k) != v for k, v in _unhashed_identity(source, config, calibration).items()):
                 return None, {'status': 'stale', 'reason': 'Capture interpretation or calibration changed; run Preprocess again.'}
+            selection = _current_screening(selection)
             return selection, {**cache_report(selection, path, config, source), 'verified': False}
         if not reused:
             expected = selection.validation_identity or selection.identity
@@ -398,9 +411,14 @@ def load_cache(source, config, calibration=None, *, path=None, should_cancel=Non
             raise ValueError('capture or cache changed during validation; retry')
         if should_cancel and should_cancel():
             raise InterruptedError('preprocessing cache verification cancelled')
-        if upgraded or (key is not None and not persisted):
+        screened = _current_screening(selection)
+        rescreened = screened is not selection
+        selection = screened
+        if upgraded or rescreened or (key is not None and not persisted):
             # One complete legacy check upgrades verification, without changing
             # quality/geometry measurements, their digest, or checkpoint identity.
+            # A cache screened with older size bounds is screened again from its
+            # measurements and saved: a new digest, no frame reread.
             try:
                 save_cache(path, selection, source, config, validation_key=key)
             except OSError:

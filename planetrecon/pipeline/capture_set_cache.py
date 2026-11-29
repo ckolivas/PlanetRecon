@@ -130,8 +130,9 @@ def load_set_cache(source, config, calibration=None, *, path=None, should_cancel
                 return None, {'status': 'stale' if report['status'] != 'invalid' else 'invalid',
                               'reason': f"{entry['name']}: {report['reason']}"}
             if chosen.digest != entry['digest']:
-                return None, {'status': 'stale', 'reason': f"{entry['name']} was preprocessed again since the "
-                              'capture set was; run Preprocess again.'}
+                return None, {'status': 'stale', 'reason': f"{entry['name']}'s preprocessing changed (preprocessed or "
+                              'screened again) since the capture set was preprocessed; run Preprocess again (the '
+                              "captures' own preprocessing is reused)."}
             verified = verified and report.get('verified', True)
         report = cache_report(selection, path, config, source)
         if not verified:

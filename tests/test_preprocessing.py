@@ -53,6 +53,27 @@ def test_exact_simultaneous_two_sigma_rules_and_degenerate_population():
         assert sigma_selection(np.ones((n, 3)), np.ones(n, bool))[0].all()
 
 
+def test_a_run_of_occulted_frames_does_not_widen_the_size_bounds():
+    # 2026-11-24-1050_3: an obstruction sweeps over the planet at the capture's end; the
+    # shrinking silhouettes inflated the population σ until hundreds of cut frames passed.
+    rng = np.random.default_rng(3)
+    clean = np.column_stack((rng.normal(7, 1, 4000), rng.normal(424, 2.2, 4000), rng.normal(174, 1.5, 4000)))
+    cut = np.column_stack((np.full(400, 7.5), np.linspace(413, 10, 400), rng.normal(174, 1.5, 400)))
+    values = np.concatenate((clean, cut))
+    keep, reasons, stats = sigma_selection(values, np.ones(len(values), bool))
+    assert not keep[4000:].any()
+    assert stats['width_px']['n_outside_gate'] >= 390
+    assert stats['width_px']['std'] == pytest.approx(2.2, rel=.1)
+    # A clean population keeps its population 2σ bounds.
+    _, clean_reasons, clean_stats = sigma_selection(clean, np.ones(len(clean), bool))
+    assert clean_stats['width_px']['std'] == pytest.approx(np.std(clean[:, 1]), rel=1e-3)
+    # The clean frames' width decisions nearly match those made without the occulted run.
+    assert (clean_reasons[:, 1] != reasons[:4000, 1]).sum() <= 40
+    # The ungated population σ would have passed most of the run.
+    width = values[:, 1]
+    assert (np.abs(width[4000:] - width.mean()) <= 2 * width.std()).sum() > 100
+
+
 @pytest.mark.parametrize('phase,rings', [(False, False), (True, False), (False, True)])
 def test_silhouette_dimensions_follow_roll_and_do_not_force_a_disc(phase, rings):
     dims = []

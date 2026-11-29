@@ -179,3 +179,30 @@ def test_gui_separate_preprocess_shows_counts_and_keeps_existing_result(tmp_path
         win._shutdown()
         win.window.close()
         app.processEvents()
+
+
+def test_cache_screened_with_older_size_bounds_is_rescreened_without_rereading(tmp_path, monkeypatch):
+    from planetrecon.pipeline import preprocess_cache as module
+    from planetrecon.pipeline.preprocess import SIZE_BOUNDS
+    path = capture(tmp_path)
+    cfg = config()
+    with SERSource(path) as source:
+        selected = preprocess_source(source, cfg)
+        loaded, report = load_cache(source, cfg)
+        assert loaded.digest == selected.digest
+        # The cache as an older version wrote it: no recorded size bounds, every frame accepted.
+        old = replace(selected, accepted=np.ones_like(selected.accepted),
+                      summary={k: v for k, v in selected.summary.items() if k != 'size_bounds'})
+        old.digest = module.selection_digest(old)
+        module.save_cache(default_cache_path(source), old, source, cfg, validation_key=module._validation_key(source, cfg, None))
+    monkeypatch.setattr(module, 'screen_source', lambda *a, **k: pytest.fail('run repeated preprocessing'))
+    with SERSource(path) as source:
+        reads, original = [], source.read_frame_bytes
+        monkeypatch.setattr(source, 'read_frame_bytes', lambda i: (reads.append(i), original(i))[1])
+        loaded, report = load_cache(source, cfg)
+        assert report['status'] == 'ready' and not reads
+        assert loaded.summary['size_bounds'] == SIZE_BOUNDS
+        np.testing.assert_array_equal(loaded.accepted, selected.accepted)
+        assert loaded.digest != old.digest
+        again, _ = load_cache(source, cfg)
+        assert again.digest == loaded.digest and not reads

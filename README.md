@@ -88,7 +88,9 @@ torch 2.6 does not support RTX 5070 / sm_120). Default CPU thread cap is 32.
 
 The separate **Preprocess** action [caches quality, shape and geometry measurements](docs/preprocessing.md):
 a noise-robust Laplacian quality estimate rejects frames below mean − 2σ,
-and apparent width/height reject frames outside mean ± 2σ before stacking.
+and apparent width/height reject frames outside mean ± 2σ (of the frames within
+6 robust σ of the median, so a run of occulted frames cannot widen the bounds)
+before stacking.
 The detected silhouette axes account for tilt, phase and attached rings.
 Recorded SER exposure is read automatically from supported capture-settings
 headers for geometry midpoint calculations. Leave Exposure blank for automatic

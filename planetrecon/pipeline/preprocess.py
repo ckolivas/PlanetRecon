@@ -162,8 +162,22 @@ def _noise_line(smooth, residual, mask):
     return slope, v_in - slope * l_in
 
 
+# Size bounds are the population mean ± 2σ of the frames within SIZE_GATE robust σ
+# (1.4826 MAD) of the median: a run of partly occulted or clipped frames (thousands,
+# at a capture's end) must not widen the bounds until those frames pass. Clean
+# captures keep their bounds: the gate excludes only gross outliers.
+SIZE_GATE = 6.
+SIZE_BOUNDS = 'population 2σ of frames within 6 robust σ (1.4826 MAD) of the median v1'
+_MAD_SCALE = 1.4826
+
+
 def sigma_selection(measurements, valid):
-    """One simultaneous population-2σ decision; equality is retained."""
+    """One simultaneous population-2σ decision; equality is retained.
+
+    Quality is cut once, below the mean − 2σ of all valid frames. Width and height
+    are cut on both sides, with the mean and σ of the frames within SIZE_GATE
+    robust σ of the median (all frames when over half measure identically).
+    """
     measurements = np.asarray(measurements, dtype=np.float64)
     valid = np.asarray(valid, dtype=bool) & np.isfinite(measurements[:, :3]).all(axis=1)
     rejected = np.zeros((len(valid), 3), dtype=bool)
@@ -173,6 +187,15 @@ def sigma_selection(measurements, valid):
         if not len(values):
             stats[name] = None
             continue
+        gate = None
+        if column:
+            median = float(np.median(values))
+            robust = _MAD_SCALE * float(np.median(np.abs(values - median)))
+            if robust > 0:
+                inside = np.abs(values - median) <= SIZE_GATE * robust
+                gate = {'median': median, 'robust_std': robust, 'gate_sigma': SIZE_GATE,
+                        'n_outside_gate': int((~inside).sum())}
+                values = values[inside]
         mean, std = float(values.mean()), float(values.std(ddof=0))
         low, high = mean - 2 * std, mean + 2 * std
         # Identical measurements must survive tiny floating-point roundoff.
@@ -180,9 +203,31 @@ def sigma_selection(measurements, valid):
         rejected[:, column] = valid & (measurements[:, column] < low - tolerance)
         if column:
             rejected[:, column] |= valid & (measurements[:, column] > high + tolerance)
-        stats[name] = {'mean': mean, 'std': std, 'lower': low,
-                       'upper': high if column else None}
+        stats[name] = {'mean': mean, 'std': std, 'lower': low, 'upper': high if column else None}
+        if gate is not None:
+            stats[name].update(gate)
     return valid & ~rejected.any(axis=1), rejected, stats
+
+
+_TARGET_REASONS = ('invalid', 'saturated', 'no_target', 'clipped_target')
+_SCREEN_REASONS = ('low_quality', 'width_outlier', 'height_outlier')
+
+
+def rescreen(selection):
+    """The cached measurements screened again with the current bounds (no frame is reread).
+
+    Validity and target decisions (invalid, saturated, no or clipped target) are kept.
+    """
+    reasons = dict(selection.summary['rejected_indices_by_reason'])
+    valid = np.isfinite(selection.measurements[:, :3]).all(axis=1)
+    for name in _TARGET_REASONS:
+        valid[np.asarray(reasons.get(name, []), dtype=int)] = False
+    accepted, cuts, stats = sigma_selection(selection.measurements, valid)
+    reasons.update({name: np.flatnonzero(cuts[:, i]).tolist() for i, name in enumerate(_SCREEN_REASONS)})
+    summary = {**selection.summary, 'statistics': stats, 'rejected_indices_by_reason': reasons,
+               'size_bounds': SIZE_BOUNDS, 'n_accepted': int(accepted.sum()),
+               'n_rejected': int(selection.summary['n_measured'] - accepted.sum())}
+    return replace(selection, accepted=accepted, summary=summary)
 
 
 @dataclass
@@ -373,7 +418,7 @@ def screen_source(source, config, calibration=None, *, should_cancel=None, on_pr
         'noise_filter': '2x2 area bin then Gaussian sigma=1 binned pixel',
         'size_method': ('surface fills the frame: whole-frame quality, no silhouette' if config.surface_target
                         else '15% contrast largest silhouette; principal-axis projected extents'),
-        'sigma': 2.0, 'std_ddof': 0, 'statistics': stats,
+        'sigma': 2.0, 'std_ddof': 0, 'size_bounds': SIZE_BOUNDS, 'statistics': stats,
         'n_measured': processed, 'n_total': n, 'n_accepted': int(accepted.sum()),
         'n_rejected': int(processed - accepted.sum()), 'complete': not stopped,
         'rejected_indices_by_reason': reasons,
