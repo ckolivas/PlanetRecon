@@ -21,17 +21,25 @@ BLOCK = 128
 
 
 @triton.jit
-def _pull(image_ptr, field_ptr, out_ptr, total, P, W, H,
+def _pull(image_ptr, field_ptr, out_ptr, P, W, H,
           L00: tl.constexpr, L01: tl.constexpr, L10: tl.constexpr, L11: tl.constexpr,
-          BAYER: tl.constexpr, C: tl.constexpr, D: tl.constexpr, DP: tl.constexpr, BLOCK: tl.constexpr):
-    i = (tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
-    inside = i < total
-    b = i // P
-    p = i % P
-    y = (p // W).to(tl.float64)
-    x = (p % W).to(tl.float64)
-    sx = tl.load(field_ptr + b * 2 * P + p, inside, other=0.)
-    sy = tl.load(field_ptr + b * 2 * P + P + p, inside, other=0.)
+          BAYER: tl.constexpr, SCALAR_FIELD: tl.constexpr, C: tl.constexpr, D: tl.constexpr, DP: tl.constexpr,
+          BLOCK: tl.constexpr):
+    p = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    inside = p < P
+    b = tl.program_id(1).to(tl.int64)
+    p64 = p.to(tl.int64)
+    i = b * P + p64
+    y_i = p // W
+    x_i = p - y_i * W
+    y = y_i.to(tl.float64)
+    x = x_i.to(tl.float64)
+    if SCALAR_FIELD:
+        sx = tl.load(field_ptr + b * 2)
+        sy = tl.load(field_ptr + b * 2 + 1)
+    else:
+        sx = tl.load(field_ptr + b * 2 * P + p64, inside, other=0.)
+        sy = tl.load(field_ptr + b * 2 * P + P + p64, inside, other=0.)
     yf = y + sy
     xf = x + sx
     fy0 = tl.floor(yf)
@@ -54,15 +62,15 @@ def _pull(image_ptr, field_ptr, out_ptr, total, P, W, H,
             xc = tl.minimum(tl.maximum(xx, 0), W - 1)
             site = b * P + yc * W + xc
             if BAYER:
-                value = tl.load(image_ptr + site, inside, other=0).to(tl.float64)
-                parity = (yc % 2) * 2 + (xc % 2)
+                value = tl.load(image_ptr + site, inside & keep, other=0).to(tl.float64)
+                parity = (yc & 1) * 2 + (xc & 1)
                 colour = tl.where(parity == 0, L00, tl.where(parity == 1, L01, tl.where(parity == 2, L10, L11)))
                 signal = tl.where(cols[None, :] == colour[:, None], (value * weight)[:, None], 0.)
                 sites = tl.where(cols[None, :] == colour[:, None] + 3, weight[:, None], 0.)
                 acc += signal + sites
             else:
                 value = tl.load(image_ptr + site[:, None] * C + cols[None, :],
-                                inside[:, None] & (cols[None, :] < C), other=0).to(tl.float64)
+                                (inside & keep)[:, None] & (cols[None, :] < C), other=0).to(tl.float64)
                 acc += tl.where(cols[None, :] < C, value * weight[:, None],
                                 tl.where(cols[None, :] < D, weight[:, None], 0.))
     tl.store(out_ptr + i[:, None] * D + cols[None, :], acc, inside[:, None] & (cols[None, :] < D))
@@ -70,20 +78,24 @@ def _pull(image_ptr, field_ptr, out_ptr, total, P, W, H,
 
 def pull(images, fields, labels=None):
     """Contributions (B, h, w, 2C) float64 of frames (B, h, w[, C]) of any numeric dtype pulled by fields
-    (B, 2, h, w) (x, y). ``labels`` gives a Bayer frame's colour index (0 R, 1 G, 2 B) at its
-    (row % 2, column % 2) sites.
+    (B, 2, h, w) or scalar (B, 2) (x, y). ``labels`` gives a Bayer frame's colour index (0 R, 1 G, 2 B)
+    at its (row % 2, column % 2) sites.
     """
     images = images.contiguous()
-    fields = fields.to(torch.float64).contiguous()
+    scalar_field = fields.ndim == 2 or (fields.ndim == 4 and fields.stride(2) == 0 and fields.stride(3) == 0)
+    if scalar_field:
+        fields = (fields if fields.ndim == 2 else fields[:, :, 0, 0]).to(torch.float64).contiguous()
+    else:
+        fields = fields.to(torch.float64).contiguous()
     B, h, w = images.shape[:3]
     C = 3 if labels is not None else (images.shape[3] if images.ndim == 4 else 1)
     D = 2 * C
     out = torch.empty((B, h, w, D), dtype=torch.float64, device=images.device)
-    total = B * h * w
+    P = h * w
     (l00, l01), (l10, l11) = labels if labels is not None else ((0, 0), (0, 0))
-    _pull[(triton.cdiv(total, BLOCK),)](images, fields, out, total, h * w, w, h, l00, l01, l10, l11,
-                                        BAYER=labels is not None, C=C, D=D, DP=triton.next_power_of_2(D),
-                                        BLOCK=BLOCK)
+    _pull[(triton.cdiv(P, BLOCK), B)](images, fields, out, P, w, h, l00, l01, l10, l11,
+                                      BAYER=labels is not None, SCALAR_FIELD=scalar_field,
+                                      C=C, D=D, DP=triton.next_power_of_2(D), BLOCK=BLOCK)
     return out
 
 
@@ -93,10 +105,11 @@ def _accumulate(x_ptr, sums_ptr, wy_ptr, wx_ptr, scale_ptr, rest_ptr,
                 slot_first_ptr, slot_ptr, P, W, K,
                 D: tl.constexpr, DP: tl.constexpr, BLOCK: tl.constexpr):
     j = tl.program_id(0)
-    p = (tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)).to(tl.int64)
-    inside = p < P
-    y = p // W
-    x = p % W
+    p32 = tl.program_id(1) * BLOCK + tl.arange(0, BLOCK)
+    inside = p32 < P
+    y = (p32 // W).to(tl.int64)
+    x = (p32 - (p32 // W) * W).to(tl.int64)
+    p = p32.to(tl.int64)
     cols = tl.arange(0, DP)
     mask = inside[:, None] & (cols[None, :] < D)
     scale = tl.load(scale_ptr + p, inside, other=0.)
@@ -105,12 +118,13 @@ def _accumulate(x_ptr, sums_ptr, wy_ptr, wx_ptr, scale_ptr, rest_ptr,
     for q in range(tl.load(slot_first_ptr + j), tl.load(slot_first_ptr + j + 1)):
         first = tl.load(pair_first_ptr + q)
         last = tl.load(pair_first_ptr + q + 1)
-        k = tl.load(points_ptr + first)
-        footprint = tl.load(wy_ptr + y * K + k, inside, other=0.) * tl.load(wx_ptr + k * W + x, inside, other=0.)
-        footprint = tl.where(first < last, footprint, 0.)
-        for t in range(first + 1, last):
-            k = tl.load(points_ptr + t)
-            footprint += tl.load(wy_ptr + y * K + k, inside, other=0.) * tl.load(wx_ptr + k * W + x, inside, other=0.)
+        footprint = tl.zeros((BLOCK,), dtype=wy_ptr.dtype.element_ty)
+        if first < last:
+            k = tl.load(points_ptr + first)
+            footprint = tl.load(wy_ptr + y * K + k, inside, other=0.) * tl.load(wx_ptr + k * W + x, inside, other=0.)
+            for t in range(first + 1, last):
+                k = tl.load(points_ptr + t)
+                footprint += tl.load(wy_ptr + y * K + k, inside, other=0.) * tl.load(wx_ptr + k * W + x, inside, other=0.)
         weight = (footprint.to(tl.float64) * scale + tl.load(pair_rest_ptr + q) * rest) * tl.load(pair_score_ptr + q)
         f = tl.load(pair_frame_ptr + q).to(tl.int64)
         value = tl.load(x_ptr + (f * P + p)[:, None] * D + cols[None, :], mask, other=0.)
@@ -222,20 +236,26 @@ def luminance(images, labels):
 @triton.jit
 def _stencil(image_ptr, filtered_ptr, peak_ptr, out_ptr, P, W, H, blocks, reference_stride, BLOCK: tl.constexpr):
     b = tl.program_id(0)
+    b64 = b.to(tl.int64)
     block = tl.program_id(1)
     p = block * BLOCK + tl.arange(0, BLOCK)
     inside = p < P
     y = p // W
     x = p - y * W
-    reference = tl.load(filtered_ptr + b.to(tl.int64) * reference_stride + p, inside, other=0.)
+    reference = tl.load(filtered_ptr + b64 * reference_stride + p, inside, other=0.)
     py = tl.load(peak_ptr + 2 * b)
     px = tl.load(peak_ptr + 2 * b + 1)
+    base = image_ptr + b64 * P
+    out_base = out_ptr + (b * blocks + block) * 9
+    y_py = y + py + 2 * H
+    x_px = x + px + 2 * W
     for dy in tl.static_range(-1, 2):
+        yy_w = ((y_py + dy) % H) * W
+        row_out = out_base + (dy + 1) * 3
         for dx in tl.static_range(-1, 2):
-            yy = (y + py + dy + 2 * H) % H
-            xx = (x + px + dx + 2 * W) % W
-            value = tl.load(image_ptr + b.to(tl.int64) * P + yy * W + xx, inside, other=0.)
-            tl.store(out_ptr + (b * blocks + block) * 9 + (dy + 1) * 3 + (dx + 1), tl.sum(value * reference))
+            xx = (x_px + dx) % W
+            value = tl.load(base + yy_w + xx, inside, other=0.)
+            tl.store(row_out + (dx + 1), tl.sum(value * reference))
 
 
 def stencil(images, filtered, peaks):

@@ -33,19 +33,22 @@ def sample(image, y, x, *, nearest=False):
 
 
 def sample_batch(images, y, x):
-    """``sample`` of each of images (B, h, w) at its own coordinates y, x (broadcasting to (B, ...))."""
-    B, h, w = images.shape
+    """``sample`` of each of images (B, [C...,] h, w) at its own coordinates y, x (broadcasting to (B, ...))."""
+    B, *channels, h, w = images.shape
     shape = torch.broadcast_shapes(y.shape, x.shape)
     iy, ix = torch.floor(y).long(), torch.floor(x).long()
     fy, fx = y-iy, x-ix
-    flat = images.reshape(B, -1)
-    result = torch.zeros(shape, dtype=images.dtype, device=images.device)
+    c_prod = int(np.prod(channels)) if channels else 1
+    flat = images.reshape(B, c_prod, h * w)
+    out_shape = (B, *channels, *shape[1:])
+    w_shape = (B, *(1,) * len(channels), *shape[1:])
+    result = torch.zeros(out_shape, dtype=images.dtype, device=images.device)
     for dy, wy in ((0, 1-fy), (1, fy)):
         for dx, wx in ((0, 1-fx), (1, fx)):
             sy, sx = iy+dy, ix+dx
-            weight = wy*wx*((sy >= 0) & (sy < h) & (sx >= 0) & (sx < w))
-            index = (sy.clamp(0, h-1)*w + sx.clamp(0, w-1)).expand(shape).reshape(B, -1)
-            result += torch.gather(flat, 1, index).reshape(shape)*weight
+            weight = (wy*wx*((sy >= 0) & (sy < h) & (sx >= 0) & (sx < w))).reshape(w_shape)
+            index = (sy.clamp(0, h-1)*w + sx.clamp(0, w-1)).expand(shape).reshape(B, 1, -1).expand(B, c_prod, -1)
+            result += torch.gather(flat, 2, index).reshape(out_shape)*weight
     return result
 
 
@@ -103,12 +106,35 @@ def local_quality_batch(planes, centres, sigma):
     c = centres if torch.is_tensor(centres) else torch.as_tensor(np.asarray(centres, dtype=np.float64), device=device)
     ys = torch.arange(h, device=device, dtype=torch.float64)
     xs = torch.arange(w, device=device, dtype=torch.float64)
-    wy = torch.exp(-.5 * ((ys - c[..., 0:1]) / sigma) ** 2).to(dtype)
-    wx = torch.exp(-.5 * ((xs - c[..., 1:2]) / sigma) ** 2).to(dtype)
+    wy64 = torch.exp(-.5 * ((ys - c[..., 0:1]) / sigma) ** 2)
+    wx64 = torch.exp(-.5 * ((xs - c[..., 1:2]) / sigma) ** 2)
+    norm = wy64.sum(-1) * wx64.sum(-1)
+    wy = wy64.to(dtype)
+    wx = wx64.to(dtype)
     energy = ((wy @ (lap * lap)) * wx).double().sum(-1)
     level = ((wy @ smooth) * wx).double().sum(-1)
-    norm = wy.double().sum(-1) * wx.double().sum(-1)
     return ((energy / norm) / ((level / norm) ** 2).clamp_min(1e-30)).cpu().numpy()
+
+
+def _hann_window_sums(flat, hann):
+    """Separable 2D Hann sums of ``flat`` and ``flat * flat`` in two conv2d passes."""
+    both = torch.cat((flat, flat * flat), 0)
+    rows = F.conv2d(both[:, None], hann.view(1, 1, 1, -1))
+    sums = F.conv2d(rows, hann.view(1, 1, -1, 1))[:, 0]
+    return sums.chunk(2, dim=0)
+
+
+def _solve_coarse_field(H_t, Hd, lam, wyT, wx, shape):
+    """Solve per-frame coarse 2x2 regularized systems via BLAS matmuls and upsample to ``shape``."""
+    A = (wyT @ (H_t.permute(0, 2, 3, 1)[..., None] * wx)).permute(0, 3, 4, 1, 2)
+    b = (wyT @ (Hd.permute(0, 2, 1)[..., None] * wx)).permute(0, 2, 3, 1)
+    A[..., 0, 0] += lam
+    A[..., 1, 1] += lam
+    det = A[..., 0, 0] * A[..., 1, 1] - A[..., 0, 1] * A[..., 1, 0]
+    u = torch.stack([(A[..., 1, 1] * b[..., 0] - A[..., 0, 1] * b[..., 1]) / det,
+                     (A[..., 0, 0] * b[..., 1] - A[..., 1, 0] * b[..., 0]) / det], 1)
+    # Coarse samples include both detector edges, so align_corners maps exactly.
+    return F.interpolate(u, size=shape, mode='bilinear', align_corners=True)
 
 
 class TorchAlignmentPoints:
@@ -134,8 +160,23 @@ class TorchAlignmentPoints:
         self.rows = (iy[:, None] + ar[None, :])[:, :, None]
         self.cols = (ix[:, None] + ar[None, :])[:, None, :]
         self.hann = tensor(np.hanning(self.size))
+        self._window_sum = self.window.sum()
+        self._wyT = self.wy.T.contiguous()
+        self._ncc_cache = {}
         self.matcher = matcher
         self.stage = PinnedStage(device)
+
+    def _ncc_constants(self, dtype):
+        cached = self._ncc_cache.get(dtype)
+        if cached is None:
+            cached = (
+                self.weighted.to(dtype)[:, None].contiguous(),
+                self.hann.to(dtype),
+                self.norm.to(dtype),
+                self._window_sum.to(dtype),
+            )
+            self._ncc_cache[dtype] = cached
+        return cached
 
     def _ncc(self, tiles):
         """Normalised correlations of (..., n, span, span) tiles, in their precision.
@@ -144,19 +185,15 @@ class TorchAlignmentPoints:
         """
         n, dtype = len(self.centres), tiles.dtype
         lead, span = tiles.shape[:-3], tiles.shape[-1]
-        flat = tiles.reshape(-1, span, span)
-        groups = len(flat)
-        weighted = self.weighted.to(dtype).repeat(groups // n, 1, 1)
-        num = F.conv2d(flat[None], weighted[:, None], groups=groups)[0]
-        hann = self.hann.to(dtype)
-
-        def window_sum(image):
-            rows = F.conv2d(image[:, None], hann.view(1, 1, 1, -1))
-            return F.conv2d(rows, hann.view(1, 1, -1, 1))[:, 0]
-        s1, s2 = window_sum(flat), window_sum(flat * flat)
-        var = (s2 - s1 * s1 / self.window.sum().to(dtype)).clamp_min(1e-12)
-        norm = self.norm.to(dtype).repeat(groups // n)
-        return (num / (var.sqrt() * norm[:, None, None])).reshape(*lead, n, *num.shape[-2:])
+        weighted_k, hann, norm, wsum = self._ncc_constants(dtype)
+        batched = tiles.reshape(-1, n, span, span)
+        num = F.conv2d(batched, weighted_k, groups=n)
+        flat = batched.reshape(-1, span, span)
+        s1, s2 = _hann_window_sums(flat, hann)
+        s1 = s1.reshape(num.shape)
+        s2 = s2.reshape(num.shape)
+        var = (s2 - s1 * s1 / wsum).clamp_min(1e-12)
+        return (num / (var.sqrt() * norm[None, :, None, None])).reshape(*lead, n, *num.shape[-2:])
 
     def correlations(self, frames, shifts):
         """Device NCC surfaces (B, n, 2R+1, 2R+1) of frames (B, h, w) with global shifts (B, 2),
@@ -199,8 +236,8 @@ class TorchAlignmentPoints:
         """Fields (B, 2, h, w) from host NCC surfaces (B, n, 2R+1, 2R+1) (None without points)."""
         shifts = np.asarray(shifts, dtype=np.float64).reshape(-1, 2)
         B = len(shifts)
-        g = torch.as_tensor(shifts, device=self.device)[:, :, None, None]
         if not len(self.centres):
+            g = self.stage.upload('solve', shifts)[:, :, None, None]
             return g.expand(B, 2, *self.shape).clone()
         offset, H, ok = self.fits(ncc)
         self.matcher.accepted.extend(float(v) for v in ok.mean(axis=1))
@@ -209,24 +246,18 @@ class TorchAlignmentPoints:
             H = ap_align.trusted(H.reshape(B * n, 2, 2), np.tile(self.matcher.trust, (B, 1, 1))).reshape(B, n, 2, 2)
         trace = H[..., 0, 0] + H[..., 1, 1]
         lam = ap_align.PRIOR * np.array([float(np.median(t[k])) if k.any() else 1. for t, k in zip(trace, ok)])
-        # One non-blocking upload of the solve's inputs.
+        # One non-blocking upload of the solve's inputs (including global shifts).
         packed = self.stage.upload('solve', np.concatenate(
-            [H.reshape(-1), offset.reshape(-1), lam]).astype(np.float64))
-        H_t = packed[:H.size].view(H.shape)
-        d = packed[H.size:H.size + offset.size].view(offset.shape)
-        lam = packed[H.size + offset.size:][:, None, None]
+            [H.reshape(-1), offset.reshape(-1), lam, shifts.reshape(-1)]).astype(np.float64))
+        i1 = H.size
+        i2 = i1 + offset.size
+        i3 = i2 + len(lam)
+        H_t = packed[:i1].view(H.shape)
+        d = packed[i1:i2].view(offset.shape)
+        lam_t = packed[i2:i3][:, None, None]
+        g = packed[i3:].view(B, 2, 1, 1)
         Hd = torch.einsum('bnij,bnj->bni', H_t, d)
-        # Coarse-grid sums over points as matrix products: (gy, n) @ (n, gx) for every frame and entry.
-        wyT = self.wy.T
-        A = (wyT @ (H_t.permute(0, 2, 3, 1)[..., None] * self.wx)).permute(0, 3, 4, 1, 2)
-        b = (wyT @ (Hd.permute(0, 2, 1)[..., None] * self.wx)).permute(0, 2, 3, 1)
-        A[..., 0, 0] += lam
-        A[..., 1, 1] += lam
-        det = A[..., 0, 0] * A[..., 1, 1] - A[..., 0, 1] * A[..., 1, 0]
-        u = torch.stack([(A[..., 1, 1] * b[..., 0] - A[..., 0, 1] * b[..., 1]) / det,
-                         (A[..., 0, 0] * b[..., 1] - A[..., 1, 0] * b[..., 0]) / det], 1)
-        # Coarse samples include both detector edges, so align_corners maps exactly.
-        return F.interpolate(u, size=self.shape, mode='bilinear', align_corners=True) + g
+        return _solve_coarse_field(H_t, Hd, lam_t, self._wyT, self.wx, self.shape) + g
 
     def displacement(self, frame, global_shift):
         return self.displacements(torch.as_tensor(frame, device=self.device)[None], [global_shift])[0]
@@ -460,9 +491,10 @@ class PointGrid:
         self.centres = np.stack(np.meshgrid(ys, xs, indexing='ij'), -1).reshape(-1, 2)
         self.window = torch.as_tensor(np.outer(np.hanning(size), np.hanning(size)), device=device,
                                       dtype=torch.float64)
-        ar = torch.arange(size, device=device)
-        self.rows = torch.as_tensor(ys - half, device=device)[:, None] + ar
-        self.cols = torch.as_tensor(xs - half, device=device)[:, None] + ar
+        self._hann = torch.as_tensor(np.hanning(size), device=device, dtype=torch.float64)
+        self._hann_cache = {torch.float64: self._hann}
+        self._y0 = torch.as_tensor(ys - margin, device=device)[:, None]
+        self._x0 = torch.as_tensor(xs - margin, device=device)[None, :]
         self.ys, self.xs, self.margin = ys, xs, margin
         span = size + 2 * search
         ar = torch.arange(span, device=device)
@@ -474,6 +506,7 @@ class PointGrid:
         sigma = .6 * spacing
         self.wy = torch.as_tensor(ap_align._gaussians(gy, self.centres[:, 0].astype(float), sigma), device=device)
         self.wx = torch.as_tensor(ap_align._gaussians(gx, self.centres[:, 1].astype(float), sigma), device=device)
+        self._wyT = self.wy.T.contiguous()
 
     def set_trust(self, trust):
         """Apply a calibrated ``AlignmentPoints.trust_map`` to every frame's points (None clears it)."""
@@ -499,8 +532,7 @@ class PointGrid:
             # The whole search footprint must be observed (e.g. a predicted reference).
             invalid = F.pad((~valid).long().cumsum(-2).cumsum(-1), (1, 0, 1, 0))
             span = self.size + 2 * self.search
-            y0 = torch.as_tensor(self.ys - self.margin, device=self.device)[:, None]
-            x0 = torch.as_tensor(self.xs - self.margin, device=self.device)[None, :]
+            y0, x0 = self._y0, self._x0
             count = (invalid[:, y0 + span, x0 + span] - invalid[:, y0, x0 + span]
                      - invalid[:, y0 + span, x0] + invalid[:, y0, x0])
             keep &= count == 0
@@ -540,7 +572,7 @@ class PointGrid:
             yy = torch.arange(h, device=self.device, dtype=torch.float64)[:, None]
             xx = torch.arange(w, device=self.device, dtype=torch.float64)[None, :]
             s = torch.as_tensor(np.asarray(shifts, dtype=np.float64), device=self.device)
-            proxies = sample(proxies, yy + s[:, 1, None, None], xx + s[:, 0, None, None])
+            proxies = sample_batch(proxies, yy[None] + s[:, 1, None, None], xx[None] + s[:, 0, None, None])
         H = torch.zeros((n, len(self.centres), 2, 2), device=self.device, dtype=torch.float64)
         Hd = torch.zeros((n, len(self.centres), 2), device=self.device, dtype=torch.float64)
         lam = np.full(n, ap_align.PRIOR)
@@ -568,16 +600,8 @@ class PointGrid:
             H[frame_index, point_index] = information
             Hd[frame_index, point_index] = torch.einsum(
                 'nij,nj->ni', information, torch.as_tensor(offset, device=self.device))
-        A = torch.einsum('ky,kx,bkij->byxij', self.wy, self.wx, H)
-        b = torch.einsum('ky,kx,bki->byxi', self.wy, self.wx, Hd)
-        lam = torch.as_tensor(lam, device=self.device)[:, None, None]
-        A[..., 0, 0] += lam
-        A[..., 1, 1] += lam
-        det = A[..., 0, 0] * A[..., 1, 1] - A[..., 0, 1] * A[..., 1, 0]
-        u = torch.stack([(A[..., 1, 1] * b[..., 0] - A[..., 0, 1] * b[..., 1]) / det,
-                         (A[..., 0, 0] * b[..., 1] - A[..., 1, 0] * b[..., 0]) / det], 1)
-        # Coarse samples include both detector edges, so align_corners maps exactly.
-        field = F.interpolate(u, size=self.shape, mode='bilinear', align_corners=True)
+        lam_t = torch.as_tensor(lam, device=self.device)[:, None, None]
+        field = _solve_coarse_field(H, Hd, lam_t, self._wyT, self.wx, self.shape)
         if shifts is not None:
             field = field + torch.as_tensor(np.asarray(shifts, dtype=np.float64), device=self.device)[:, :, None, None]
         return field, acceptance
@@ -590,12 +614,12 @@ class PointGrid:
         """
         m = len(tiles)
         num = F.conv2d(tiles[None], weighted[:, None], groups=m)[0]
-        hann = torch.as_tensor(np.hanning(self.size), device=self.device, dtype=tiles.dtype)
-
-        def window_sum(image):
-            rows = F.conv2d(image[:, None], hann.view(1, 1, 1, -1))
-            return F.conv2d(rows, hann.view(1, 1, -1, 1))[:, 0]
-        return num, window_sum(tiles), window_sum(tiles * tiles)
+        hann = self._hann_cache.get(tiles.dtype)
+        if hann is None:
+            hann = self._hann.to(tiles.dtype)
+            self._hann_cache[tiles.dtype] = hann
+        s1, s2 = _hann_window_sums(tiles, hann)
+        return num, s1, s2
 
     def fixed(self, matcher, dtype=torch.float64):
         """Grid indices and device templates of a fixed-reference ``AlignmentPoints``."""
@@ -631,20 +655,9 @@ def predicted_local_coordinates_batch(template_with_support, frames, poses, refe
 
 
 def sample_frames(images, field):
-    """``sample`` pull of each image (B, h, w) through its own (B, 2, h, w) field."""
-    n, h, w = images.shape
+    """``sample`` pull of each image (B, [C...,] h, w) through its own (B, 2, h, w) field."""
+    h, w = images.shape[-2:]
     yy = torch.arange(h, device=images.device, dtype=images.dtype)[:, None]
     xx = torch.arange(w, device=images.device, dtype=images.dtype)[None, :]
     field = field.to(images.dtype)
-    y, x = yy + field[:, 1], xx + field[:, 0]
-    iy, ix = torch.floor(y).long(), torch.floor(x).long()
-    fy, fx = y - iy, x - ix
-    flat = images.reshape(n, -1)
-    result = torch.zeros_like(images)
-    for dy, wy in ((0, 1 - fy), (1, fy)):
-        for dx, wx in ((0, 1 - fx), (1, fx)):
-            sy, sx = iy + dy, ix + dx
-            weight = wy * wx * ((sy >= 0) & (sy < h) & (sx >= 0) & (sx < w))
-            index = (sy.clamp(0, h - 1) * w + sx.clamp(0, w - 1)).reshape(n, -1)
-            result += flat.gather(1, index).reshape(n, h, w) * weight
-    return result
+    return sample_batch(images, yy + field[:, 1], xx + field[:, 0])

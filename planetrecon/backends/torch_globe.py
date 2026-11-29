@@ -11,7 +11,7 @@ so several frames share each kernel launch.
 import numpy as np
 import torch
 
-from planetrecon.detector import cfa_labels
+from planetrecon.detector import cfa_labels, is_bayer
 from planetrecon.geometry.globe import body_to_obs_matrix
 from planetrecon.geometry.pose import FramePose
 
@@ -190,22 +190,50 @@ class TorchGlobeWarp:
     def fused_map(self, P, x, y, limb_taper, gain=False, placement=False):
         """The rotating-globe branch of ``map`` as one fused kernel; per-pose scalars in one table."""
         from planetrecon.backends import triton_warp as K
+        from planetrecon.geometry.limb import LD_MU_FLOOR
         g, field = self.model.globe, self.model.apply_field
         params = np.zeros((len(P), K.PARAMETERS))
+        same_ref = all(r is P.refs[0] for r in P.refs)
+        if same_ref:
+            r0 = P.refs[0]
+            r0_cos, r0_sin = np.cos(r0.field_angle_rad), np.sin(r0.field_angle_rad)
+            rr0 = body_to_obs_matrix(g.pole_pa_rad, g.sub_obs_lat_rad, g.sub_obs_lon(r0.t_s)).reshape(-1)
+        ia = 1.0 / (g.equatorial_radius_px ** 2)
+        ic = 1.0 / (g.polar_radius_px ** 2)
         for row, (s, r) in zip(params, zip(P.srcs, P.refs)):
             row[K.SRC_CX], row[K.SRC_CY] = s.cx, s.cy
             row[K.SRC_COS], row[K.SRC_SIN] = np.cos(-s.field_angle_rad), np.sin(-s.field_angle_rad)
-            row[K.REF_CX], row[K.REF_CY] = r.cx, r.cy
-            row[K.REF_COS], row[K.REF_SIN] = np.cos(r.field_angle_rad), np.sin(r.field_angle_rad)
+            if same_ref:
+                row[K.REF_CX], row[K.REF_CY] = r0.cx, r0.cy
+                row[K.REF_COS], row[K.REF_SIN] = r0_cos, r0_sin
+                row[K.RR:K.RR+9] = rr0
+            else:
+                row[K.REF_CX], row[K.REF_CY] = r.cx, r.cy
+                row[K.REF_COS], row[K.REF_SIN] = np.cos(r.field_angle_rad), np.sin(r.field_angle_rad)
+                row[K.RR:K.RR+9] = body_to_obs_matrix(g.pole_pa_rad, g.sub_obs_lat_rad, g.sub_obs_lon(r.t_s)).reshape(-1)
             rs = body_to_obs_matrix(g.pole_pa_rad, g.sub_obs_lat_rad, g.sub_obs_lon(s.t_s))
-            aa = (rs[2,0]**2+rs[2,1]**2)/g.equatorial_radius_px**2+rs[2,2]**2/g.polar_radius_px**2
-            row[K.AA4], row[K.DENOM] = 4*aa, max(2*aa, 1e-30)
+            aa = (rs[2, 0] ** 2 + rs[2, 1] ** 2) * ia + (rs[2, 2] ** 2) * ic
+            row[K.AA4], row[K.DENOM] = 4 * aa, max(2 * aa, 1e-30)
             row[K.RS:K.RS+9] = rs.reshape(-1)
-            row[K.RR:K.RR+9] = body_to_obs_matrix(g.pole_pa_rad, g.sub_obs_lat_rad, g.sub_obs_lon(r.t_s)).reshape(-1)
+        ld_power = self.ld_power if gain else None
+        ckey = (limb_taper, ld_power)
+        cache = getattr(self, '_globe_constants_cache', None)
+        if cache is None:
+            cache = self._globe_constants_cache = {}
+        constants = cache.get(ckey)
+        if constants is None:
+            a, c = g.equatorial_radius_px, g.polar_radius_px
+            constants = torch.tensor(
+                [1 / (a * a), 1 / (c * c), a * a, c * c,
+                 1. if limb_taper is None else float(limb_taper),
+                 0. if ld_power is None else float(ld_power), LD_MU_FLOOR],
+                device=self.device, dtype=torch.float64,
+            )
+            cache[ckey] = constants
         out = K.globe_map(torch.as_tensor(params, device=self.device), (self.h, self.w), g, x=x, y=y,
                           dtype=getattr(self, '_map_precision', None), source_globe=getattr(self, '_source_globe', False),
-                          field=field, limb_taper=limb_taper, ld_power=self.ld_power if gain else None,
-                          placement=placement)
+                          field=field, limb_taper=limb_taper, ld_power=ld_power,
+                          placement=placement, constants=constants)
         return tuple(o[0] for o in out) if P.single else out
 
     def corners(self, x, y, valid):
@@ -241,8 +269,9 @@ class TorchGlobeWarp:
                 return out
             scale = gain[0].reshape(*lead, *out.shape[len(lead):-1], 1).to(out.dtype)
             if gain_channels is None:
-                return out / scale
-            return torch.cat((out[..., :gain_channels] / scale, out[..., gain_channels:]), -1)
+                return out.div_(scale)
+            out[..., :gain_channels].div_(scale)
+            return out
         if self.fused is not None:
             out = brightness(self.fused.pull(image, x, y, valid, per_pose))
             return out.reshape(*lead, *(image.shape[len(lead):] if per_pose else image.shape))
@@ -299,8 +328,8 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
         self.demosaic_weight = None if demosaic_weight is None else self.tensor(demosaic_weight)
         self.channels = None
         self.bin_accum = self.bin_weight = None
-        if demosaic_accum is not None:
-            labels = cfa_labels(*shape,color)
+        if is_bayer(color):
+            labels = cfa_labels(*shape, color)
             self.channels = torch.as_tensor(np.where(labels=='R',0,np.where(labels=='G',1,2)),
                                             device=self.device).flatten()
 
@@ -318,9 +347,6 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
         from planetrecon.geometry.limb import placement_share
         *mapped, spin, moved = self.sample_map(pose, ref, sample_xy, gain=True, placement=True)
         return (*mapped, placement_share(spin - moved))
-
-    def sample_corners(self, pose, ref, sample_xy=None):
-        return self.corners(*self.sample_map(pose,ref,sample_xy))
 
     def add_layer_coverage(self, index, weighted):
         pass
@@ -346,7 +372,7 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                     zero = torch.zeros(self.h*self.w, dtype=torch.float64, device=self.device)
                 rows.extend([zero] * (slots - len(entries)))
         maps = torch.stack(rows).view(len(frame_bins), slots, -1)
-        return (torch.as_tensor(index, device=self.device), maps,
+        return (index, maps,
                 self.bin_accum.view(len(self.bin_accum), -1), self.bin_weight.view(len(self.bin_weight), -1))
 
     def enable_bins(self, bin_accum, bin_weight):
@@ -367,12 +393,6 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
         values = self.tensor(frame).reshape(*lead, self.h*self.w, -1)
         demo = None if demo is None else self.tensor(demo).reshape(*lead, -1, 3)
         n = lead[0] if batch else 1
-        members = {}  # accumulator -> ([frame positions], [weight maps])
-        for position, frame_bins in enumerate((bins if batch else [bins]) if bins else []):
-            for k, weight in frame_bins:
-                members.setdefault(k, ([], []))
-                members[k][0].append(position)
-                members[k][1].append(weight)
         x, y, valid, *gain, placed = self.placed_sample_map(pose, ref, sample_xy)
         if gain:
             # Limb-darkening compensation scales each moved sample (geometry.limb).
@@ -411,6 +431,12 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                     sample_weight=None if placed is None else placed.reshape(n, -1)[part]))
             covered = torch.cat(covered)
             return (covered > 0).tolist() if batch else bool(covered[0] > 0)
+        members = {}  # accumulator -> ([frame positions], [weight maps])
+        for position, frame_bins in enumerate((bins if batch else [bins]) if bins else []):
+            for k, weight in frame_bins:
+                members.setdefault(k, ([], []))
+                members[k][0].append(position)
+                members[k][1].append(weight)
         corners = list(self.corners(x, y, valid))
         if placed is not None:
             placed = placed.reshape(*lead, -1)
@@ -460,11 +486,16 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                 self.add_layer_coverage(flat_index,flat_weighted)
         return covered
 
+    def _detach(self, a):
+        if a is None:
+            return None
+        return a.cpu().numpy().copy() if a.device.type == 'cpu' else a.cpu().numpy()
+
     def download(self):
         # Detached snapshots: later device updates cannot mutate UI/checkpoints.
-        return tuple(None if a is None else a.cpu().numpy().copy() for a in
+        return tuple(self._detach(a) for a in
                      (self.accum,self.weight,self.demosaic_accum,self.demosaic_weight))
 
     def download_bins(self):
         """Detached rank-bin sums (bin_accum, bin_weight), or (None, None) without Fourier weighting."""
-        return tuple(None if a is None else a.cpu().numpy().copy() for a in (self.bin_accum, self.bin_weight))
+        return tuple(self._detach(a) for a in (self.bin_accum, self.bin_weight))

@@ -28,14 +28,12 @@ class Backend:
     name = "cpu"
     precision = "float64"
 
-    def to_numpy(self, array: np.ndarray) -> np.ndarray:
-        return np.asarray(array, dtype=np.float64)
-
     def prepare_reference(self, reference: np.ndarray) -> np.ndarray:
         """Own an immutable reference snapshot and its reusable transform."""
+        from planetrecon.pipeline.align import prepare_reference_spectrum
         snapshot = np.array(reference, dtype=np.float64, copy=True)
         snapshot.flags.writeable = False
-        spectrum = np.conj(np.fft.fft2(snapshot-snapshot.mean()))
+        spectrum = prepare_reference_spectrum(snapshot)
         self._phase_reference, self._reference_spectrum = snapshot, spectrum
         return snapshot
 
@@ -45,12 +43,6 @@ class Backend:
         spectrum = (self._reference_spectrum
                     if reference is getattr(self, '_phase_reference', None) else None)
         return phase_correlation_shift(reference, frame, reference_spectrum=spectrum)
-
-    def shift(self, image: np.ndarray, shift_xy: tuple[float, float]) -> np.ndarray:
-        from scipy.ndimage import shift as ndshift
-
-        sy, sx = float(shift_xy[1]), float(shift_xy[0])
-        return ndshift(np.asarray(image, dtype=np.float64), shift=(sy, sx), order=1, prefilter=False)
 
 
 def probe_torch_cuda() -> DeviceReport:
@@ -89,7 +81,6 @@ def probe_torch_cuda() -> DeviceReport:
         y = torch.fft.fft2(x)
         _ = y.abs().sum().item()
         del x, y
-        torch.cuda.synchronize()
     except Exception as exc:
         reason = f"cuda_operator_probe_failed:{type(exc).__name__}"
         return DeviceReport("gpu", "cpu", ["cpu"], True, reason, name, [reason])
@@ -111,12 +102,9 @@ def select_backend(choice: DeviceChoice, threads: int = DEFAULT_CPU_THREADS) -> 
 
         return TorchBackend(), report
     if choice == "gpu":
-        report.requested = "gpu"
-        report.fallback = True
         report.warnings.append(
             "explicit GPU request failed; continue on CPU. "
             + report.reason
         )
         return cpu, report
-    report.requested = "auto"
     return cpu, report

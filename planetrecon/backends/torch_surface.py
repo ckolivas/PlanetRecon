@@ -50,16 +50,16 @@ class TorchPlanes:
             y = torch.arange(shape[0], device=device)[:, None] % 2
             x = torch.arange(shape[1], device=device)[None, :] % 2
             labels = tile[y, x]
-            self.masks = (labels[..., None] == torch.arange(3, device=device))
-            self.mask_weights = self.masks.to(torch.float64)
-            self.divisors = _shifted_sum(self.mask_weights, EIGHT).clamp_min(1.)
-            self.green = self.masks[..., 1]
+            masks = (labels[..., None] == torch.arange(3, device=device))
+            mask_weights = masks.to(torch.float64)
+            divisors = _shifted_sum(mask_weights, EIGHT).clamp_min(1.)
+            self.green = masks[..., 1]
             self.green_divisor = _shifted_sum(self.green.to(torch.float64), FOUR).clamp_min(1.)
-            self.planar_masks = self.masks.permute(2, 0, 1)[None]
-            self.planar_weights = self.mask_weights.permute(2, 0, 1)[None]
-            self.planar_divisors = self.divisors.permute(2, 0, 1)[None]
+            self.planar_masks = masks.permute(2, 0, 1)[None].contiguous()
+            self.planar_weights = mask_weights.permute(2, 0, 1)[None].contiguous()
+            self.planar_divisors = divisors.permute(2, 0, 1)[None].contiguous()
             ones = torch.ones(3, 1, 1, 3, device=device, dtype=torch.float64)
-            self.row_box, self.column_box = ones, ones.transpose(-1, -2)
+            self.row_box, self.column_box = ones, ones.transpose(-1, -2).contiguous()
 
     def upload(self, frame):
         return torch.as_tensor(np.asarray(frame) if not torch.is_tensor(frame) else frame,
@@ -81,7 +81,8 @@ class TorchPlanes:
         c = lambda name: self.constant(name, image.dtype)
         planes = (image.reshape(-1, 1, h, w) * c('planar_weights'))
         # Sum of the eight neighbours: a 3x3 box (two separable passes) less the centre.
-        box = F.conv2d(F.conv2d(F.pad(planes, (1, 1, 1, 1)), c('row_box'), groups=3), c('column_box'), groups=3)
+        box = F.conv2d(F.conv2d(planes, c('row_box'), padding=(0, 1), groups=3),
+                       c('column_box'), padding=(1, 0), groups=3)
         filled = torch.where(self.planar_masks, planes, (box - planes) / c('planar_divisors'))
         return filled.movedim(1, -1).reshape(*image.shape, 3)
 
@@ -124,6 +125,7 @@ class TorchSurfaceTracker:
         _, _, reference_globe, _ = sky_to_body(rx, ry, self.model.globe, reference_pose.t_s)
         support = minimum_filter(reference_globe, size=3, mode='constant', cval=0)
         self.reference_support = torch.as_tensor(support.astype(np.float64), device=self.device).to(dtype)
+        self._ref_stack = torch.stack((self.reference, self.reference_support), -1)
         self.matcher = MaskedMatcher((h, w), self.device, dtype)
 
     def on_globe(self, pose):
@@ -149,7 +151,7 @@ class TorchSurfaceTracker:
         disc = bb * bb - 4 * P(aa) * cc
         t = torch.where(disc >= 0, (-bb + disc.clamp_min(0).sqrt()) / P(np.maximum(2 * aa, 1e-30)), torch.nan)
         xb, yb, zb = (q[i] + t * d[i] for i in range(3))
-        nz = P(rt[:, 0, 2]) * (xb * ia) + P(rt[:, 1, 2]) * (yb * ia) + P(rt[:, 2, 2]) * (zb * ic)
+        nz = d[0] * (xb * ia) + d[1] * (yb * ia) + d[2] * (zb * ic)
         return (disc >= 0) & torch.isfinite(t) & (nz >= -1e-12)
 
     def displacement(self, frame, pose):
@@ -158,12 +160,13 @@ class TorchSurfaceTracker:
 
     def displacements(self, frames, poses):
         """Drift for a batch of frames (leading axis) at their poses: (dx, dy) or None each."""
-        projected = self.warp.render_tensor(torch.stack((self.reference, self.reference_support), -1),
-                                            list(poses), self.reference_pose, gain_channels=1)
+        poses = list(poses)
+        projected = self.warp.render_tensor(self._ref_stack, poses, self.reference_pose, gain_channels=1)
         predicted, support = projected[..., 0], projected[..., 1]
-        mask = _eroded((support >= 1. - 1e-12) & self.on_globe(list(poses)))
+        mask = _eroded((support >= 1. - 1e-12) & self.on_globe(poses))
         template, count, energy = masked_templates(predicted, mask)
-        count, energy = (v.cpu().numpy() for v in (count, energy))
+        ce = torch.stack((count, energy), 1).double().cpu().numpy()
+        count, energy = ce[:, 0], ce[:, 1]
         usable = (count >= 32) & (energy > 1e-12)
         proxy = _gaussian(self.matcher.tensor(frames), 1.5)
         return self.matcher.batch(template, mask, count, energy, proxy, usable=usable)
@@ -188,6 +191,7 @@ class TorchFieldTracker:
         self.cropped, self.static, self.dtype = bool(cropped), bool(static), dtype
         self.reference = torch.as_tensor(np.asarray(reference, dtype=np.float64), device=warp.device)
         if self.cropped:
+            self._ref_stack = torch.stack((self.reference, torch.ones_like(self.reference)), -1)
             self.matcher = MaskedMatcher(self.reference.shape, warp.device, dtype, distinct=False)
 
     def displacement(self, frame, pose):
@@ -203,8 +207,7 @@ class TorchFieldTracker:
             predicted = (self.reference.expand(len(poses), -1, -1) if self.static else
                          self.warp.render_tensor(self.reference, poses, self.reference_pose))
             return self.backend.phase_correlation_pairs(predicted, frames)
-        projected = self.warp.render_tensor(torch.stack((self.reference, torch.ones_like(self.reference)), -1),
-                                            poses, self.reference_pose)
+        projected = self.warp.render_tensor(self._ref_stack, poses, self.reference_pose)
         predicted, support = projected[..., 0], projected[..., 1]
         P = self.warp.poses(poses, poses)
         radial = torch.hypot(self.warp.x - P([p.cx for p in poses]), self.warp.y - P([p.cy for p in poses]))
@@ -212,7 +215,8 @@ class TorchFieldTracker:
         # smoothing footprint out of the evidence, as well as the rotated padding.
         mask = _eroded((support >= 1. - 1e-12) & (radial < self.radius))
         template, count, energy = masked_templates(predicted.to(self.dtype), mask)
-        count, energy = (v.double().cpu().numpy() for v in (count, energy))
+        ce = torch.stack((count, energy), 1).double().cpu().numpy()
+        count, energy = ce[:, 0], ce[:, 1]
         usable = (count >= 32) & (energy > 1e-12)
         return self.matcher.batch(template, mask, count, energy, _gaussian(frames, 1.5), usable=usable)
 
@@ -271,10 +275,14 @@ class MaskedMatcher:
         return torch.as_tensor(value if torch.is_tensor(value) else np.asarray(value), device=self.device,
                                dtype=self.dtype)
 
-    def __call__(self, template, mask, count, energy, proxy, min_improvement=0.):
-        return self.batch(template[None], mask[None], [count], [energy], proxy[None], [min_improvement])[0]
+    def prepare_fixed(self, template, mask):
+        """Precompute the flipped-kernel FFTs and window bounds for a fixed (template, mask)."""
+        maskf = mask.to(self.dtype)
+        kernels = torch.fft.rfft2(torch.stack((template, maskf), 0).flip((-2, -1)), s=self.fft)[None]
+        windows = self._windows(mask[None])
+        return kernels, windows
 
-    def batch(self, template, mask, count, energy, proxy, min_improvement=None, usable=None):
+    def batch(self, template, mask, count, energy, proxy, min_improvement=None, usable=None, *, fixed=None):
         """Displacements (dx, dy) or None for each frame of a batch.
 
         ``count``, ``energy``, ``min_improvement`` and ``usable`` are host
@@ -288,8 +296,10 @@ class MaskedMatcher:
         for begin in range(0, len(selected), self.chunk):
             part = selected[begin:begin + self.chunk]
             index = torch.as_tensor(part, device=self.device)
-            for k, result in zip(part, self._chunk(template[index], mask[index], count[part], energy[part],
-                                                   proxy[index], gate[part])):
+            t_part = template if fixed is not None else template[index]
+            m_part = mask if fixed is not None else mask[index]
+            for k, result in zip(part, self._chunk(t_part, m_part, count[part], energy[part],
+                                                   proxy[index], gate[part], fixed=fixed)):
                 results[k] = result
         return results
 
@@ -311,34 +321,55 @@ class MaskedMatcher:
             lows.append(low), highs.append(high), starts.append(start), sizes.append(size)
         return lows, highs, starts, sizes
 
-    def _chunk(self, template, mask, count, energy, proxy, gate):
+    def _chunk(self, template, mask, count, energy, proxy, gate, *, fixed=None):
         h, w = self.shape
-        H, W = self.full
-        maskf = mask.to(self.dtype)
-        (low_y, low_x), (high_y, high_x), (start_y, start_x), (size_y, size_x) = self._windows(mask)
+        b = len(count)
+        if fixed is not None:
+            kernels, ((ly0, lx0), (hy0, hx0), (sy0, sx0), (size_y, size_x)) = fixed
+            low_y, low_x = np.broadcast_to(ly0, (b,)), np.broadcast_to(lx0, (b,))
+            high_y, high_x = np.broadcast_to(hy0, (b,)), np.broadcast_to(hx0, (b,))
+            start_y, start_x = np.broadcast_to(sy0, (b,)), np.broadcast_to(sx0, (b,))
+            maskf = None
+        else:
+            maskf = mask.to(self.dtype)
+            (low_y, low_x), (high_y, high_x), (start_y, start_x), (size_y, size_x) = self._windows(mask)
         if self.dtype != torch.float64:
             # Zero-mean templates make the scores independent of a constant offset; removing each
             # frame's mean keeps the reduced-precision variance sums from cancelling.
             proxy = proxy - proxy.mean((-2, -1), keepdim=True)
         observed_fft = torch.fft.rfft2(torch.stack((proxy, proxy.square()), 1), s=self.fft)
-        kernels = torch.fft.rfft2(torch.stack((template, maskf), 1).flip((-2, -1)), s=self.fft)
-        products = torch.stack((observed_fft[:, 0] * kernels[:, 0], observed_fft[:, 0] * kernels[:, 1],
-                                observed_fft[:, 1] * kernels[:, 1]), 1)
-        del observed_fft, kernels
+        if fixed is None:
+            kernels = torch.fft.rfft2(torch.stack((template, maskf), 1).flip((-2, -1)), s=self.fft)
+        products = torch.empty((b, 3, *observed_fft.shape[2:]), dtype=observed_fft.dtype, device=self.device)
+        torch.mul(observed_fft[:, 0], kernels[:, 0], out=products[:, 0])
+        torch.mul(observed_fft[:, 0], kernels[:, 1], out=products[:, 1])
+        torch.mul(observed_fft[:, 1], kernels[:, 1], out=products[:, 2])
+        del observed_fft
+        if fixed is None:
+            del kernels
         circular = torch.fft.irfft2(products, s=self.fft)
         del products
-        tensor = lambda a: torch.as_tensor(np.asarray(a), device=self.device)
-        ky = tensor(start_y)[:, None] + torch.arange(size_y, device=self.device)
-        kx = tensor(start_x)[:, None] + torch.arange(size_x, device=self.device)
-        frames = torch.arange(len(count), device=self.device)[:, None, None]
-        dot, total, squares = (circular[frames, k, (ky % self.fft[0])[:, :, None], (kx % self.fft[1])[:, None, :]]
-                               for k in range(3))
+        # Pack all 6 per-frame window bounds into a single H2D upload.
+        bounds_t = torch.as_tensor(
+            np.stack((start_y, low_y, high_y, start_x, low_x, high_x), axis=0),
+            device=self.device,
+        )
+        start_y_t, low_y_t, high_y_t, start_x_t, low_x_t, high_x_t = bounds_t
+        ky = start_y_t[:, None] + torch.arange(size_y, device=self.device)
+        kx = start_x_t[:, None] + torch.arange(size_x, device=self.device)
+        idx_y = (ky % self.fft[0])[:, :, None]
+        idx_x = (kx % self.fft[1])[:, None, :]
+        frames = torch.arange(b, device=self.device)[:, None, None]
+        dot = circular[frames, 0, idx_y, idx_x]
+        total = circular[frames, 1, idx_y, idx_x]
+        squares = circular[frames, 2, idx_y, idx_x]
         del circular
-        inside = (((ky >= tensor(low_y)[:, None]) & (ky <= tensor(high_y)[:, None]))[:, :, None]
-                  & ((kx >= tensor(low_x)[:, None]) & (kx <= tensor(high_x)[:, None]))[:, None, :])
-        counts = self.tensor(count)[:, None, None]
+        inside = (((ky >= low_y_t[:, None]) & (ky <= high_y_t[:, None]))[:, :, None]
+                  & ((kx >= low_x_t[:, None]) & (kx <= high_x_t[:, None]))[:, None, :])
+        ce_t = torch.as_tensor(np.stack((count, energy), axis=0), device=self.device, dtype=self.dtype)
+        counts = ce_t[0][:, None, None]
         variance = (squares - total.square() / counts).clamp_min(0.)
-        denominator = (self.tensor(energy)[:, None, None] * variance).sqrt()
+        denominator = (ce_t[1][:, None, None] * variance).sqrt()
         scores = torch.where(inside & (denominator > 1e-12), dot / denominator.clamp_min(torch.finfo(self.dtype).tiny),
                              -torch.inf)
         flat = scores.flatten(1)
@@ -360,14 +391,16 @@ class MaskedMatcher:
         neighbours = torch.where(inside_y[:, :, None] & inside_x[:, None, :],
                                  scores[frames, ny.clamp(0, size_y - 1)[:, :, None], nx.clamp(0, size_x - 1)[:, None, :]],
                                  -torch.inf).flatten(1)
-        centre = scores[frames[:, 0, 0], h - 1 - tensor(start_y), w - 1 - tensor(start_x)]
+        has_gate = bool(np.any(gate > 0))
+        centre = (scores[frames[:, 0, 0], h - 1 - start_y_t, w - 1 - start_x_t]
+                  if has_gate else torch.zeros_like(peak))
         host = torch.cat((torch.stack((peak, rival, centre, wy.to(self.dtype), wx.to(self.dtype)), 1),
                           neighbours), 1).double().cpu().numpy()
         host[:, 3] += start_y
         host[:, 4] += start_x
         offsets = [self._subpixel(row) for row in host]
         out = [None if o is None else (o[1], o[0]) for o in offsets]
-        gated = [k for k, o in enumerate(offsets) if o is not None and gate[k] > 0]
+        gated = [k for k, o in enumerate(offsets) if o is not None and gate[k] > 0] if has_gate else []
         if gated:
             # Measured improvement over no drift must exceed the interpolation loss.
             # The gate compares small differences: evaluate it in float64.
@@ -376,9 +409,10 @@ class MaskedMatcher:
             yy = torch.arange(h, device=self.device, dtype=torch.float64)[:, None]
             xx = torch.arange(w, device=self.device, dtype=torch.float64)[None, :]
             moved = _bilinear_constant(proxy[g].double(), yy + shift[:, 0, None, None], xx + shift[:, 1, None, None])
-            m = maskf[g].double()
+            m = (mask.to(torch.float64)[None] if fixed is not None else maskf[g].double())
             moved = (moved - (moved * m).sum((-2, -1), keepdim=True) / counts[g].double()) * m
-            sums = torch.stack(((template[g].double() * moved).sum((-2, -1)), moved.square().sum((-2, -1))), 1)
+            t_g = template.double()[None] if fixed is not None else template[g].double()
+            sums = torch.stack(((t_g * moved).sum((-2, -1)), moved.square().sum((-2, -1))), 1)
             for k, (product, square) in zip(gated, sums.cpu().numpy()):
                 norm = np.sqrt(energy[k] * square)
                 gain = product / norm - host[k, 2] if norm > 0 else -np.inf
@@ -430,10 +464,13 @@ class TorchRingTracker:
         self.ops = TorchRingRegistrationOps(np.shape(reference), device)
         self.matcher = MaskedMatcher(np.shape(reference), device, dtype)
         self.reference = self.matcher.tensor(reference)
+        self._ref_stack = torch.stack((self.reference, torch.ones_like(self.reference)), -1)
         self.globe_radius, self.ring_radius = globe_radius, ring_radius
         self.mask = self._mask(cx, cy)
+        self._mask_f64 = self.mask.to(torch.float64)
         template, count, energy = masked_templates(self.reference, self.mask)
         self.template, self.count, self.energy = template, int(count), float(energy)
+        self._fixed = self.matcher.prepare_fixed(self.template, self.mask) if self.energy > 1e-12 else None
 
     def _mask(self, cx, cy, valid=None):
         radius = torch.hypot(self.ops.x - cx, self.ops.y - cy)
@@ -451,8 +488,8 @@ class TorchRingTracker:
         if self.energy <= 1e-12:
             return [None] * n
         proxy = _gaussian(self.matcher.tensor(frames), 1.5)
-        return self.matcher.batch(self.template.expand(n, -1, -1), self.mask.expand(n, -1, -1),
-                                  [self.count] * n, [self.energy] * n, proxy)
+        return self.matcher.batch(self.template, self.mask, [self.count] * n, [self.energy] * n, proxy,
+                                  fixed=self._fixed)
 
     def displacement_at_pose(self, frame, pose, reference_pose):
         """Follow field rotation, gating drift against measured interpolation loss."""
@@ -461,12 +498,11 @@ class TorchRingTracker:
     def displacements_at_poses(self, frames, poses, reference_pose):
         """Batched ``displacement_at_pose`` for frames (leading axis) at their poses."""
         poses = list(poses)
-        projected = self.ops.render_tensor(torch.stack((self.reference, torch.ones_like(self.reference)), -1),
-                                           poses, reference_pose)
+        projected = self.ops.render_tensor(self._ref_stack, poses, reference_pose)
         predicted, support = projected[..., 0], projected[..., 1]
         roundtrip = self.ops.render_tensor(predicted, reference_pose, poses, per_pose=True)
         # The interpolation loss is a small difference: measure it in float64.
-        maskf = self.mask.to(torch.float64)
+        maskf = self._mask_f64
         smooth = _gaussian(roundtrip, 1.5).double()
         values = (smooth - (smooth * maskf).sum((-2, -1), keepdim=True) / max(self.count, 1)) * maskf
         # Rotation may expose pixels outside the original capture.

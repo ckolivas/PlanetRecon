@@ -12,8 +12,20 @@ class TorchBackend(Backend):
     name = "cuda"
     precision = "float64"
 
-    def to_numpy(self, array: np.ndarray) -> np.ndarray:
-        return np.asarray(array, dtype=np.float64)
+    def __init__(self):
+        from planetrecon.backends.torch_ap import fused_kernels
+        self._filter_cache = {}
+        self._kernels = fused_kernels()
+
+    def _corr_filter(self, shape):
+        cached = self._filter_cache.get(shape)
+        if cached is None:
+            from planetrecon.pipeline.align import correlation_filter
+            # The filter depends on |frequency| only; the half spectrum keeps columns 0..w/2.
+            filt64 = torch.as_tensor(correlation_filter(shape)[:, :shape[1] // 2 + 1], device='cuda:0')
+            cached = (filt64, filt64.to(torch.float32))
+            self._filter_cache[shape] = cached
+        return cached
 
     def prepare_reference(self, reference: np.ndarray) -> np.ndarray:
         snapshot = np.array(reference, dtype=np.float64, copy=True)
@@ -29,15 +41,13 @@ class TorchBackend(Backend):
         """
         if reference is getattr(self, '_phase_reference', None):
             return self._reference_terms
-        from planetrecon.pipeline.align import correlation_filter
         ref = torch.tensor(np.asarray(reference, dtype=np.float64), device='cuda:0')
         ref = ref - ref.mean()
         shape = tuple(ref.shape)
-        # The filter depends on |frequency| only; the half spectrum keeps columns 0..w/2.
-        filt = torch.as_tensor(correlation_filter(shape)[:, :shape[1]//2+1], device='cuda:0')
+        filt64, filt32 = self._corr_filter(shape)
         spectrum = torch.fft.rfft2(ref)
-        filtered = torch.fft.irfft2(spectrum * filt, s=shape)
-        return torch.conj(spectrum).to(torch.complex64), filt.to(torch.float32), filtered
+        filtered = torch.fft.irfft2(spectrum * filt64, s=shape)
+        return torch.conj(spectrum).to(torch.complex64), filt32, filtered
 
     def phase_correlation(self, reference: np.ndarray, frame: np.ndarray) -> tuple[float, float]:
         convert = (torch.tensor if isinstance(frame, np.ndarray) and not frame.flags.writeable
@@ -63,16 +73,15 @@ class TorchBackend(Backend):
         The correlation is located as in ``phase_correlations``: float32 transforms, then the 3 x 3
         neighbourhood of each peak formed exactly in float64.
         """
-        from planetrecon.pipeline.align import correlation_filter
         img = torch.as_tensor(frames, device='cuda:0', dtype=torch.float64)
         img = img - img.mean((-2, -1), keepdim=True)
         ref = torch.as_tensor(references, device='cuda:0', dtype=torch.float64)
         ref = ref - ref.mean((-2, -1), keepdim=True)
         shape = tuple(img.shape[-2:])
-        filt = torch.as_tensor(correlation_filter(shape)[:, :shape[1]//2+1], device='cuda:0')
+        filt64, filt32 = self._corr_filter(shape)
         spectrum = torch.fft.rfft2(ref)
-        filtered = torch.fft.irfft2(spectrum * filt, s=shape)
-        return self._located(img, torch.conj(spectrum).to(torch.complex64), filt.to(torch.float32), filtered)
+        filtered = torch.fft.irfft2(spectrum * filt64, s=shape)
+        return self._located(img, torch.conj(spectrum).to(torch.complex64), filt32, filtered)
 
     def _located(self, img, spectrum, filt, filtered):
         """Displacements of zero-mean frames from a coarse float32 surface and exact float64 stencils."""
@@ -96,12 +105,9 @@ class TorchBackend(Backend):
                                            torch.as_tensor(peaks[moving], device='cuda:0')).cpu().numpy()
         return [peak_offsets(int(py), int(px), shape, v[:, 1], v[1, :]) for (py, px), v in zip(peaks, values)]
 
-    @staticmethod
-    def _stencil(img, filtered, peaks):
-        from planetrecon.backends.torch_ap import fused_kernels
-        kernels = fused_kernels()
-        if kernels is not None:
-            return kernels.stencil(img, filtered, peaks)
+    def _stencil(self, img, filtered, peaks):
+        if self._kernels is not None:
+            return self._kernels.stencil(img, filtered, peaks)
         out = torch.empty((len(img), 3, 3), dtype=torch.float64, device=img.device)
         for b, (py, px) in enumerate(peaks.tolist()):
             reference = filtered if filtered.ndim == 2 else filtered[b]
@@ -110,24 +116,12 @@ class TorchBackend(Backend):
                     out[b, i, j] = (torch.roll(img[b], (-(py + i - 1), -(px + j - 1)), (0, 1)) * reference).sum()
         return out
 
-    def shift(self, image: np.ndarray, shift_xy: tuple[float, float]) -> np.ndarray:
-        from scipy.ndimage import shift as ndshift
-
-        # Spatial bilinear shift stays on CPU; FFT correlation is the GPU cost.
-        sy, sx = float(shift_xy[1]), float(shift_xy[0])
-        return ndshift(np.asarray(image, dtype=np.float64), shift=(sy, sx), order=1, prefilter=False)
-
     @staticmethod
     def _regions(h, w, dy, dx):
         y0,y1=max(0,-dy),min(h,h-dy)
         x0,x1=max(0,-dx),min(w,w-dx)
         if y1<=y0 or x1<=x0:return None
         return (slice(y0,y1),slice(x0,x1)),(slice(y0+dy,y1+dy),slice(x0+dx,x1+dx))
-
-    @classmethod
-    def _pull(cls, image, shift_xy):
-        """Exact pixel-coordinate bilinear pull with zero exterior support."""
-        return cls._pull_many((image,), shift_xy)[0]
 
     # Stands for an all-ones (h, w) plane in ``_pull_many``: its pull is the support.
     SUPPORT = object()
@@ -156,10 +150,11 @@ class TorchBackend(Backend):
             # frame would otherwise need several GiB at once); each pixel's arithmetic is unchanged.
             channels = max(value.shape[-1] if value is not cls.SUPPORT and value.ndim == 3 else 1 for value in images)
             band = max(1, cls.PULL_BAND_BYTES // (w * 8 * (6 + channels)))
+            x_base = torch.arange(w, device=image.device, dtype=torch.float64)[None, :]
             for top in range(0, h, band):
                 rows = slice(top, min(h, top + band))
                 y = torch.arange(rows.start, rows.stop, device=image.device, dtype=torch.float64)[:, None] + sy[rows]
-                x = torch.arange(w, device=image.device, dtype=torch.float64)[None, :] + sx[rows]
+                x = x_base + sx[rows]
                 iy, ix = torch.floor(y).long(), torch.floor(x).long()
                 fy, fx = y-iy, x-ix
                 for dy, wy in ((0, 1-fy), (1, fy)):
@@ -173,20 +168,24 @@ class TorchBackend(Backend):
                             else:
                                 result[rows] += value[yy, xx]*(weight[..., None] if value.ndim == 3 else weight)
             return results
-        images = [torch.ones((h, w), dtype=torch.float64, device=image.device) if value is cls.SUPPORT else value
-                  for value in images]
-        results = [torch.zeros_like(value) for value in images]
+        results = [torch.zeros((h, w), dtype=torch.float64, device=image.device) if value is cls.SUPPORT
+                   else torch.zeros_like(value) for value in images]
         import math
         sx,sy=map(float,shift_xy); ix,iy=math.floor(sx),math.floor(sy)
         fx,fy=sx-ix,sy-iy
         for dy,wy in ((iy,1-fy),(iy+1,fy)):
             for dx,wx in ((ix,1-fx),(ix+1,fx)):
-                if wx*wy==0:continue
+                wt = wx * wy
+                if wt == 0:
+                    continue
                 regions=cls._regions(*image.shape[:2],dy,dx)
                 if regions is not None:
                     dst,src=regions
                     for value,result in zip(images,results):
-                        result[dst]+=value[src]*(wx*wy)
+                        if value is cls.SUPPORT:
+                            result[dst] += wt
+                        else:
+                            result[dst] += value[src] * wt
         return results
 
     @classmethod
@@ -215,32 +214,37 @@ class TorchBackend(Backend):
     def _demosaic(self, image, color):
         self._bayer(image.shape, color)
         planes=image[...,None]*self._mask_weights
-        return planes,torch.where(self._masks,planes,self._neighbors(planes)/self._demo_weights)
+        return torch.where(self._masks,planes,self._neighbors(planes)/self._demo_weights)
+
+    @staticmethod
+    def _to_device(raw):
+        if isinstance(raw, np.ndarray) and not raw.flags.writeable:
+            return torch.tensor(raw, device='cuda:0')
+        return torch.as_tensor(raw, device='cuda:0')
 
     def registration_planes(self, images, color):
         """``registration_plane`` of frames (B, h, w[, 3]) of any numeric dtype: (B, h, w) float64."""
         from planetrecon.detector import BAYER_PATTERNS
-        images=torch.as_tensor(images,device='cuda:0')
+        images=self._to_device(images)
         if color in BAYER_PATTERNS:
-            from planetrecon.backends.torch_ap import fused_kernels
-            kernels=fused_kernels()
-            if kernels is not None and images.numel()<2**31:
+            if self._kernels is not None and images.numel()<2**31:
                 # One fused pass; the same sums and averages as the demosaic below.
-                return kernels.luminance(images,[["RGB".index(c) for c in row] for row in BAYER_PATTERNS[color]])
-        return torch.stack([self.registration_plane(image,color) for image in images])
+                return self._kernels.luminance(images,[["RGB".index(c) for c in row] for row in BAYER_PATTERNS[color]])
+            return torch.stack([self.registration_plane(image,color) for image in images])
+        images = images if images.dtype == torch.float64 else images.to(torch.float64)
+        if images.ndim == 4:
+            return .5 * images[..., 1] + .25 * images[..., 0] + .25 * images[..., 2]
+        return images
 
     def registration_plane(self, raw, color):
         """Device equivalent of the colour registration plane (bilinear RGB luminance)."""
         from planetrecon.detector import BAYER_PATTERNS
-        image=torch.as_tensor(raw,device='cuda:0')
-        if color in BAYER_PATTERNS and getattr(self,'_fused_planes',True):
-            from planetrecon.backends.torch_ap import fused_kernels
-            if fused_kernels() is not None and image.numel()<2**31:
-                return self.registration_planes(image[None],color)[0]
-            self._fused_planes=False
+        image=self._to_device(raw)
+        if color in BAYER_PATTERNS and self._kernels is not None and image.numel()<2**31:
+            return self._kernels.luminance(image[None],[["RGB".index(c) for c in row] for row in BAYER_PATTERNS[color]])[0]
         image=image if image.dtype==torch.float64 else image.to(torch.float64)
         if color in BAYER_PATTERNS:
-            rgb=self._demosaic(image,color)[1]
+            rgb=self._demosaic(image,color)
             # Elementwise, not a float64 matrix-vector product (slow on consumer GPUs); same sum.
             return .25*rgb[...,0]+.5*rgb[...,1]+.25*rgb[...,2]
         if image.ndim==3:
@@ -250,12 +254,14 @@ class TorchBackend(Backend):
     def backproject_tensors(self, raw, shift_xy, color):
         """Device contributions (signal, weight, None, support); Bayer CFA sites give their own weight."""
         from planetrecon.detector import BAYER_PATTERNS
-        image=torch.as_tensor(raw,device='cuda:0')
+        image=self._to_device(raw)
         image=image if image.dtype==torch.float64 else image.to(torch.float64)
         if color in BAYER_PATTERNS:
             self._bayer(image.shape,color)
             return (*self._pull_many((image[...,None]*self._mask_weights,self._mask_weights),shift_xy),None,None)
-        add,support=self._pull_many((image,self.SUPPORT if image.ndim==2 else torch.ones_like(image)),shift_xy)
+        add,support=self._pull_many((image,self.SUPPORT),shift_xy)
+        if image.ndim==3:
+            support=support[...,None].expand_as(add).contiguous()
         return add,support,None,None
 
     def backproject_group(self, images, fields, color):

@@ -15,10 +15,12 @@ from triton.language.extra import libdevice
 
 
 @triton.jit
-def _pull(x_ptr, y_ptr, valid_ptr, image_ptr, out_ptr, total, plane, frame_stride,
+def _pull(x_ptr, y_ptr, valid_ptr, image_ptr, out_ptr, plane, frame_stride,
           H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    inside = i < total
+    pixel = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    inside = pixel < plane
+    frame = tl.program_id(1).to(tl.int64)
+    i = frame * plane + pixel
     x = tl.load(x_ptr + i, inside, other=0.) - .5
     y = tl.load(y_ptr + i, inside, other=0.) - .5
     valid = tl.load(valid_ptr + i, inside, other=0) != 0
@@ -35,9 +37,12 @@ def _pull(x_ptr, y_ptr, valid_ptr, image_ptr, out_ptr, total, plane, frame_strid
     iy = fy0.to(tl.int64)
     fx = x - fx0
     fy = y - fy0
-    base = (i // plane) * frame_stride
-    for c in tl.static_range(C):
-        out = tl.zeros((BLOCK,), dtype=tl.float64)
+    base = frame * frame_stride
+    if C <= 4:
+        o0 = tl.zeros((BLOCK,), dtype=tl.float64)
+        o1 = tl.zeros((BLOCK,), dtype=tl.float64)
+        o2 = tl.zeros((BLOCK,), dtype=tl.float64)
+        o3 = tl.zeros((BLOCK,), dtype=tl.float64)
         for dy in tl.static_range(2):
             wy = fy if dy == 1 else 1. - fy
             for dx in tl.static_range(2):
@@ -45,41 +50,79 @@ def _pull(x_ptr, y_ptr, valid_ptr, image_ptr, out_ptr, total, plane, frame_strid
                 xx = ix + dx
                 yy = iy + dy
                 keep = valid & (xx >= 0) & (xx < W) & (yy >= 0) & (yy < H)
+                load_mask = inside & keep
                 index = tl.minimum(tl.maximum(yy, 0), H - 1) * W + tl.minimum(tl.maximum(xx, 0), W - 1)
-                value = tl.load(image_ptr + base + index * C + c, inside, other=0.)
                 weight = wy * wx * keep.to(tl.float64)
-                part = value * weight
-                out = part if (dy == 0 and dx == 0) else out + part
-        tl.store(out_ptr + i * C + c, out, inside)
+                addr = image_ptr + base + index * C
+                v0 = tl.load(addr + 0, load_mask, other=0.)
+                p0 = v0 * weight
+                o0 = p0 if (dy == 0 and dx == 0) else o0 + p0
+                if C > 1:
+                    v1 = tl.load(addr + 1, load_mask, other=0.)
+                    p1 = v1 * weight
+                    o1 = p1 if (dy == 0 and dx == 0) else o1 + p1
+                if C > 2:
+                    v2 = tl.load(addr + 2, load_mask, other=0.)
+                    p2 = v2 * weight
+                    o2 = p2 if (dy == 0 and dx == 0) else o2 + p2
+                if C > 3:
+                    v3 = tl.load(addr + 3, load_mask, other=0.)
+                    p3 = v3 * weight
+                    o3 = p3 if (dy == 0 and dx == 0) else o3 + p3
+        tl.store(out_ptr + i * C + 0, o0, inside)
+        if C > 1:
+            tl.store(out_ptr + i * C + 1, o1, inside)
+        if C > 2:
+            tl.store(out_ptr + i * C + 2, o2, inside)
+        if C > 3:
+            tl.store(out_ptr + i * C + 3, o3, inside)
+    else:
+        for c in tl.static_range(C):
+            out = tl.zeros((BLOCK,), dtype=tl.float64)
+            for dy in tl.static_range(2):
+                wy = fy if dy == 1 else 1. - fy
+                for dx in tl.static_range(2):
+                    wx = fx if dx == 1 else 1. - fx
+                    xx = ix + dx
+                    yy = iy + dy
+                    keep = valid & (xx >= 0) & (xx < W) & (yy >= 0) & (yy < H)
+                    index = tl.minimum(tl.maximum(yy, 0), H - 1) * W + tl.minimum(tl.maximum(xx, 0), W - 1)
+                    value = tl.load(image_ptr + base + index * C + c, inside & keep, other=0.)
+                    weight = wy * wx * keep.to(tl.float64)
+                    part = value * weight
+                    out = part if (dy == 0 and dx == 0) else out + part
+            tl.store(out_ptr + i * C + c, out, inside)
 
 
 def pull(image, x, y, valid, per_pose):
     """Bilinear pull of (h, w[, C]) or per-pose (B, h, w[, C]) images at mapped detector coordinates."""
     h, w = x.shape[-2:]
     lead = x.shape[:-2]
+    n = int(np.prod(lead)) if lead else 1
     channels = image.shape[-1] if image.ndim == (len(lead) if per_pose else 0) + 3 else 1
     image = image.contiguous()
     x, y = x.contiguous(), y.contiguous()
-    valid = valid.expand(x.shape).contiguous().to(torch.uint8)
+    valid = valid.expand(x.shape).contiguous()
+    valid = valid.view(torch.uint8) if valid.dtype == torch.bool else valid.to(torch.uint8)
     # Weights follow the float64 coordinates; values keep the image precision.
     out = torch.empty((*lead, h, w, channels), device=x.device, dtype=image.dtype)
-    total, block = x.numel(), 256
-    _pull[(triton.cdiv(total, block),)](x, y, valid, image, out, total, h * w,
-                                        h * w * channels if per_pose else 0,
-                                        H=h, W=w, C=channels, BLOCK=block, enable_fp_fusion=False)
+    plane, block = h * w, 256
+    _pull[(triton.cdiv(plane, block), n)](x, y, valid, image, out, plane,
+                                          plane * channels if per_pose else 0,
+                                          H=h, W=w, C=channels, BLOCK=block, enable_fp_fusion=False)
     return out
 
 
 @triton.jit
 def _scatter(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, score_ptr, demo_ptr, cfa_ptr, labels_ptr,
              accum_ptr, weight_ptr, demo_accum_ptr, demo_weight_ptr, globe_ptr, ring_ptr, covered_ptr,
-             total, plane, H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, SCORE_MAP: tl.constexpr,
+             plane, H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, SCORE_MAP: tl.constexpr,
              CFA: tl.constexpr, DEMO: tl.constexpr, LAYERS: tl.constexpr, GLOBE: tl.constexpr,
              NEAR: tl.constexpr, FAR: tl.constexpr, SW: tl.constexpr, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    inside = i < total
-    frame = i // plane
-    source = i % plane
+    source = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    inside = source < plane
+    frame = tl.program_id(1).to(tl.int64)
+    i = frame * plane + source
     x = tl.load(x_ptr + i, inside, other=0.) - .5
     y = tl.load(y_ptr + i, inside, other=0.) - .5
     valid = (tl.load(valid_ptr + i, inside, other=0) != 0) & inside
@@ -97,7 +140,7 @@ def _scatter(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, score_ptr, demo_ptr, c
     fx = x - fx0
     fy = y - fy0
     if not SCORE_MAP:
-        scalar = tl.load(score_ptr + frame, inside, other=0.)
+        scalar = tl.load(score_ptr + frame)
     if SW:
         share = tl.load(sw_ptr + i, inside, other=0.)
     if LAYERS:
@@ -105,6 +148,16 @@ def _scatter(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, score_ptr, demo_ptr, c
     if CFA:
         channel = tl.load(cfa_ptr + source, inside, other=0)
         sample = tl.load(values_ptr + i, inside, other=0.)
+    else:
+        val0 = tl.load(values_ptr + i * C + 0, inside, other=0.)
+        if C > 1:
+            val1 = tl.load(values_ptr + i * C + 1, inside, other=0.)
+        if C > 2:
+            val2 = tl.load(values_ptr + i * C + 2, inside, other=0.)
+    if DEMO:
+        d0 = tl.load(demo_ptr + i * 3 + 0, inside, other=0.)
+        d1 = tl.load(demo_ptr + i * 3 + 1, inside, other=0.)
+        d2 = tl.load(demo_ptr + i * 3 + 2, inside, other=0.)
     covered = tl.zeros((BLOCK,), dtype=tl.float64)
     for dy in tl.static_range(2):
         wy = fy if dy == 1 else 1. - fy
@@ -128,31 +181,45 @@ def _scatter(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, score_ptr, demo_ptr, c
                 tl.atomic_add(accum_ptr + dest, weighted * sample, add)
                 tl.atomic_add(weight_ptr + dest, weighted, add)
             else:
-                for c in tl.static_range(C):
-                    value = tl.load(values_ptr + i * C + c, inside, other=0.)
-                    tl.atomic_add(accum_ptr + index * C + c, weighted * value, add)
-                    tl.atomic_add(weight_ptr + index * C + c, weighted, add)
+                tl.atomic_add(accum_ptr + index * C + 0, weighted * val0, add)
+                tl.atomic_add(weight_ptr + index * C + 0, weighted, add)
+                if C > 1:
+                    tl.atomic_add(accum_ptr + index * C + 1, weighted * val1, add)
+                    tl.atomic_add(weight_ptr + index * C + 1, weighted, add)
+                if C > 2:
+                    tl.atomic_add(accum_ptr + index * C + 2, weighted * val2, add)
+                    tl.atomic_add(weight_ptr + index * C + 2, weighted, add)
+                if C > 3:
+                    for c in tl.static_range(3, C):
+                        value = tl.load(values_ptr + i * C + c, inside, other=0.)
+                        tl.atomic_add(accum_ptr + index * C + c, weighted * value, add)
+                        tl.atomic_add(weight_ptr + index * C + c, weighted, add)
             if DEMO:
-                for c in tl.static_range(3):
-                    value = tl.load(demo_ptr + i * 3 + c, inside, other=0.)
-                    tl.atomic_add(demo_accum_ptr + index * 3 + c, weighted * value, add)
-                    tl.atomic_add(demo_weight_ptr + index * 3 + c, weighted, add)
+                tl.atomic_add(demo_accum_ptr + index * 3 + 0, weighted * d0, add)
+                tl.atomic_add(demo_weight_ptr + index * 3 + 0, weighted, add)
+                tl.atomic_add(demo_accum_ptr + index * 3 + 1, weighted * d1, add)
+                tl.atomic_add(demo_weight_ptr + index * 3 + 1, weighted, add)
+                tl.atomic_add(demo_accum_ptr + index * 3 + 2, weighted * d2, add)
+                tl.atomic_add(demo_weight_ptr + index * 3 + 2, weighted, add)
             if LAYERS:
                 tl.atomic_add(globe_ptr + index, weighted, add & (label == GLOBE))
                 tl.atomic_add(ring_ptr + index, weighted, add & ((label == NEAR) | (label == FAR)))
-    tl.atomic_add(covered_ptr + frame, covered, inside)
+    block_cov = tl.sum(tl.where(inside, covered, 0.))
+    if block_cov != 0.:
+        tl.atomic_add(covered_ptr + frame, block_cov)
 
 
 @triton.jit
-def _stage(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, cfa_ptr, stage_ptr, total, plane,
+def _stage(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, cfa_ptr, stage_ptr, plane,
            H: tl.constexpr, W: tl.constexpr, C: tl.constexpr, NS: tl.constexpr, CFA: tl.constexpr,
            SW: tl.constexpr, BLOCK: tl.constexpr):
     """Each frame's unweighted bilinear deposit into its own staging rows (frame, pixel, NS):
     CFA (acc R G B, weight R G B) or (acc 0..C-1, weight)."""
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    inside = i < total
-    frame = i // plane
-    source = i % plane
+    source = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    inside = source < plane
+    frame = tl.program_id(1).to(tl.int64)
+    row = frame * plane
+    i = row + source
     x = tl.load(x_ptr + i, inside, other=0.) - .5
     y = tl.load(y_ptr + i, inside, other=0.) - .5
     valid = (tl.load(valid_ptr + i, inside, other=0) != 0) & inside
@@ -172,9 +239,14 @@ def _stage(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, cfa_ptr, stage_ptr, tota
     if CFA:
         channel = tl.load(cfa_ptr + source, inside, other=0)
         sample = tl.load(values_ptr + i, inside, other=0.)
+    else:
+        val0 = tl.load(values_ptr + i * C + 0, inside, other=0.)
+        if C > 1:
+            val1 = tl.load(values_ptr + i * C + 1, inside, other=0.)
+        if C > 2:
+            val2 = tl.load(values_ptr + i * C + 2, inside, other=0.)
     if SW:
         share = tl.load(sw_ptr + i, inside, other=0.)
-    row = frame.to(tl.int64) * plane
     for dy in tl.static_range(2):
         wy = fy if dy == 1 else 1. - fy
         for dx in tl.static_range(2):
@@ -192,8 +264,14 @@ def _stage(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, cfa_ptr, stage_ptr, tota
                 tl.atomic_add(out + channel, weight * sample, add)
                 tl.atomic_add(out + 3 + channel, weight, add)
             else:
-                for c in tl.static_range(C):
-                    tl.atomic_add(out + c, weight * tl.load(values_ptr + i * C + c, inside, other=0.), add)
+                tl.atomic_add(out + 0, weight * val0, add)
+                if C > 1:
+                    tl.atomic_add(out + 1, weight * val1, add)
+                if C > 2:
+                    tl.atomic_add(out + 2, weight * val2, add)
+                if C > 3:
+                    for c in tl.static_range(3, C):
+                        tl.atomic_add(out + c, weight * tl.load(values_ptr + i * C + c, inside, other=0.), add)
                 tl.atomic_add(out + C, weight, add)
 
 
@@ -278,26 +356,28 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
     plane = h * w
     x = x.expand(n, h, w).contiguous()
     y = y.expand(n, h, w).contiguous()
-    valid = valid.expand(n, h, w).contiguous().to(torch.uint8)
+    valid = valid.expand(n, h, w).contiguous()
+    valid = valid.view(torch.uint8) if valid.dtype == torch.bool else valid.to(torch.uint8)
     covered = torch.zeros(n, device=x.device, dtype=torch.float64)
     accum, weight, demo_accum, demo_weight = sums
     dummy = covered
     globe, ring = layer_sums if layer_sums is not None else (dummy, dummy)
-    total, block = x.numel(), 256
+    block = 256
     shares = dummy if sample_weight is None else sample_weight.reshape(n, plane).contiguous()
-    _scatter[(triton.cdiv(total, block),)](
-        x, y, valid, shares, values.contiguous(), score.contiguous(),
+    values_c = values.contiguous()
+    _scatter[(triton.cdiv(plane, block), n)](
+        x, y, valid, shares, values_c, score.contiguous(),
         dummy if demo is None else demo.contiguous(), dummy if cfa is None else cfa,
         dummy if labels is None else labels.contiguous(),
         accum, weight, dummy if demo_accum is None else demo_accum, dummy if demo_weight is None else demo_weight,
-        globe, ring, covered, total, plane, H=h, W=w, C=channels, SCORE_MAP=score.ndim == 2,
+        globe, ring, covered, plane, H=h, W=w, C=channels, SCORE_MAP=score.ndim == 2,
         CFA=cfa is not None, DEMO=demo is not None, LAYERS=labels is not None,
         GLOBE=layer_codes[0], NEAR=layer_codes[1], FAR=layer_codes[2], SW=sample_weight is not None, BLOCK=block,
         enable_fp_fusion=False)
     if bins is None:
         return covered
     bin_slots, bin_maps, bin_accum, bin_weight = bins
-    table = bin_slots.cpu().numpy()
+    table = bin_slots if isinstance(bin_slots, np.ndarray) else bin_slots.cpu().numpy()
     slots, bin_stride = table.shape[1], bin_accum[0].numel()
     bin_maps = bin_maps.contiguous()
     columns = 6 if cfa is not None else channels + 1
@@ -307,10 +387,9 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
         end = min(n, begin + chunk)
         part = stage[:end - begin]
         part.zero_()
-        count = (end - begin) * plane
-        _stage[(triton.cdiv(count, block),)](
+        _stage[(triton.cdiv(plane, block), end - begin)](
             x[begin:end], y[begin:end], valid[begin:end], shares[begin:end] if sample_weight is not None else dummy,
-            values[begin:end].contiguous(), dummy if cfa is None else cfa, part, count, plane, H=h, W=w, C=channels,
+            values_c[begin:end], dummy if cfa is None else cfa, part, plane, H=h, W=w, C=channels,
             NS=columns, CFA=cfa is not None, SW=sample_weight is not None, BLOCK=block, enable_fp_fusion=False)
         pairs = sorted((int(k), f, s) for f, row in enumerate(table[begin:end]) for s, k in enumerate(row) if k >= 0)
         if not pairs:
@@ -323,9 +402,9 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
         nr = len(runs)
         starts, bin_of = table_device[:nr + 1], table_device[nr + 1:2 * nr + 1]
         pair_frame, pair_slot = table_device[2 * nr + 1:2 * nr + 1 + len(pairs)], table_device[2 * nr + 1 + len(pairs):]
-        _bins[(triton.cdiv(plane, 32),)](
+        _bins[(triton.cdiv(plane, 128),)](
             part, starts, bin_of, pair_frame, pair_slot, bin_maps[begin:end], bin_accum, bin_weight,
-            nr, slots, bin_stride, plane, C=channels, NS=columns, CFA=cfa is not None, BLOCK=32, num_warps=1)
+            nr, slots, bin_stride, plane, C=channels, NS=columns, CFA=cfa is not None, BLOCK=128, num_warps=4)
     return covered
 
 
@@ -337,7 +416,7 @@ PARAMETERS = 28
 
 @triton.jit
 def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid, out_gain, out_globe, out_spin,
-               out_moved, total, plane, W: tl.constexpr, EXPLICIT: tl.constexpr, FIELD: tl.constexpr,
+               out_moved, plane, W: tl.constexpr, EXPLICIT: tl.constexpr, FIELD: tl.constexpr,
                TAPER: tl.constexpr, GAIN: tl.constexpr, GLOBE: tl.constexpr, PLACE: tl.constexpr, F32: tl.constexpr,
                BLOCK: tl.constexpr):
     """Rotating-globe map. The field mapping and the outputs are float64; the sphere intersection
@@ -396,8 +475,11 @@ def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid,
     r21 = r21.to(DT)
     r22 = r22.to(DT)
     t = t.to(DT)
-    nz = r20 * (xb * ia) + r21 * (yb * ia) + r22 * (zb * ic)
-    mu_src = nz / tl.maximum(tl.sqrt((xb * ia) * (xb * ia) + (yb * ia) * (yb * ia) + (zb * ic) * (zb * ic)), 1e-30)
+    xba = xb * ia
+    yba = yb * ia
+    zbc = zb * ic
+    nz = r20 * xba + r21 * yba + r22 * zbc
+    mu_src = nz / tl.maximum(tl.sqrt(xba * xba + yba * yba + zbc * zbc), 1e-30)
     on_globe = hit & (t == t) & (tl.abs(t) < float('inf')) & (nz >= -1e-12)
     # Radial projection onto the ellipsoid (the CPU longitude/latitude round trip).
     scale = tl.where(on_globe, tl.sqrt((xb * xb + yb * yb) / a2 + zb * zb / c2), float('nan'))
@@ -408,9 +490,12 @@ def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid,
         + tl.load(p + 21).to(DT) * zb
     ry = tl.load(p + 22).to(DT) * xb + tl.load(p + 23).to(DT) * yb \
         + tl.load(p + 24).to(DT) * zb
-    nz = tl.load(p + 25).to(DT) * (xb * ia) + tl.load(p + 26).to(DT) * (yb * ia) \
-        + tl.load(p + 27).to(DT) * (zb * ic)
-    nlen = tl.maximum(tl.sqrt((xb * ia) * (xb * ia) + (yb * ia) * (yb * ia) + (zb * ic) * (zb * ic)), 1e-30)
+    xba2 = xb * ia
+    yba2 = yb * ia
+    zbc2 = zb * ic
+    nz = tl.load(p + 25).to(DT) * xba2 + tl.load(p + 26).to(DT) * yba2 \
+        + tl.load(p + 27).to(DT) * zbc2
+    nlen = tl.maximum(tl.sqrt(xba2 * xba2 + yba2 * yba2 + zbc2 * zbc2), 1e-30)
     mu_ref = nz / nlen
     visible = (rx == rx) & (tl.abs(rx) < float('inf')) & (mu_ref >= -1e-12)
     # The spin displacement in sky coordinates: small, so float32 keeps it to ~1e-5 px.
@@ -466,7 +551,7 @@ def _globe_map(x_ptr, y_ptr, params_ptr, constants_ptr, out_x, out_y, out_valid,
 
 
 def globe_map(params, shape, globe, *, x=None, y=None, field=True, limb_taper=None, ld_power=None, dtype=None,
-              source_globe=False, placement=False):
+              source_globe=False, placement=False, constants=None):
     """Rotating-globe mapping for B poses (``params`` is (B, PARAMETERS)): x, y, valid of (B, h, w).
 
     With ``ld_power`` also each sample's limb-darkening gain (geometry.limb). The sphere
@@ -488,20 +573,21 @@ def globe_map(params, shape, globe, *, x=None, y=None, field=True, limb_taper=No
     explicit = x is not None
     if explicit:
         x, y = x.expand(n, h, w).contiguous(), y.expand(n, h, w).contiguous()
-    total, block = n * h * w, 256
-    a, c = globe.equatorial_radius_px, globe.polar_radius_px
-    # Float scalars would reach the kernel as fp32; constants travel as float64.
-    constants = torch.tensor([1 / (a * a), 1 / (c * c), a * a, c * c, 1. if limb_taper is None else float(limb_taper),
-                              0. if ld_power is None else float(ld_power), LD_MU_FLOOR],
-                             device=params.device, dtype=torch.float64)
+    block = 256
+    if constants is None:
+        a, c = globe.equatorial_radius_px, globe.polar_radius_px
+        # Float scalars would reach the kernel as fp32; constants travel as float64.
+        constants = torch.tensor([1 / (a * a), 1 / (c * c), a * a, c * c, 1. if limb_taper is None else float(limb_taper),
+                                  0. if ld_power is None else float(ld_power), LD_MU_FLOOR],
+                                 device=params.device, dtype=torch.float64)
     _globe_map[(triton.cdiv(h * w, block), n)](
         x if explicit else out_x, y if explicit else out_y, params.contiguous(), constants, out_x, out_y, out_valid,
-        out_gain, out_globe, out_spin, out_moved, total, h * w, W=w, EXPLICIT=explicit, FIELD=field,
+        out_gain, out_globe, out_spin, out_moved, h * w, W=w, EXPLICIT=explicit, FIELD=field,
         TAPER=limb_taper is not None, GAIN=ld_power is not None, GLOBE=source_globe, PLACE=placement,
         F32=(dtype or precision.GLOBE_MAP) == torch.float32, BLOCK=block, enable_fp_fusion=False)
-    out = (out_x, out_y, out_valid.bool()) + ((out_gain,) if ld_power is not None else ())
+    out = (out_x, out_y, out_valid.view(torch.bool)) + ((out_gain,) if ld_power is not None else ())
     out = out + ((out_spin, out_moved) if placement else ())
-    return out + ((out_globe.bool(),) if source_globe else ())
+    return out + ((out_globe.view(torch.bool),) if source_globe else ())
 
 
 @triton.jit
@@ -512,7 +598,7 @@ def _smoothstep(u):
 
 @triton.jit
 def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in_spin, in_moved, out_spin,
-                   out_moved, out_held, params_ptr, constants_ptr, plane, W: tl.constexpr, EXPLICIT: tl.constexpr,
+                   out_moved, out_held, out_ring, params_ptr, constants_ptr, plane, W: tl.constexpr, EXPLICIT: tl.constexpr,
                    FIELD: tl.constexpr, FRONT: tl.constexpr, MOTION: tl.constexpr, GAIN: tl.constexpr,
                    PLACE: tl.constexpr, CLEARANCE: tl.constexpr, BLOCK: tl.constexpr):
     """Saturn's additions to the globe map (TorchSaturnWarp.front_ring, ring_motion), fused.
@@ -526,7 +612,7 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in
     pixel = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     inside = pixel < plane
     i = tl.program_id(1).to(tl.int64) * plane + pixel
-    p = params_ptr + tl.program_id(1) * 17
+    p = params_ptr + tl.program_id(1) * 15
     if EXPLICIT:
         x = tl.load(x_ptr + i, inside, other=0.)
         y = tl.load(y_ptr + i, inside, other=0.)
@@ -569,11 +655,13 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in
             tl.store(out_gain + i, 1. + keep * (tl.load(in_gain + i, inside, other=1.) - 1.), inside)
         if PLACE:
             near = tl.minimum(r - inner, outer - r) * tl.load(constants_ptr + 10)
-            globe = 1. - _smoothstep(near / tl.load(constants_ptr + 25)) * (z >= 0).to(tl.float64)
+            ring_in = _smoothstep(near / tl.load(constants_ptr + 25)) * (z >= 0).to(tl.float64)
+            globe = 1. - ring_in
             applied = globe * tl.load(in_moved + i, inside, other=0.)
             tl.store(out_spin + i, globe * tl.load(in_spin + i, inside, other=0.), inside)
             tl.store(out_moved + i, keep * applied, inside)
             tl.store(out_held + i, cover * applied, inside)
+            tl.store(out_ring + i, ring_in, inside)
         ox = fx + keep * (ox - fx)
         oy = fy + keep * (oy - fy)
     elif GAIN:
@@ -606,16 +694,18 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in
 
 def saturn_extras(params, constants, out_x, out_y, gain, *, x=None, y=None, field, front, motion, clearance,
                   placement=None):
-    """Apply ``_saturn_extras`` to mapped (B, h, w) coordinates; returns new x, y, gain and
+    """Apply ``_saturn_extras`` to mapped (B, h, w) coordinates; returns new x, y, gain,
     ``placement`` (the globe map's (spin, moved) pair, then with the held part when the
-    near ring applies, or None)."""
+    near ring applies, or None), and ``ring`` (front_ring_inside when placement & front, else None)."""
     n, h, w = out_x.shape
     new_x, new_y = torch.empty_like(out_x), torch.empty_like(out_y)
     new_gain = torch.empty_like(gain) if gain is not None else new_x
     place = placement is not None and front
     spin, moved = (placement[0].contiguous(), placement[1].contiguous()) if place else (new_x, new_x)
-    new_spin, new_moved, new_held = ((torch.empty_like(spin), torch.empty_like(moved), torch.empty_like(moved))
-                                     if place else (new_x, new_x, new_x))
+    new_spin, new_moved, new_held, new_ring = (
+        (torch.empty_like(spin), torch.empty_like(moved), torch.empty_like(moved), torch.empty_like(moved))
+        if place else (new_x, new_x, new_x, new_x)
+    )
     explicit = x is not None
     if explicit:
         x, y = x.expand(n, h, w).contiguous(), y.expand(n, h, w).contiguous()
@@ -623,10 +713,11 @@ def saturn_extras(params, constants, out_x, out_y, gain, *, x=None, y=None, fiel
     _saturn_extras[(triton.cdiv(h * w, block), n)](
         x if explicit else out_x, y if explicit else out_y, out_x.contiguous(), out_y.contiguous(),
         gain.contiguous() if gain is not None else out_x, new_x, new_y, new_gain, spin, moved, new_spin, new_moved,
-        new_held, params, constants, h * w, W=w, EXPLICIT=explicit, FIELD=field, FRONT=front, MOTION=motion,
+        new_held, new_ring, params, constants, h * w, W=w, EXPLICIT=explicit, FIELD=field, FRONT=front, MOTION=motion,
         GAIN=gain is not None, PLACE=place, CLEARANCE=clearance, BLOCK=block, enable_fp_fusion=False)
     return (new_x, new_y, (new_gain if gain is not None else None),
-            (new_spin, new_moved, new_held) if place else placement)
+            (new_spin, new_moved, new_held) if place else placement,
+            new_ring if place else None)
 
 
 @triton.jit
@@ -650,17 +741,19 @@ def _clamped_bilinear(field, x, y, H: tl.constexpr, W: tl.constexpr, mask):
 
 
 @triton.jit
-def _invert(field_ptr, qx_ptr, qy_ptr, error_ptr, total, H: tl.constexpr, W: tl.constexpr,
+def _invert(field_ptr, qx_ptr, qy_ptr, error_ptr, plane, H: tl.constexpr, W: tl.constexpr,
             STEPS: tl.constexpr, BLOCK: tl.constexpr):
-    i = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
-    inside = i < total
-    frame = i // (H * W)
-    pixel = i % (H * W)
+    pixel = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
+    inside = pixel < plane
+    frame = tl.program_id(1).to(tl.int64)
+    i = frame * plane + pixel
     dtype = field_ptr.dtype.element_ty
-    x = (pixel % W).to(dtype)
-    y = (pixel // W).to(dtype)
-    ux = field_ptr + frame * (2 * H * W)
-    uy = ux + H * W
+    y_i = pixel // W
+    x_i = pixel - y_i * W
+    x = x_i.to(dtype)
+    y = y_i.to(dtype)
+    ux = field_ptr + frame * (2 * plane)
+    uy = ux + plane
     qx = x
     qy = y
     for _ in tl.static_range(STEPS):
@@ -686,7 +779,7 @@ def invert(field, steps=8):
     field = field.contiguous()
     qx = torch.empty((n, h, w), device=field.device, dtype=field.dtype)
     qy, error = torch.empty_like(qx), torch.empty_like(qx)
-    total, block = n * h * w, 256
-    _invert[(triton.cdiv(total, block),)](field, qx, qy, error, total, H=h, W=w, STEPS=steps, BLOCK=block,
-                                          enable_fp_fusion=False)
+    plane, block = h * w, 256
+    _invert[(triton.cdiv(plane, block), n)](field, qx, qy, error, plane, H=h, W=w, STEPS=steps, BLOCK=block,
+                                            enable_fp_fusion=False)
     return qx, qy, error
