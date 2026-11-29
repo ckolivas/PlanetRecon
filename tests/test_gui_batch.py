@@ -274,3 +274,24 @@ def test_opening_a_capture_clears_the_finished_queue(gui, tmp_path, monkeypatch)
     assert started and set(started) == {opened}
     assert not win.batch_active and not win.batch_items
     assert win.last_result.provenance['source']['path'] == str(opened)
+
+
+def test_batch_stacks_the_chosen_region_of_every_capture(gui, tmp_path):
+    app, win = gui
+    paths = [capture(tmp_path / 'first.ser'), capture(tmp_path / 'second.ser', scale=2000)]
+    output = tmp_path / 'output'
+    output.mkdir()
+    win.controls.fields['cadence_s'].setText('0.1')
+    small_frames(win)
+    win.controls.fields['region'].setText('8, 6, 32, 34')
+    assert win.start_batch(paths, output)
+    pump(app, lambda: not win.batch_active and win.export_worker is None, timeout=30)
+    assert [i.status for i in win.batch_items] == ['saved', 'saved']
+    for item in win.batch_items:
+        with tifffile.TiffFile(item.output) as image:
+            metadata = parse_tiff_description(image.pages[0].description)
+            assert image.asarray().shape[:2] == (34, 32)
+        assert metadata['result']['provenance']['config']['region'] == [8, 6, 32, 34]
+        # Each capture's preprocessing for the region is its own cache beside it.
+        assert item.source.with_name(f'{item.source.name}.region-8-6-32x34.planetrecon-preprocess.npz').is_file()
+    assert win.controls.fields['region'].text() == '8, 6, 32, 34'
