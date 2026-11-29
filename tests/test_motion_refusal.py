@@ -64,6 +64,27 @@ def test_later_tracking_failure_rejects_and_reports_the_frame():
     assert any(w.startswith('unresolved_tracking: 1 frames') for w in result.warnings)
 
 
+def test_untrackable_last_estimation_sample_is_rejected_and_reported():
+    # A capture's last accepted frame is a geometry sample; a corrupt one must not stop the run.
+    frames = np.array([sphere(i) for i in range(5)])
+    frames[4] = 1.
+    src = ArraySource(frames, bit_depth=32, timestamps=np.arange(5.))
+    result = stack_source(src, config())
+    assert not result.incomplete and result.n_used == 4 and result.n_rejected == 1
+    assert result.provenance['unresolved_tracking']['indices'] == [4]
+
+
+def test_untrackable_last_ring_sample_is_rejected_and_reported():
+    from test_ring_registration import source as ring_source, config as ring_config
+    good = ring_source('mono', [(0, 0), (1, -1), (-1, 2), (2, 1), (0, 0)])
+    frames = np.array([good.read_raw(i) for i in range(5)])
+    frames[4] = 1.
+    src = ArraySource(frames, bit_depth=32, timestamps=np.arange(5.))
+    result = stack_source(src, ring_config())
+    assert not result.incomplete and result.n_used == 4
+    assert result.provenance['unresolved_tracking']['indices'] == [4]
+
+
 def test_unresolved_saturn_ring_translation_cannot_supply_a_field_rate(monkeypatch):
     from test_ring_registration import source as ring_source, config as ring_config
     from planetrecon.pipeline.ring_align import RingRegistration

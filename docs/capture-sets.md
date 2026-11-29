@@ -92,8 +92,10 @@ ends with frames whose ring ansae are cut off by a hard vertical edge; screening
 rejects nearly all of them, but a few partly cut frames pass and their camera drift
 cannot be resolved. Tracking failures are not uncommon, so such frames are rejected
 and reported (`unresolved_tracking` in provenance, with their indices, and a warning)
-however many there are. Only a frame used to estimate the geometry stops the run when
-its drift is unresolved, since the geometry itself cannot then be established.
+however many there are. A geometry estimation sample (the first, middle and last
+accepted frames and the reference frame) is treated the same way; only when no sample
+besides the reference frame can be tracked does the run stop, since the geometry
+itself is then in doubt.
 
 ## Limits
 

@@ -690,16 +690,16 @@ def stack_source_geometry(
                            and diagnostics['radius'] > min(anchor_pose.cx-.5, w-.5-anchor_pose.cx,
                                anchor_pose.cy-.5, h-.5-anchor_pose.cy))
             if track_field:
-                diagnostics['registration'] = 'shared observed field; unresolved tracking stops the run'
+                diagnostics['registration'] = 'shared observed field; unresolved frames are rejected and reported'
             elif track_surface:
-                diagnostics['registration'] = 'shared visible surface; unresolved tracking stops the run'
+                diagnostics['registration'] = 'shared visible surface; unresolved frames are rejected and reported'
             elif track_translation:
                 diagnostics['registration'] = 'model-predicted reference plus Gaussian 1.5px subpixel translation'
             elif ring_registration is not None:
                 diagnostics['registration'] = (
-                    'exposed stationary rings; unresolved tracking stops the run'
+                    'exposed stationary rings; unresolved frames are rejected and reported'
                     if diagnostics['field_rate_rad_s'] == 0 else
-                    'exposed rings with interpolation-gated field tracking; unresolved tracking stops the run')
+                    'exposed rings with interpolation-gated field tracking; unresolved frames are rejected and reported')
             else:
                 diagnostics['registration'] = ('fixed centre (Saturn detector tracks)' if model.moon is not None
                                                else 'fixed centre (Saturn moving layers)')
@@ -778,9 +778,20 @@ def stack_source_geometry(
 
             # Diagnose the already-read estimation frames before emitting a reconstruction
             # preview or saving sums. Other frames are checked as they are read.
-            sampled_displacements = ({index: required_displacement(index, plane, frame)
+            # A sample other than the anchor that cannot be tracked (a corrupt frame that passed
+            # screening, often the capture's last) is rejected like any frame; only when none
+            # can be tracked is the geometry itself in doubt, and the run stops (or retries RGB).
+            unresolved.clear()
+            sampled_displacements = ({index: required_displacement(index, plane, frame, tolerate=True)
                                       for index, plane, frame in zip(sample_idx, sample_planes, sample_frames)}
                                      if ring_registration is not None or track_surface or track_field else {})
+            others = [index for index in sampled_displacements if index != anchor_index]
+            if others and all(index in unresolved for index in others):
+                feature = ('exposed rings' if ring_registration is not None else
+                           'shared observed field' if track_field else 'shared visible surface')
+                raise _UnresolvedMotion(f'Motion compensation cannot run: {feature} cannot constrain camera drift '
+                    f'at any geometry sample ({", ".join(str(i + 1) for i in others)}). Check the geometry and '
+                    'reference frame, or choose Motion model None for ordinary stacking.')
             break
         except _UnresolvedMotion:
             if not bayer or colour_retry:
@@ -1403,7 +1414,7 @@ def stack_source_geometry(
         "calibration_mode": (calibration.mode if calibration else "approximate-noise"),
         "geometry": diagnostics,
         "unresolved_tracking": {'frames': len(unresolved), 'indices': sorted(unresolved)[:1000],
-                                'policy': 'rejected and reported; only geometry estimation samples stop the run'},
+                                'policy': 'rejected and reported; the run stops only when no geometry sample besides the anchor can be tracked'},
         "layers": {
             "globe_coverage_mean": float(np.mean(globe_weight)),
             "ring_coverage_mean": float(np.mean(ring_weight)),

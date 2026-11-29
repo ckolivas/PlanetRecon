@@ -138,7 +138,7 @@ def test_cuda_cropped_field_stack_matches_the_cpu(colour):
     cpu = stack_source(source, cfg)
     gpu = stack_source(source, replace(cfg, device='gpu'))
     assert gpu.provenance['geometry']['registration'] == cpu.provenance['geometry']['registration'] == \
-        'shared observed field; unresolved tracking stops the run'
+        'shared observed field; unresolved frames are rejected and reported'
     assert gpu.backend == 'cuda' and gpu.n_used == cpu.n_used == 7
     np.testing.assert_array_equal(gpu.validity, cpu.validity)
     np.testing.assert_allclose(gpu.coverage, cpu.coverage, atol=2e-8, rtol=2e-9)

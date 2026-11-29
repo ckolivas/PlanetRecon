@@ -561,7 +561,7 @@ Off-detector padding cannot provide angular texture or authorize a motion run;
 an insufficient observed interior leaves the angle unresolved. For cropped discs
 in Field mode, camera drift is also fitted on shared observed interior pixels,
 excluding the rotated detector boundary, the sampled limb and their complete
-smoothing footprints. Unresolved matching stops the run. Explicit zero field
+smoothing footprints. Frames with unresolved matching are rejected. Explicit zero field
 rates retain ordinary static translation tracking.
 For automatic cropped-field rates, polar samples come directly from each frame
 about its fitted centre, using only circles observed in both frames. This avoids
@@ -599,10 +599,11 @@ support, peak and ambiguity checks; failure in every colour still stops the run.
 The colour proxy is bilinear RGB luminance for estimation only; original CFA
 pixels enter accumulation directly and existing green/cached quality weights
 are retained. Reference-support and colour-retry policies bind checkpoint identity.
-Weak or ambiguous matches of the frames used to estimate geometry stop the run with
-the frame number and a description of the unresolved tracking. Other frames whose
-drift cannot be resolved (corrupt or cut frames) are rejected and reported as
-`unresolved_tracking` with their indices, however many there are (see docs/capture-sets.md). This requires resolvable shared texture and correct supplied
+Frames whose drift cannot be resolved (corrupt or cut frames, including a geometry
+estimation sample such as a capture's last accepted frame) are rejected and reported
+as `unresolved_tracking` with their indices, however many there are (see
+docs/capture-sets.md). Only when no estimation sample besides the reference frame can
+be tracked does the run stop, since the geometry itself is then in doubt. This requires resolvable shared texture and correct supplied
 geometry; it does not determine an unknown rotation rate. Zero-spin tracking
 keeps its existing whole-image matcher. The configured centre anchors the reference
 frame; `max_shift_px` rejects excessive tracking displacement. Saturn without
