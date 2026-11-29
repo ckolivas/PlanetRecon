@@ -31,8 +31,9 @@ from planetrecon.runtime import apply_thread_limits, detected_thread_count
 CAPTURE_FILTER = 'Captures (*.ser *.avi *.h5 *.hdf5 *.planetrecon-set)'
 
 
-def _draw_arrow(painter, points, colour, head, label):
-    """An outlined polyline arrow from ``points[0]`` to its head at ``points[-1]``, labelled at the tail."""
+def _draw_arrow(painter, points, colour, head, label, label_at_head=False):
+    """An outlined polyline arrow from ``points[0]`` to its head at ``points[-1]``, labelled at the tail
+    (or just beyond the head)."""
     path = QPainterPath(points[0])
     for p in points[1:]:
         path.lineTo(p)
@@ -49,8 +50,9 @@ def _draw_arrow(painter, points, colour, head, label):
         painter.drawPath(path)
         painter.setBrush(pen_colour)
         painter.drawPolygon(triangle)
-    # Label beyond the tail, away from the head and the arc.
-    tail, after = points[0], points[min(3, len(points) - 1)]
+    # Label beyond the tail, away from the head and the arc (or beyond the head).
+    tail, after = ((points[-1], points[max(0, len(points) - 4)]) if label_at_head
+                   else (points[0], points[min(3, len(points) - 1)]))
     tx, ty = tail.x() - after.x(), tail.y() - after.y()
     norm = max(float(np.hypot(tx, ty)), 1e-9)
     metrics = painter.fontMetrics()
@@ -347,8 +349,9 @@ class MainWindow:
         self.motion_check = QCheckBox('Predicted motion')
         self.motion_check.setChecked(True)
         self.motion_check.setToolTip('After preprocessing, draw curved arrows showing the motion the current Geometry '
-                                     'settings predict: amber for surface rotation, cyan for field rotation. Check '
-                                     'them against the capture before stacking with a motion model.')
+                                     'settings predict: amber for surface rotation, cyan for field rotation, and a '
+                                     'green N toward the north pole (Flip pole turns it round). Check them against '
+                                     'the capture before stacking with a motion model.')
         self.motion_check.toggled.connect(self._draw)
         toolbar.addWidget(self.motion_check)
         self.moons_check = QCheckBox('Moons')
@@ -1439,13 +1442,17 @@ class MainWindow:
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         head = max(8., .03 * min(pixmap.width(), pixmap.height()))
+        colours = {'surface': (QColor(255, 176, 0), 'amber'), 'field': (QColor(0, 220, 255), 'cyan'),
+                   'north': (QColor(110, 240, 110), 'green')}
         for arrow in arrows:
-            colour = QColor(255, 176, 0) if arrow.kind == 'surface' else QColor(0, 220, 255)
-            _draw_arrow(painter, [point(x, y) for x, y in arrow.points], colour, head, arrow.label)
+            _draw_arrow(painter, [point(x, y) for x, y in arrow.points], colours[arrow.kind][0], head, arrow.label,
+                        label_at_head=arrow.kind == 'north')
         painter.end()
-        described = ', '.join(f'{a.label} ({"amber" if a.kind == "surface" else "cyan"})' for a in arrows)
+        described = ', '.join(f'{a.label} ({colours[a.kind][1]})' for a in arrows if a.kind != 'north')
+        north = ('North (green N) follows the pole position angle; Flip pole if it points the wrong way.'
+                 if any(a.kind == 'north' for a in arrows) else '')
         return ' '.join(filter(None, [f'Predicted motion: {described}; check against the capture.'
-                                      if arrows else '', *notes]))
+                                      if described else '', north, *notes]))
 
     # Stacking region -------------------------------------------------------------------------------
 

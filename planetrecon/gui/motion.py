@@ -11,7 +11,10 @@ prediction, for checking by eye that rotation was predicted the right way:
   globe model maps them); a nearly edge-on view is drawn tilted a little
   further so the arc stays curved;
 - field rotation (Field, Combined, Saturn) with a known rate: an arc outside
-  the disc pointing the way the field turns (``FieldOnlyModel``).
+  the disc pointing the way the field turns (``FieldOnlyModel``);
+- north (Surface, Combined, Saturn): a straight arrow beyond the limb toward the
+  projected north pole of the configured pole position angle (and, with field
+  rotation, the reference attitude), so a flipped pole visibly turns it round.
 
 Coordinates are detector pixel centres (x right, y down).
 """
@@ -34,11 +37,13 @@ SURFACE_SPAN_RAD = np.radians(55.)      # Longitudes either side of the central 
 # spin sense) so the arrow stays visibly curved.
 MIN_DRAWN_TILT_RAD = np.radians(17.)
 FIELD_SPAN_RAD = np.radians(100.)
+NORTH_LENGTH = .4         # Of the equatorial radius.
+MIN_POLE_TILT = .05       # Projected pole axis below this fraction of the radius: a pole-on view.
 
 
 @dataclass
 class MotionArrow:
-    kind: str          # 'surface' or 'field'
+    kind: str          # 'surface', 'field' or 'north'
     points: np.ndarray  # (n, 2) detector x, y; the arrow head is at the last point
     label: str
 
@@ -51,6 +56,35 @@ def _orient(points, velocity):
     """Order ``points`` so the path runs along ``velocity`` (n, 2) on average."""
     tangent = np.gradient(points, axis=0)
     return points if np.sum(tangent * velocity) >= 0 else points[::-1]
+
+
+def _north_arrow(config, cx, cy, radius, shape):
+    """A MotionArrow from just beyond the limb toward north, or None for a pole-on view."""
+    sub_lat = config.sub_obs_lat_rad if config.sub_obs_lat_rad is not None else 0.
+    globe = globe_for_config(radius, config.flattening, config.pole_pa_rad, sub_lat, 0., 0., 0.)
+    px, py, _, _ = body_to_sky(0., np.pi / 2, globe, 0.)  # The north pole, seen or behind the disc.
+    length = float(np.hypot(px, py))
+    if length < MIN_POLE_TILT * radius:
+        return None
+    if config.geometry_mode in ('combined', 'saturn'):
+        px, py = field_rotate_sky(px, py, config.field_angle0_rad)
+    ux, uy = float(px) / length, float(py) / length
+    start = radius * 1.04 + 2.
+    if config.geometry_mode == 'saturn' and config.ring_outer_radius_px is not None:
+        # The rings reach this far along the pole axis when tipped toward us.
+        start = max(start, config.ring_outer_radius_px * abs(np.sin(sub_lat)) * 1.05 + 3.)
+    stop = start + NORTH_LENGTH * radius
+    if shape is not None:
+        def inside(distance, margin=4.):
+            x, y = sky_to_detector(ux * distance, uy * distance, cx, cy)
+            return margin <= x < shape[1] - margin and margin <= y < shape[0] - margin
+        # Shorter beyond the limb when the detector ends close to it, else on the disc.
+        stop = next((start + f * radius for f in (NORTH_LENGTH, .3, .2) if inside(start + f * radius)), None)
+        if stop is None:
+            start, stop = .25 * radius, .25 * radius + NORTH_LENGTH * radius
+    distance = np.linspace(start, stop, 8)
+    x, y = sky_to_detector(ux * distance, uy * distance, cx, cy)
+    return MotionArrow('north', np.column_stack([x, y]), 'N')
 
 
 def predicted_motion(config, shape=None):
@@ -93,6 +127,11 @@ def predicted_motion(config, shape=None):
                 velocity = np.column_stack([lx[keep] - x[keep], ly[keep] - y[keep]])
                 arrows.append(MotionArrow('surface', _orient(points, velocity),
                                           f'surface {_per_hour(rate)}'))
+        north = _north_arrow(config, cx, cy, radius, shape)
+        if north is not None:
+            arrows.append(north)
+        else:
+            notes.append('Pole-on view: no north direction to show.')
     if mode in ('field', 'combined', 'saturn'):
         rate = config.field_rate_rad_s
         if rate is None:

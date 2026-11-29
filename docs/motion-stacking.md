@@ -12,9 +12,13 @@ by eye before stacking: an amber curved arrow along a latitude of the visible
 hemisphere shows which way surface features move, and a cyan arc outside the
 disc shows which way the field turns when its rate is known. Directions come
 from the stack's own globe and field models; a nearly edge-on view is drawn
-tilted to at least 17 degrees so the arc stays curved. The arrows follow
-changes to the Geometry controls (for example a reversed rotation or a pole
-flipped by 180 degrees).
+tilted to at least 17 degrees so the arc stays curved. With a globe model
+(Surface, Combined, Saturn) a green **N** arrow points from just beyond the limb
+toward the projected north pole (through the reference field attitude), shorter
+when the frame ends near the limb and on the disc when there is no room. The
+arrows follow changes to the Geometry controls: **Flip pole** turns the N arrow
+round, and with it the surface arrow. For Saturn, north is the end away from the
+near ring when the Earth is south of the ring plane, and toward it when north.
 
 The new **Automatic motion reference** choice defaults to **Good frames near
 capture midpoint**. From the screened frames in the middle 20% of elapsed
