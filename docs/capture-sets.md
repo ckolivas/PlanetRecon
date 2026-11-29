@@ -103,5 +103,5 @@ itself is then in doubt.
   rate of 0 stacks a still target with orientation matching).
 - Captures should be of the same filter: frames are summed as recorded, and the
   stacked brightness is a frame-weighted mean of the captures.
-- Moons are not stacked separately with planet rotation models, so they trail over a
-  long set as over a long single capture.
+- Moons are stacked on their own positions across the set (docs/moons.md); a set of 10
+  minutes or more fits each moon's orbital drift with a quadratic.

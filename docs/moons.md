@@ -2,9 +2,9 @@
 
 **Stack moons separately** (`--moon-stacking`, `ReconstructionConfig(moon_stacking=True)`;
 on by default) finds moons clear of the planet's glow, tracks them and stacks each on its
-own position. It applies to ordinary stacking, with or without alignment points. It does
-not apply with planet rotation models (field, surface, combined, Saturn), where the result
-provenance records `moons.skipped`.
+own position. It applies to ordinary stacking and to the motion models (field, surface,
+combined, Saturn, capture sets), with or without alignment points. It is skipped for a
+surface that fills the frame, where `moons.skipped` says so.
 
 ## Why moons blur when registered with the planet
 
@@ -76,6 +76,39 @@ own positions gives about 5.0-5.5 px.
 Moon definitions and window sums are part of the stack checkpoint, so a resumed stack
 continues the same moons. Checkpoints written before moon stacking existed do not resume.
 
+## With a motion model
+
+A motion model maps each frame to the output by its pose: the planet's centre (camera
+drift included) and, for the sky around the planet, a turn about that centre by the
+difference between the frame's field angle and the output's (field rotation, and a
+capture set's orientation offsets; none when the model applies no field angle). Moons
+use the same mapping, as a placement per frame (output pixels to detector pixels: a turn
+and a translation) in place of ordinary stacking's translation:
+
+- Calibration frames are placed on output pixels by their tracked poses for the
+  detection image, and moon positions are measured on the detector and turned back to
+  output axes, so drift, neighbour tilt and gains are calibrated as in ordinary stacking.
+  Each calibration frame's camera drift is tracked once, as the stack tracks it, and
+  reused while stacking.
+- While stacking, each moon's predicted detector position is its drift model placed by
+  the frame's pose; its measured deviation is turned to output axes and back. The window
+  itself is sampled by translation: a moon a few pixels across turned by the frame's
+  field turn about its own centre is unchanged.
+- The output epoch is the stack's (`reference_epoch_s`), and moons are composited at
+  their positions then, on the output pixels the planet is stacked on.
+
+Alignment point centres (on the anchor frame's geometry) are mapped to output pixels
+before moons near them are excluded.
+
+On 2026-11-24-1102_6-CK-L3-Sat (every 25th frame, 2153 selected; Saturn model,
+alignment points, Fourier weighting, CUDA) five moons were found. Planet-registered they
+stacked to 9.2-12.9 px FWHM; on their own positions three came out at 5.4-5.9 px (ordinary
+stacking of the same frames: 5.3-6.1 px), the brightest (Titan's disc) at 10.7 px and an
+SNR-10 moon beyond the ring tip at 3.2 px. Each bright moon keeps a faint extension
+below and to its right in both stacks: it is in the frames (these moons are about 550 px
+off-axis), not a registration error; their positions relative to Saturn move smoothly by
+about 2 px over the 6-minute capture with 1.8-2.4 px of seeing scatter.
+
 ## Provenance
 
 `moons` in the result provenance records the calibration frame count, output epoch, the
@@ -98,8 +131,8 @@ Each arrow approaches from the side away from the planet (the brightness-weighte
 what stands above the sky). It turns in 30-degree steps until the whole arrow fits in the
 frame, and stops 1.5 FWHM (at least 2% of the image's shorter side) short of the moon so
 its light stays visible. The Input view shows a single frame, where moons are not at their
-output positions, so it has no moon arrows. When moon stacking was skipped (planet
-rotation models), the preview notes why.
+output positions, so it has no moon arrows. When moon stacking was skipped (a surface
+filling the frame), the preview notes why.
 
 ## Validation
 

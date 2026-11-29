@@ -224,8 +224,6 @@ def _stack_source(
             selection=selection, cache_status=cache_status, reference_selection=reference_selection,
         )
         result.warnings = fallback_warnings + list(result.warnings)
-        result.provenance['moons'] = ({'enabled': True, 'skipped': 'not available with planet rotation models'}
-                                      if config.moon_stacking else {'enabled': False})
         return result
     if hasattr(source, 'member_ranges'):
         raise ValueError('A capture set is stacked with a motion model, which matches each capture to the '

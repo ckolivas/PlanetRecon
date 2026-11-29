@@ -216,3 +216,87 @@ def test_hot_pixel_fixed_on_the_detector_is_not_stacked_as_a_moon(tmp_path):
     detail = on.provenance['moons']
     assert not any(abs(m['detected_at'][0] - 55) < 3 and abs(m['detected_at'][1] - 230) < 3 for m in detail['moons'])
     assert any(d['reason'].startswith('fixed on the detector') for d in detail['too_faint'])
+
+
+def turning_capture(tmp_path, rate, *, kind='mono', seed=5):
+    """A planet turning by the field rotation about its centre, a bright moon 100 px out drifting along
+    its orbit and tilted by its own seeing, and camera drift: frames rendered as the Field model maps them."""
+    from planetrecon.geometry.model import FieldOnlyModel, render_observed
+    from planetrecon.geometry.pose import FramePose
+    rng = np.random.default_rng(seed)
+    yy, xx = np.indices((H, W))
+    disc = ((xx - 50) / 22) ** 2 + ((yy - 48) / 22) ** 2 < 1
+    planet = gaussian_filter(disc * (3000 + 600 * np.cos(yy / 2.5) + 300 * np.cos(xx / 3.)
+                                     + 400 * np.sin((xx + yy) / 4.)), 1.)
+    times = np.arange(N) / 100.
+    t_ref = float(times.mean())
+    drift = 6. * (times - t_ref) / np.ptp(times)
+    field = FieldOnlyModel()
+    reference = FramePose(t_ref, 0., 50.5, 48.5)
+    frames = []
+    for k, t in enumerate(times):
+        pose = FramePose(float(t), rate * (t - t_ref), 50.5, 48.5)
+        g = rng.normal(0, 1., 2)
+        scene = ndshift(render_observed(planet, field, pose, reference), g, order=1)
+        x, y, _ = field.src_to_ref(np.array([BRIGHT[1] + drift[k] + .5]), np.array([BRIGHT[0] + .5]), reference, pose)
+        tilt = rng.normal(0, 1.5, 2)
+        scene = scene + spot(y[0] - .5 + g[0] + tilt[0], x[0] - .5 + g[1] + tilt[1], 400.)
+        frames.append(np.clip(scene + 100 + rng.normal(0, 20, scene.shape), 0, 65535).astype('u2'))
+    ticks = (times * 1e7).astype('<i8') + 638000000000000000
+    frames = np.stack(frames)
+    if kind == 'bayer':
+        frames[:, ::2, ::2] = (frames[:, ::2, ::2] * .8).astype('u2')
+        return write_ser(tmp_path / 'turning.ser', frames, color_id=8, timestamps=ticks), t_ref
+    return write_ser(tmp_path / 'turning.ser', frames, timestamps=ticks), t_ref
+
+
+def field_config(rate, t_ref, **kwargs):
+    return config(geometry_mode='field', field_center_x=50.5, field_center_y=48.5, equatorial_radius_px=22.,
+                  field_rate_rad_s=rate, reference_epoch_s=t_ref, max_shift_px=10., **kwargs)
+
+
+@pytest.mark.parametrize('device', ['cpu', 'cuda'])
+def test_moons_are_stacked_on_their_own_positions_with_a_motion_model(tmp_path, device):
+    if device == 'cuda':
+        torch = pytest.importorskip('torch')
+        if not torch.cuda.is_available():
+            pytest.skip('CUDA unavailable')
+    rate = np.radians(2.) / ((N - 1) / 100.)  # 2 degrees over the capture: 3.5 px at the moon.
+    path, t_ref = turning_capture(tmp_path, rate)
+    cfg = field_config(rate, t_ref, device='gpu' if device == 'cuda' else 'cpu')
+    with SERSource(path) as source:
+        preprocess_source(source, cfg)
+        on = stack_source(source, cfg)
+        off = stack_source(source, replace(cfg, moon_stacking=False))
+    assert on.backend == device
+    detail = on.provenance['moons']
+    assert detail['enabled'] and detail['stacked'] == 1 and 'field turn' in detail['registration']
+    bright = detail['moons'][0]
+    # Placed where the moon was at the output epoch, in output pixels: the centre of the planet-
+    # registered moon's arc (the output is registered on the anchor frame, with its own jitter).
+    assert np.allclose(bright['output_position_px'], moons.centroid(off.image, *BRIGHT, 3., 14), atol=.3)
+    assert bright['drift_px_per_min'][1] == pytest.approx(6. / (N - 1) * 100 * 60, rel=.15)
+    assert bright['gain'] > .9 and 1.1 < bright['seeing_jitter_px'] < 1.9
+    assert peak(on.image, *BRIGHT) > 1.8 * peak(off.image, *BRIGHT)
+    assert flux(on.image, *BRIGHT) == pytest.approx(flux(off.image, *BRIGHT), rel=.03)
+    assert bright['stacked_fwhm_px'] < .7 * bright['planet_registered_fwhm_px']
+    # The planet itself is the motion model's stack (GPU sums agree to rounding).
+    np.testing.assert_allclose(on.image[20:76, 20:80], off.image[20:76, 20:80], rtol=1e-12, atol=0)
+
+
+def test_motion_model_moons_resume_from_a_checkpoint(tmp_path):
+    rate = np.radians(2.) / ((N - 1) / 100.)
+    path, t_ref = turning_capture(tmp_path, rate)
+    cfg = field_config(rate, t_ref, batch_frames=40)
+    checkpoint = tmp_path / 'state.npz'
+    with SERSource(path) as source:
+        preprocess_source(source, cfg)
+        whole = stack_source(source, cfg)
+        stops = []
+        partial = stack_source(source, cfg, state_checkpoint=checkpoint,
+                               should_cancel=lambda: len(stops) > 0,
+                               on_event=lambda result, info: stops.append(1) if result.stage == 'baseline' else None)
+        assert partial.incomplete
+        resumed = stack_source(source, cfg, resume_from=checkpoint)
+    assert resumed.provenance['moons']['stacked'] == 1
+    np.testing.assert_allclose(resumed.image, whole.image, rtol=1e-12, atol=1e-9)

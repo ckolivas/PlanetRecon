@@ -36,7 +36,7 @@ from dataclasses import dataclass, field
 from functools import lru_cache
 
 import numpy as np
-from scipy.ndimage import distance_transform_edt, gaussian_filter, maximum_filter, median_filter
+from scipy.ndimage import affine_transform, distance_transform_edt, gaussian_filter, maximum_filter, median_filter
 
 VERSION = 1
 METHOD = ('compact sources clear of the glow found on a planet-registered stack of calibration frames; '
@@ -52,6 +52,40 @@ MAX_MOONS = 16
 QUADRATIC_S = 600.  # captures at least this long fit curved tracks
 OUTLIER_SIGMA = 4.  # a deviation beyond this many standard deviations is not a moon position
 NEIGHBOUR_SOFTNESS = 1.5  # px; width of the hand-over between neighbouring moons
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Where a frame puts reference (output) pixels on its detector: ``detector = matrix @ ref + offset``,
+    positions (y, x). The planet's registration as a translation, or, with a motion model, the
+    sky's field turn about the planet's centre and the camera drift."""
+    matrix: np.ndarray
+    offset: np.ndarray
+
+    @classmethod
+    def of(cls, shift):
+        """A Placement as is; a global shift (sx, sy) as a translation."""
+        if isinstance(shift, Placement):
+            return shift
+        return cls(np.eye(2), np.array([float(shift[1]), float(shift[0])]))
+
+    @property
+    def translation(self):
+        return bool(np.array_equal(self.matrix, np.eye(2)))
+
+    def detector(self, ref):
+        """Detector positions (..., 2) of reference positions (..., 2)."""
+        return np.asarray(ref, dtype=np.float64) @ self.matrix.T + self.offset
+
+    def reference(self, detector):
+        return (np.asarray(detector, dtype=np.float64) - self.offset) @ np.linalg.inv(self.matrix).T
+
+    def to_reference_vector(self, vector):
+        """A detector displacement (..., 2) as a reference displacement."""
+        return np.asarray(vector, dtype=np.float64) @ np.linalg.inv(self.matrix).T
+
+    def to_detector_vector(self, vector):
+        return np.asarray(vector, dtype=np.float64) @ self.matrix.T
 
 
 @dataclass
@@ -184,6 +218,18 @@ def _shifted(plane, dy, dx):
             out[y0:y1, x0:x1] += (wy * wx) * plane[y0 + oy:y1 + oy, x0 + ox:x1 + ox]
             support[y0:y1, x0:x1] += wy * wx
     return out, support
+
+
+def _placed(plane, placement):
+    """``plane`` resampled onto reference pixels by ``placement`` (bilinear, zero outside), and its
+    support; a translation is ``_shifted``."""
+    if placement.translation:
+        return _shifted(plane, -placement.offset[0], -placement.offset[1])
+    plane = np.asarray(plane, dtype=np.float64)
+    moved = affine_transform(plane, placement.matrix, placement.offset, order=1, mode='constant', cval=0.)
+    support = affine_transform(np.ones_like(plane), placement.matrix, placement.offset, order=1,
+                               mode='constant', cval=0.)
+    return moved, support
 
 
 def pull(plane, sy, sx, radius, cy, cx):
@@ -320,7 +366,7 @@ def _clipped_variance(residual):
 def calibrate(candidates, frames, t_out, *, blank=None, real_time=True, seed=0):
     """Moons from candidates and calibration frames.
 
-    ``frames()`` yields (time, global shift (sx, sy), plane) afresh on every
+    ``frames()`` yields (time, global shift (sx, sy) or Placement, plane) afresh on every
     call; it is read twice: to track the moons, then to measure how far
     centroids stray on noise alone. For that a copy of the brightest moon's
     profile, at each moon's own brightness, is placed in clear sky at
@@ -336,25 +382,30 @@ def calibrate(candidates, frames, t_out, *, blank=None, real_time=True, seed=0):
     tracks = [[] for _ in candidates]
     profiles = [np.zeros((2 * c['half'] + 1,) * 2) for c in candidates]
     counts = np.zeros(len(candidates))
-    times, shifts = [], []
+    times = []
+    detected = [[] for _ in candidates]  # Detector positions, for the hot-pixel test.
     for t, shift, plane in frames():
         times.append(t)
-        shifts.append((shift[1], shift[0]))
+        place = Placement.of(shift)
         for k, c in enumerate(candidates):
-            full = centroid(plane, c['y'] + shift[1], c['x'] + shift[0], c['sigma'], c['half'])
+            start = place.detector((c['y'], c['x']))
+            full = centroid(plane, start[0], start[1], c['sigma'], c['half'])
             if full is None:
                 tracks[k].append((np.nan,) * 6)
+                detected[k].append((np.nan, np.nan))
                 continue
             even = centroid(plane, *full, c['sigma'], c['half'], parity=0)
             odd = centroid(plane, *full, c['sigma'], c['half'], parity=1)
-            halves = (even + odd) if even is not None and odd is not None else (np.nan,) * 4
-            tracks[k].append((full[0] - shift[1], full[1] - shift[0], *halves))
+            # Half-centroid differences measure noise; their axes are the reference axes too.
+            halves = ((*place.to_reference_vector(even), *place.to_reference_vector(odd))
+                      if even is not None and odd is not None else (np.nan,) * 4)
+            tracks[k].append((*place.reference(full), *halves))
+            detected[k].append(full)
             window = pull(plane, full[0], full[1], c['half'], 0, 0)
             if window is not None:
                 profiles[k] += window
                 counts[k] += 1
     times = np.asarray(times, dtype=np.float64) - t_out
-    shifts = np.asarray(shifts, dtype=np.float64).reshape(-1, 2)
     span = float(np.ptp(times)) if len(times) else 0.
     degree = 2 if real_time and span >= QUADRATIC_S else 1
     fits, dropped = [], []
@@ -370,7 +421,8 @@ def calibrate(candidates, frames, t_out, *, blank=None, real_time=True, seed=0):
         keep = keep_y & keep_x
         # A moon moves across the detector with the planet; a hot pixel or
         # sensor defect stays put while the planet moves past it.
-        if keep.sum() >= MIN_MEASURED and (np.sum((track[keep, :2] + shifts[keep]).var(0))
+        on_detector = np.asarray(detected[k], dtype=np.float64).reshape(-1, 2)
+        if keep.sum() >= MIN_MEASURED and (np.sum(on_detector[keep].var(0))
                                            < .5 * np.sum(track[keep, :2].var(0))):
             dropped.append({'y': c['y'], 'x': c['x'], 'snr': c['snr'],
                             'reason': 'fixed on the detector (hot pixel or sensor defect)'})
@@ -522,17 +574,19 @@ class MoonStack:
         return self.follow([calibrated for _, calibrated, _, _ in frames], plan, flat)
 
     def plan(self, frames, shape):
-        """Predicted positions (G, M, 2) of every moon in frames [(index, global shift (x, y))] and,
-        per moon, its centroid windows' top-left corners (G, 2) and whether they fit in ``shape``."""
+        """Predicted detector positions (G, M, 2) of every moon in frames [(index, global shift (x, y)
+        or Placement)] and, per moon, its centroid windows' top-left corners (G, 2) and whether they
+        fit in ``shape``. The frames' placements come last."""
         t = np.array([self.times[index] - self.t_out for index, _ in frames])
-        shift = np.array([(s[1], s[0]) for _, s in frames], dtype=np.float64)
-        predicted = np.stack([np.stack(moon.relative(t), -1) for moon in self.moons], 1) + shift[:, None, :]
+        places = [Placement.of(s) for _, s in frames]
+        relative = np.stack([np.stack(moon.relative(t), -1) for moon in self.moons], 1)
+        predicted = np.stack([place.detector(rows) for place, rows in zip(places, relative)])
         boxes = []
         for k, moon in enumerate(self.moons):
             centre = np.array([[int(round(v)) for v in point] for point in predicted[:, k]]).reshape(-1, 2)
             inside = ((centre - moon.half >= 0) & (centre + moon.half < np.array(shape))).all(axis=1)
             boxes.append((centre - moon.half, inside))
-        return predicted, boxes
+        return predicted, boxes, places
 
     def device_windows(self, planes, plan, upload=None):
         """Every fitting centroid window of device planes (G, h, w), flattened by moon, then frame:
@@ -561,8 +615,12 @@ class MoonStack:
 
     def follow(self, calibrated, plan, flat):
         """Per frame, per moon (window, weight, own tilt followed) from the centroid windows ``flat``."""
-        predicted, boxes = plan
+        predicted, boxes, places = plan
         G, M = predicted.shape[:2]
+        turned = not all(place.translation for place in places)
+        if turned:
+            matrices = np.stack([place.matrix for place in places])
+            inverses = np.linalg.inv(matrices)
         measured = np.full((G, M, 2), np.nan)
         start = 0
         for k, (moon, (corner, inside)) in enumerate(zip(self.moons, boxes)):
@@ -575,6 +633,9 @@ class MoonStack:
             y, x = centroids(windows, predicted[inside, k, 0] - centre[:, 0], predicted[inside, k, 1] - centre[:, 1],
                              moon.sigma, moon.half)
             deviation = np.stack([centre[:, 0] + y, centre[:, 1] + x], -1) - predicted[inside, k]
+            if turned:
+                # Drift, neighbours and gains were calibrated on reference axes.
+                deviation = np.einsum('fij,fj->fi', inverses[inside], deviation)
             limit = OUTLIER_SIGMA * (moon.detail.get('seeing_jitter_px', 0.) ** 2
                                      + moon.detail.get('centroid_noise_px', 0.) ** 2) ** .5 + 1.
             ok = np.isfinite(deviation).all(axis=1) & (np.hypot(*deviation.T) <= limit)
@@ -588,6 +649,10 @@ class MoonStack:
             for j, beta in moon.coupling.items():
                 shared += np.asarray(beta) * known[:, j]
             move = shared + np.where(followed[:, k, None], moon.gain * (known[:, k] - shared), 0.)
+            if turned:
+                move = np.einsum('fij,fj->fi', matrices, move)
+            # The window is sampled by translation: a compact moon turns by the frame's small
+            # field turn about its own centre, which does not move it.
             sy = predicted[:, k, 0] + move[:, 0] - moon.y
             sx = predicted[:, k, 1] + move[:, 1] - moon.x
             for f, (add, wt) in enumerate(self._windows(calibrated, moon, sy, sx)):
@@ -686,12 +751,26 @@ class MoonStack:
 
 def setup(indices, read, correlate, reference, max_shift, times, t_out, *, real_time=True,
           points=(), point_reach=0., progress=None, check_cancel=None, plan=None):
-    """Find and calibrate moons from up to MOON_FRAMES of ``indices``.
+    """Find and calibrate moons from up to MOON_FRAMES of ``indices``, registered by translation.
 
     ``read(index)`` returns (measurement plane as a NumPy array, registration
     plane for ``correlate``). ``plan`` (optional) is told each pass's reading
     order first, e.g. to read ahead. Returns (moons, summary).
     """
+    def place(index):
+        plane, registration = read(index)
+        s = correlate(reference, registration)
+        if not np.all(np.isfinite(s)) or max(abs(float(v)) for v in s) > max_shift:
+            return plane, None
+        return plane, Placement.of((float(s[0]), float(s[1])))
+    return setup_placed(indices, place, times, t_out, real_time=real_time, points=points,
+                        point_reach=point_reach, progress=progress, check_cancel=check_cancel, plan=plan)
+
+
+def setup_placed(indices, read, times, t_out, *, real_time=True, points=(), point_reach=0., progress=None,
+                 check_cancel=None, plan=None):
+    """``setup`` with ``read(index)`` returning (measurement plane, Placement or None when the
+    frame's registration failed): the planet's registration by any motion model."""
     plan = plan or (lambda order: None)
     indices = spread(indices, MOON_FRAMES)
     shifts = {}
@@ -700,15 +779,13 @@ def setup(indices, read, correlate, reference, max_shift, times, t_out, *, real_
     for step, index in enumerate(indices):
         if check_cancel is not None:
             check_cancel()
-        plane, registration = read(int(index))
-        s = correlate(reference, registration)
+        plane, s = read(int(index))
         if progress is not None:
             progress('Finding moons', step + 1, len(indices))
-        if not np.all(np.isfinite(s)) or max(abs(float(v)) for v in s) > max_shift:
+        if s is None:
             continue
-        s = (float(s[0]), float(s[1]))
         shifts[int(index)] = s
-        moved, cover = _shifted(plane, -s[1], -s[0])
+        moved, cover = _placed(plane, s)
         accum = moved if accum is None else accum + moved
         support = cover if support is None else support + cover
     summary = {'calibration_frames': len(shifts), 'output_epoch_s' if real_time else 'output_epoch_frame': t_out}

@@ -50,9 +50,9 @@ def test_strided_previews_place_arrows_in_detector_pixels():
 
 def test_no_moons_or_skipped_moon_stacking():
     assert moon_markers({}, scene()) == ([], [])
-    markers, notes = moon_markers({'moons': {'enabled': True, 'skipped': 'not available with planet rotation models'}},
+    markers, notes = moon_markers({'moons': {'enabled': True, 'skipped': 'the surface fills the frame'}},
                                   scene())
-    assert markers == [] and 'planet rotation models' in notes[0]
+    assert markers == [] and 'the surface fills the frame' in notes[0]
     assert moon_positions({'moons': {'enabled': False}}) == []
 
 

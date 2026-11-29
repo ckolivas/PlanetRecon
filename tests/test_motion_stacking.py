@@ -71,9 +71,10 @@ def test_stack_motion_reference_cutoff_and_resume(tmp_path, mode):
         expected = source.read_raw(0).astype(float)
         np.testing.assert_allclose(result.image[25:39, 33:47], expected[25:39, 33:47], atol=1e-7)
         stop = False
-        def event(_, info):
+        def event(result, info):
             nonlocal stop
-            stop = info.get('n_processed', 0) >= 2
+            # Stacked frames, not moon setup progress.
+            stop = result.stage != 'setup' and info.get('n_processed', 0) >= 2
         checkpoint = tmp_path/'motion.npz'
         partial = stack_source(source, cfg, state_checkpoint=checkpoint,
                                should_cancel=lambda: stop, on_event=event)

@@ -463,7 +463,8 @@ along their orbits, so registered with the planet they blur to about twice their
 Each moon follows its orbital drift and as much of its measured tilt as its brightness
 allows; a moon too faint to measure borrows brighter neighbours' tilt instead of
 following its own noise. Moons in the glow of the planet or rings keep the planet's
-alignment. Not used with planet rotation models; see `docs/moons.md`.
+alignment. With a motion model (Field, Surface, Combined, Saturn) each frame is placed as
+the model places the sky, field turn and camera drift included; see `docs/moons.md`.
 
 A finished stack reports its **stack quality** under the result (and in the
 command-line output, beneath each capture in the batch queue, and the result

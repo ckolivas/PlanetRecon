@@ -89,7 +89,7 @@ def test_pipeline_local_motion_changes_samples_and_resumes(tmp_path,mode,colour)
         stop=False
         def event(r,info):
             nonlocal stop
-            stop=info['n_processed']>=2 if r.stage!='cache_ready' else False
+            stop=info['n_processed']>=2 if r.stage not in ('cache_ready','setup') else False
         partial=stack_source(src,cfg,preprocessing=selection,on_event=event,should_cancel=lambda:stop,state_checkpoint=state)
         assert partial.incomplete
         resumed=stack_source(src,cfg,preprocessing=selection,resume_from=state)
@@ -148,7 +148,7 @@ def test_cuda_local_resume_can_continue_on_cpu(tmp_path,monkeypatch):
         state=tmp_path/'state.npz';stop=False
         def event(result,info):
             nonlocal stop
-            stop=result.stage!='cache_ready' and info.get('n_processed',0)>=2
+            stop=result.stage not in ('cache_ready','setup') and info.get('n_processed',0)>=2
         partial=stack_source(source,cfg,preprocessing=selection,state_checkpoint=state,on_event=event,should_cancel=lambda:stop)
         assert partial.incomplete and partial.n_used==2
         resumed=stack_source(source,cfg,preprocessing=selection,resume_from=state)

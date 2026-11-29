@@ -883,6 +883,25 @@ def stack_source_geometry(
                 observed[k] = replace(pose,cx=pose.cx+dx,cy=pose.cy+dy), colour_planes[j]
         return observed
 
+    def frame_drift(index, frame):
+        """A frame's camera drift (dx, dy), measured as stacking measures it; drift tracked by a
+        feature is kept for stacking, so it is measured once."""
+        index = int(index)
+        if index in sampled_displacements or index == anchor_index:
+            return sampled_displacements.get(index, (0., 0.))
+        if gpu_planes is not None:
+            _, _, _, planes = group_planes([frame])
+            return group_displacements([index], planes, [frame])[0]
+        plane = _alignment_plane(demosaic(frame), 'RGB') if colour_retry else _alignment_plane(frame, color)
+        if ring_registration is not None or track_surface or track_field:
+            sampled_displacements[index] = required_displacement(index, plane, frame, tolerate=True)
+            return sampled_displacements[index]
+        if track_translation:
+            predicted = (anchor_plane if static_attitude else
+                         render_observed(anchor_plane, model, poses[index], anchor_pose))
+            return phase_correlation_shift(predicted, plane)
+        return 0., 0.
+
     registration_precision = 'float64'
     if gpu_planes is not None:
         from planetrecon.backends.precision import REGISTRATION
@@ -1042,6 +1061,10 @@ def stack_source_geometry(
         state_identity['poses_sha256'] = pose_hash.hexdigest()
         if n_bins:
             state_identity['fourier_bins'] = n_bins
+        if config.moon_stacking and not config.surface_target:
+            from planetrecon.pipeline.moons import VERSION as MOON_VERSION
+            state_identity['moon_stacking_version'] = MOON_VERSION
+    restored = None
     if resume_from is not None:
         restored = resume.load(resume_from, state_identity, accum.shape, n, bayer, geometry=True, bins=n_bins)
         accum, weight = restored['accum'], restored['weight']
@@ -1070,6 +1093,32 @@ def stack_source_geometry(
         'registration_precision': registration_precision,
         'accumulator_precision': 'float64',
     }
+    moon_stack, moon_state, moon_placed = _setup_moons(
+        source, config, selection, local_selection, local_matcher if config.local_alignment else None,
+        poses, ref_pose, anchor_pose, model, restored, snapshot_provenance, on_event, backend.name, h, w, rgb,
+        color if bayer else None, read=lambda index: usable_frame(source.read_raw(index)),
+        drift=lambda index, frame: frame_drift(index, frame), plane=lambda frame: _alignment_plane(frame, color),
+        should_cancel=should_cancel)
+
+    def moon_score(index, score):
+        """A frame's scalar weight for its moon windows: outside the alignment points the global
+        frame selection applies."""
+        if local_selection is not None:
+            score = score * float(local_selection.global_mask[int(index)])
+        return score
+
+    def add_moons(entries):
+        """Accumulate [(index, calibrated frame, drift-corrected pose, scalar weight)] in the moon windows."""
+        if moon_stack is None:
+            return
+        entries = [(i, f, p, s) for i, f, p, s in entries if s > 0]
+        if not entries:
+            return
+        frames = [(int(index), frame, _alignment_plane(frame, color), moon_placed(pose))
+                  for index, frame, pose, _ in entries]
+        for contribution, (_, _, _, score) in zip(moon_stack.contribute_many(frames), entries):
+            moon_stack.add(contribution, score)
+
     gpu_accumulator = None
     if backend.name == 'cuda':
         if isinstance(model, SaturnSceneModel):
@@ -1108,6 +1157,8 @@ def stack_source_geometry(
         sync_sums(bins=False)  # The preview is the plain weighted mean.
         cov = weight.copy()
         image = _normalise_stack(accum, weight)
+        if moon_stack is not None:
+            image = moon_stack.composite(image)
         result = ReconstructionResult(
             image=image,
             coverage=cov,
@@ -1186,6 +1237,8 @@ def stack_source_geometry(
                                                           frame_poses, anchor_pose, renderer.__self__, point_grid)
         covered = gpu_accumulator.add(stacked[chosen], frame_poses, ref_pose, score,
                                       rgb[chosen] if bayer else None, sample_xy, bins=bins)
+        add_moons([(indices[k], frames[k], pose, moon_score(indices[k], s))
+                   for k, pose, s, ok in zip(kept, frame_poses, scores, covered) if ok])
         if frame_quality is not None:
             for k, quality, ok in zip(kept, qualities, covered):
                 if ok:
@@ -1296,13 +1349,17 @@ def stack_source_geometry(
                                        pose,ref_pose,score,demo,sample_xy,bins=bins):
                     if frame_quality is not None:
                         frame_quality[int(index)] = quality
+                    add_moons([(index, calibrated, pose, moon_score(index, quality if config.quality_weighting
+                                                                    else 1.))])
                     n_used += 1
                 else:
                     n_rejected += 1
                 continue
             sx,sy = (xg,yg) if sample_xy is None else sample_xy
             xd, yd, valid, gain = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True)
-            # Limb-darkening compensation scales each moved sample (geometry.limb).
+            # Limb-darkening compensation scales each moved sample (geometry.limb); moon
+            # windows sample the frame as recorded.
+            calibrated_raw = calibrated
             calibrated = calibrated * (gain[..., None] if calibrated.ndim == 3 else gain)
             if demo is not None:
                 demo = demo * gain[..., None]
@@ -1372,6 +1429,7 @@ def stack_source_geometry(
                 ring_weight += score * rw
             if frame_quality is not None:
                 frame_quality[int(index)] = quality
+            add_moons([(index, calibrated_raw, pose, moon_score(index, quality if config.quality_weighting else 1.))])
             n_used += 1
         if members:
             # Frames read before a cancellation still complete, so the checkpoint stays contiguous.
@@ -1387,7 +1445,10 @@ def stack_source_geometry(
                 'reference_index': diagnostics['reference_index'],
                 'n_used': n_used, 'n_rejected': n_rejected, 'next_index': n_used+n_rejected,
                 resume.FRAME_QUALITY: frame_quality,
-                'execution_history': execution_history, 'warnings': warnings}, geometry=True)
+                'execution_history': execution_history, 'warnings': warnings,
+                'moons': moon_state if moon_stack is None else {**moon_state, **moon_stack.state()},
+                'moon_accum': None if moon_stack is None else moon_stack.accum,
+                'moon_weight': None if moon_stack is None else moon_stack.weight}, geometry=True)
         emit("baseline", incomplete=True)
         if cancelled:
             break
@@ -1401,6 +1462,9 @@ def stack_source_geometry(
     fourier_detail = None
     if n_bins and n_used:
         image, fourier_detail = fourier_weights.apply(bin_accum, bin_weight, config.fourier_power)
+    if moon_stack is not None:
+        image = moon_stack.composite(image)
+        snapshot_provenance['moons']['moons'] = moon_stack.provenance()
     provenance = {
         **snapshot_provenance,
         "device_report": report.__dict__,
@@ -1453,6 +1517,110 @@ def stack_source_geometry(
     complete_bayer_rgb(result, target_regions)
     emit(result.stage, incomplete=result.incomplete)
     return result
+
+
+def _sky_placement(model, ref_pose):
+    """``place(pose)``: the moons.Placement of a drift-corrected frame pose, putting output pixels on
+    its detector as the stack maps the sky: turned about the planet's centre by the field-angle
+    difference (when the model applies field angles) and moved with the planet's centre."""
+    from planetrecon.pipeline.moons import Placement
+    field = FieldOnlyModel()
+    turns = getattr(model, 'apply_field', True)
+    step = 64.
+    # Output pixel indices (y, x) about the output centre; detector coordinates are indices + 0.5.
+    base = np.array([ref_pose.cy - .5, ref_pose.cx - .5])
+    points = base + np.array([[0., 0.], [0., step], [step, 0.]])
+
+    def place(pose):
+        frame = pose if turns else replace(pose, field_angle_rad=ref_pose.field_angle_rad)
+        x, y, _ = field.src_to_ref(points[:, 1] + .5, points[:, 0] + .5, ref_pose, frame)
+        detector = np.stack([np.asarray(y, dtype=np.float64) - .5, np.asarray(x, dtype=np.float64) - .5], 1)
+        matrix = np.stack([detector[2] - detector[0], detector[1] - detector[0]], 1) / step
+        if np.allclose(matrix, np.eye(2), rtol=0., atol=1e-12):
+            matrix = np.eye(2)
+        return Placement(matrix, detector[0] - matrix @ points[0])
+    return place
+
+
+def _setup_moons(source, config, selection, local_selection, local_matcher, poses, ref_pose, anchor_pose, model,
+                 restored, provenance, on_event, backend_name, h, w, rgb, bayer, *, read, drift, plane,
+                 should_cancel=None):
+    """(MoonStack or None, its checkpoint state or None, ``place(pose)``) for a motion-model stack.
+
+    Moons are found and calibrated as in ordinary stacking (pipeline.moons), on output pixels:
+    each calibration frame is placed by its tracked pose, so the field turn, any capture-set
+    orientation offset and the camera drift are those the planet is stacked with. ``read(index)``
+    returns the calibrated frame or None, ``drift(index, frame)`` its camera drift (dx, dy) as
+    stacking measures it, and ``plane(frame)`` the plane moons are measured on.
+    """
+    from planetrecon.pipeline import moons as moon_module
+    place = _sky_placement(model, ref_pose)
+    if not config.moon_stacking:
+        provenance['moons'] = {'enabled': False}
+        return None, None, place
+    if config.surface_target:
+        # Craters and peaks are compact bright sources too; there is no planet beside the moons.
+        provenance['moons'] = {'enabled': True, 'skipped': 'the surface fills the frame'}
+        return None, None, place
+    if selection is None:
+        provenance['moons'] = {'enabled': True, 'skipped': 'needs preprocessing to choose calibration frames'}
+        return None, None, place
+    times = np.array([p.t_s for p in poses], dtype=np.float64)
+    t_out = float(ref_pose.t_s)  # Moons are placed where they were at the output epoch.
+    _, real_time = moon_module.frame_times(source)
+    channels = 3 if rgb else 1
+    if restored is not None and restored.get('moons') is not None:
+        stack = moon_module.MoonStack(
+            [moon_module.Moon.from_dict(m) for m in restored['moons']['moons']], (h, w), channels, times, t_out,
+            bayer=bayer, accum=restored['moon_accum'], weight=restored['moon_weight'],
+            counts=restored['moons'].get('counts'))
+        summary = restored['moons'].get('summary', {})
+    else:
+        placements = {}
+
+        def read_placed(index):
+            frame = read(index)
+            if frame is None:
+                return None, None
+            if index not in placements:
+                dx, dy = drift(index, frame)
+                ok = np.isfinite([dx, dy]).all() and max(abs(dx), abs(dy)) <= config.max_shift_px
+                pose = poses[index]
+                placements[index] = place(replace(pose, cx=pose.cx + dx, cy=pose.cy + dy)) if ok else None
+            return plane(frame), placements[index]
+
+        points = ()
+        if local_matcher is not None and len(local_matcher.centres):
+            # Alignment points lie on the anchor geometry; moons are found on output pixels.
+            points = place(anchor_pose).reference(np.asarray(local_matcher.centres, dtype=np.float64))
+
+        def progress(phase, done, total):
+            if on_event is not None:
+                from planetrecon.pipeline.baseline import SetupProgress
+                on_event(SetupProgress, {'phase': phase, 'n_processed': done, 'n_total': total,
+                                         'backend': backend_name})
+
+        def check_cancel():
+            if should_cancel is not None and should_cancel():
+                raise InterruptedError('stack cancelled while finding moons')
+        found, summary = moon_module.setup_placed(
+            np.flatnonzero(local_selection.global_mask if local_selection is not None else selection.accepted),
+            read_placed, times, t_out, real_time=real_time, points=points, point_reach=.75 * config.ap_size,
+            progress=progress, check_cancel=check_cancel)
+        stack = moon_module.MoonStack(found, (h, w), channels, times, t_out, bayer=bayer)
+    state = {**stack.state(), 'summary': summary}
+    if not stack.moons:
+        stack = None
+    provenance['moons'] = {
+        'enabled': True, 'version': moon_module.VERSION, 'method': moon_module.METHOD,
+        'registration': ('each frame placed by its motion-model pose: field turn about the planet centre '
+                         'and camera drift; windows sampled by translation'),
+        'time_unit': 's' if real_time else 'frame', **summary,
+        'stacked': len(stack.moons) if stack is not None else 0,
+        'positions_px': [] if stack is None else [
+            {'output_position_px': [round(m.y, 3), round(m.x, 3)],
+             'planet_registered_fwhm_px': m.detail.get('planet_registered_fwhm_px')} for m in stack.moons]}
+    return stack, state, place
 
 
 def _motion_local_quality(matcher, selection, reference_selection, observe, group, anchor_pose, ref_pose, model, *,
