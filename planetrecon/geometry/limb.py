@@ -44,37 +44,42 @@ PLACEMENT_PX = (0.5, 1.5)
 # PLACEMENT_SPREAD_PX[1] px, so the mix changes gradually (and the blurred limb outside
 # the disc comes from the same frames as the light just inside it).
 PLACEMENT_SPREAD_PX = (9, 6.)
+# Globe light the ring alignment holds beside Saturn's near ring (a band a few px wide
+# along the ring's edges) spreads less: the ring's own edges already change brightness
+# sharply there, and the limb's wider spread made a band about 40 px deep around the ring
+# where a capture set kept only the frames nearest the epoch.
+RING_SPREAD_PX = (3, 2.)
 PLACEMENT_POLICY = ('sample weight 1 - smoothstep((e - 0.5) / 1) for e px of globe light kept off its spin '
                     'position by the limb taper (and, for Saturn, beside the near ring over the globe); the lost '
-                    'share widened by 9 px and smoothed by a 6 px Gaussian')
+                    'share widened by 9 px and smoothed by a 6 px Gaussian (3 px and 2 px beside the ring), '
+                    'except into ring light that ring alignment places correctly')
 
 
-def placement_share(error):
-    """``placement_weight(error)``, or None when no sample is beyond the tolerance (every weight 1)."""
+def placement_share(error, ring=None, held=None):
+    """``placement_weight(error, ring, held)``, or None when no sample is beyond the tolerance (every weight 1)."""
     if not bool((error > PLACEMENT_PX[0]).any()):
         return None
-    return placement_weight(error)
+    return placement_weight(error, ring, held)
 
 
-def placement_weight(error):
-    """Sample weight for globe light deposited ``error`` px from its spin position (numpy or torch).
-
-    ``error`` is one frame's (h, w) map or a batch (B, h, w) on the source pixel grid.
-    """
+def _lost(error):
     lo, hi = PLACEMENT_PX
     u = ((error - lo) / (hi - lo)).clip(0., 1.)
-    lost = u * u * (3. - 2. * u)
-    radius, sigma = PLACEMENT_SPREAD_PX
+    return u * u * (3. - 2. * u)
+
+
+def _spread(lost, spread):
+    """``lost`` widened by ``spread[0]`` px and smoothed by a Gaussian of ``spread[1]`` px."""
+    radius, sigma = spread
     reach = int(np.ceil(3 * sigma))
     taps = np.exp(-.5 * (np.arange(-reach, reach + 1) / sigma) ** 2)
     taps /= taps.sum()
     if isinstance(lost, np.ndarray):
         from scipy.ndimage import convolve1d, maximum_filter
-        axes = (-2, -1)
         lost = maximum_filter(lost, size=[1] * (lost.ndim - 2) + [2 * radius + 1] * 2, mode='constant')
-        for axis in axes:
+        for axis in (-2, -1):
             lost = convolve1d(lost, taps, axis=axis, mode='constant')
-        return 1. - lost.clip(0., 1.)
+        return lost.clip(0., 1.)
     import torch
     import torch.nn.functional as F
     shape = lost.shape
@@ -83,7 +88,26 @@ def placement_weight(error):
     kernel = torch.as_tensor(taps, dtype=lost.dtype, device=lost.device)
     lost = F.conv2d(lost, kernel.view(1, 1, 1, -1), padding=(0, reach))
     lost = F.conv2d(lost, kernel.view(1, 1, -1, 1), padding=(reach, 0))
-    return (1. - lost.clamp(0., 1.)).reshape(shape)
+    return lost.clamp(0., 1.).reshape(shape)
+
+
+def placement_weight(error, ring=None, held=None):
+    """Sample weight for globe light deposited ``error`` px from its spin position (numpy or torch).
+
+    ``error`` is one frame's (h, w) map or a batch (B, h, w) on the source pixel grid. ``held``
+    (same shape) is the part of it that a ring's alignment holds beside the ring; that loss
+    spreads by RING_SPREAD_PX, the rest by PLACEMENT_SPREAD_PX. ``ring`` (0..1) is the share of
+    ring light that ring alignment places correctly, such as Saturn's near ring over the globe
+    (``SaturnSceneModel.ring_light``): the widened loss stops at its edges, so every frame
+    still contributes the ring.
+    """
+    if held is None or not bool((held > 0).any()):  # Nothing held beside a ring.
+        lost = _spread(_lost(error), PLACEMENT_SPREAD_PX)
+    else:
+        limb = _spread(_lost(error - held), PLACEMENT_SPREAD_PX)
+        beside = _spread(_lost(error), RING_SPREAD_PX)
+        lost = np.maximum(limb, beside) if isinstance(limb, np.ndarray) else limb.maximum(beside)
+    return 1. - (lost if ring is None else lost * (1. - ring))
 
 
 def ld_ratio(mu_to, mu_from, power):

@@ -377,7 +377,7 @@ def prepare_geometry(
         # This changes which observations enter each sum. Include it in the
         # checkpoint geometry identity so old masked sums cannot be resumed.
         diagnostics['ring_globe_overlap_policy'] = ('near ring over the globe keeps ring alignment; globe spin '
-                                                    'fades in 3-9 px beyond its edges; smooth limb taper v4')
+                                                    'fades in 1-4 px beyond its edges; smooth limb taper v4')
         diagnostics['saturn_boundary_policy'] = 'unclipped footprints; product of squared-mu smoothsteps at both limbs, mu=0.4'
         if model.ring_motion:
             from planetrecon.geometry.saturn import RING_MOTION_CLEAR_PX, RING_MOTION_EDGE_PX
@@ -1360,10 +1360,11 @@ def stack_source_geometry(
                     n_rejected += 1
                 continue
             sx,sy = (xg,yg) if sample_xy is None else sample_xy
-            xd, yd, valid, gain, misplaced = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True,
-                                                                     placement=True)
+            xd, yd, valid, gain, misplaced, held = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True,
+                                                                           placement=True)
             # Globe light the deposit map keeps far from its spin position counts less (geometry.limb).
-            placed = placement_share(misplaced)
+            placed = placement_share(misplaced, deposit_model.ring_light(sx, sy, pose)
+                                     if hasattr(deposit_model, 'ring_light') else None, held)
             # Limb-darkening compensation scales each moved sample (geometry.limb); moon
             # windows sample the frame as recorded.
             calibrated_raw = calibrated

@@ -33,13 +33,13 @@ def deposit(model, dt, src=None):
 
 def test_a_few_minutes_keeps_almost_every_globe_sample():
     # A single capture: spin moves limb light little more than the tolerance's start.
-    *_, error = deposit(OblateGlobeModel(globe(), ld_power=.5), 180.)
+    *_, error, _held = deposit(OblateGlobeModel(globe(), ld_power=.5), 180.)
     assert error.max() < PLACEMENT_PX[0] + .2
     assert placement_weight(error).min() > .9
 
 
 def test_half_an_hour_drops_the_limb_band_gradually():
-    *_, error = deposit(OblateGlobeModel(globe(), ld_power=.5), 900.)
+    *_, error, _held = deposit(OblateGlobeModel(globe(), ld_power=.5), 900.)
     weight = placement_weight(error)
     x, y = detector_xy_grids(H, W)
     r = np.hypot(x - CX, y - CY)
@@ -52,7 +52,7 @@ def test_half_an_hour_drops_the_limb_band_gradually():
 def test_saturn_ring_light_over_the_globe_is_not_misplaced_globe_light():
     model = saturn()
     src = FramePose(900., 0., CX, CY)  # Field-free sky offsets are then x - CX, CY - y.
-    *_, error = deposit(model, 900., src)
+    *_, error, _held = deposit(model, 900., src)
     x, y = detector_xy_grids(H, W)
     sx, sy = x - CX, CY - y
     on_globe = model.classify_detector(x, y, src)['on_globe']
@@ -62,6 +62,31 @@ def test_saturn_ring_light_over_the_globe_is_not_misplaced_globe_light():
     # Globe light the ring alignment holds beside the ring's edges is misplaced by the spin.
     beside = on_globe & (inside == 0) & (cover > .99) & (np.hypot(sx, sy) < .6*R)
     assert beside.any() and error[beside].min() > PLACEMENT_PX[1]
+
+
+def test_a_long_span_keeps_every_frame_in_the_ring_and_drops_only_a_strip_beside_it():
+    # Ring light over the globe is placed correctly by every frame, and the loss beside the
+    # ring spreads only a few pixels: the limb's wider spread made a band ~40 px deep.
+    model = saturn()
+    src = FramePose(900., 0., CX, CY)
+    *_, error, held = deposit(model, 900., src)
+    x, y = detector_xy_grids(H, W)
+    sx, sy = x - CX, CY - y
+    ring = model.ring_light(x, y, src)
+    weight = placement_weight(error, ring, held)
+    on_globe = model.classify_detector(x, y, src)['on_globe']
+    centre = on_globe & (np.hypot(sx, sy) < .5*R)
+    assert np.all(weight[centre & (ring == 1)] == 1.)
+    beside = centre & (held > PLACEMENT_PX[1]) & (ring == 0)
+    assert beside.any() and weight[beside].max() < .05
+    # Rows of the central globe well away from the held strip keep every frame.
+    from scipy.ndimage import distance_transform_edt
+    far = distance_transform_edt(~(held > 0)) > 12
+    inner = on_globe & (np.hypot(sx, sy) < .35*R)  # Clear of the limb band's own spread.
+    assert (inner & far).any() and weight[inner & far].min() > .99
+    # Without the narrow spread beside the ring, the same rows would lose frames.
+    from planetrecon.geometry.limb import PLACEMENT_SPREAD_PX
+    assert placement_weight(error, ring)[inner & far].min() < .9 and PLACEMENT_SPREAD_PX[0] > 3
 
 
 @pytest.mark.skipif('gpu' not in devices(), reason='CUDA unavailable')
@@ -82,6 +107,8 @@ def test_cuda_placement_matches_the_cpu_model(kind):
         *_, placed = accumulator.placed_sample_map(poses[0] if single else poses, ref)
         placed = placed.cpu().numpy()
         for k, pose in enumerate(poses[:1] if single else poses):
-            *_, error = deposition_model(model).src_to_ref(*detector_xy_grids(H, W), pose, ref, gain=True,
-                                                           placement=True)
-            np.testing.assert_allclose(placed if single else placed[k], placement_weight(error), atol=1e-4)
+            x, y = detector_xy_grids(H, W)
+            *_, error, held = deposition_model(model).src_to_ref(x, y, pose, ref, gain=True, placement=True)
+            ring = model.ring_light(x, y, pose) if kind == 'saturn' else None
+            np.testing.assert_allclose(placed if single else placed[k], placement_weight(error, ring, held),
+                                       atol=1e-4)

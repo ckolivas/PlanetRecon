@@ -122,6 +122,8 @@ class TorchSaturnWarp(TorchGlobeWarp):
             out_x, out_y, rest, place = self.fused_extras(src, ref, out_x, out_y, rest, x, y, place)
         else:
             out_x, out_y, rest, place = self.front_ring(src, ref, out_x, out_y, rest, x, y, place)
+        if place is not None and len(place) == 2:  # No near ring applied: nothing held beside it.
+            place = (*place, torch.zeros_like(place[0]))
         rest = [*rest, *place] if placement else rest
         if mapped_info is not None:
             valid &= ~mapped_info['invalid']
@@ -181,7 +183,8 @@ class TorchSaturnWarp(TorchGlobeWarp):
         """Return the near ring in front of the globe to field alignment (SaturnSceneModel.src_to_ref).
 
         ``place`` is the globe map's (spin, moved) pair, or None: the ring alignment keeps
-        ``keep`` of the applied part, and ring light inside the near ring's edges is not globe light.
+        ``keep`` of the applied part and holds the rest, and ring light inside the near ring's
+        edges is not globe light. Returns (spin, kept, held).
         """
         model, g = self.model, self.model.globe
         P = self.poses(src, ref)
@@ -200,7 +203,7 @@ class TorchSaturnWarp(TorchGlobeWarp):
         rest = [1.+keep*(gain-1.) for gain in rest]
         if place is not None:
             globe = 1.-model.front_ring_inside(sx, sy)
-            place = (globe*place[0], globe*keep*place[1])
+            place = (globe*place[0], globe*keep*place[1], globe*(1.-keep)*place[1])
         return fx+keep*(out_x-fx), fy+keep*(out_y-fy), rest, place
 
     def ring_motion(self, src, ref, out_x, out_y, x=None, y=None):
@@ -248,6 +251,18 @@ class TorchSaturnAccumulator(TorchGlobeAccumulator, TorchSaturnWarp):
             self.source_info, self.prepared_pose = self.classify(pose, motion_only=True), pose
         coords = {} if sample_xy is None else {'x':self.tensor(sample_xy[0]),'y':self.tensor(sample_xy[1])}
         return self.map(pose,ref,self.source_info,gain=gain,placement=placement,**coords)
+
+    def placed_sample_map(self, pose, ref, sample_xy=None):
+        """``TorchGlobeAccumulator.placed_sample_map``, keeping the near ring over the globe whole."""
+        from planetrecon.geometry.limb import placement_share
+        *mapped, spin, moved, held = self.sample_map(pose, ref, sample_xy, gain=True, placement=True)
+        x, y = (self.x, self.y) if sample_xy is None else (self.tensor(sample_xy[0]), self.tensor(sample_xy[1]))
+        P = self.poses(pose, ref)
+        sx, sy = x-P([p.cx for p in P.srcs]), P([p.cy for p in P.srcs])-y
+        if self.model.apply_field:
+            sx, sy = self.rotate(sx, sy, P.angles([-p.field_angle_rad for p in P.srcs]))
+        ring = self.model.front_ring_inside(sx, sy)
+        return (*mapped, placement_share(spin - moved, ring if torch.is_tensor(ring) else None, held))
 
     def layer_labels(self):
         return (self.source_info['motion_labels'], (LAYER_GLOBE, LAYER_NEAR_RING, LAYER_FAR_RING),

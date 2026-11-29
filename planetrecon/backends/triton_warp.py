@@ -512,7 +512,7 @@ def _smoothstep(u):
 
 @triton.jit
 def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in_spin, in_moved, out_spin,
-                   out_moved, params_ptr, constants_ptr, plane, W: tl.constexpr, EXPLICIT: tl.constexpr,
+                   out_moved, out_held, params_ptr, constants_ptr, plane, W: tl.constexpr, EXPLICIT: tl.constexpr,
                    FIELD: tl.constexpr, FRONT: tl.constexpr, MOTION: tl.constexpr, GAIN: tl.constexpr,
                    PLACE: tl.constexpr, CLEARANCE: tl.constexpr, BLOCK: tl.constexpr):
     """Saturn's additions to the globe map (TorchSaturnWarp.front_ring, ring_motion), fused.
@@ -520,8 +520,8 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in
     The near ring over the globe returns to field alignment; ring points then turn with
     the planet, faded by ``ring_motion_weight``. Same arithmetic as the torch versions.
     With PLACE (and FRONT) the globe's spin displacement and its applied part follow:
-    the ring alignment keeps ``keep`` of the applied part, and ring light inside the
-    near ring's edges is not globe light.
+    the ring alignment keeps ``keep`` of the applied part (the rest is held beside the
+    ring), and ring light inside the near ring's edges is not globe light.
     """
     pixel = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     inside = pixel < plane
@@ -570,8 +570,10 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in
         if PLACE:
             near = tl.minimum(r - inner, outer - r) * tl.load(constants_ptr + 10)
             globe = 1. - _smoothstep(near / tl.load(constants_ptr + 25)) * (z >= 0).to(tl.float64)
+            applied = globe * tl.load(in_moved + i, inside, other=0.)
             tl.store(out_spin + i, globe * tl.load(in_spin + i, inside, other=0.), inside)
-            tl.store(out_moved + i, globe * keep * tl.load(in_moved + i, inside, other=0.), inside)
+            tl.store(out_moved + i, keep * applied, inside)
+            tl.store(out_held + i, cover * applied, inside)
         ox = fx + keep * (ox - fx)
         oy = fy + keep * (oy - fy)
     elif GAIN:
@@ -605,13 +607,15 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in
 def saturn_extras(params, constants, out_x, out_y, gain, *, x=None, y=None, field, front, motion, clearance,
                   placement=None):
     """Apply ``_saturn_extras`` to mapped (B, h, w) coordinates; returns new x, y, gain and
-    ``placement`` (the globe map's (spin, moved) pair, or None)."""
+    ``placement`` (the globe map's (spin, moved) pair, then with the held part when the
+    near ring applies, or None)."""
     n, h, w = out_x.shape
     new_x, new_y = torch.empty_like(out_x), torch.empty_like(out_y)
     new_gain = torch.empty_like(gain) if gain is not None else new_x
     place = placement is not None and front
     spin, moved = (placement[0].contiguous(), placement[1].contiguous()) if place else (new_x, new_x)
-    new_spin, new_moved = (torch.empty_like(spin), torch.empty_like(moved)) if place else (new_x, new_x)
+    new_spin, new_moved, new_held = ((torch.empty_like(spin), torch.empty_like(moved), torch.empty_like(moved))
+                                     if place else (new_x, new_x, new_x))
     explicit = x is not None
     if explicit:
         x, y = x.expand(n, h, w).contiguous(), y.expand(n, h, w).contiguous()
@@ -619,10 +623,10 @@ def saturn_extras(params, constants, out_x, out_y, gain, *, x=None, y=None, fiel
     _saturn_extras[(triton.cdiv(h * w, block), n)](
         x if explicit else out_x, y if explicit else out_y, out_x.contiguous(), out_y.contiguous(),
         gain.contiguous() if gain is not None else out_x, new_x, new_y, new_gain, spin, moved, new_spin, new_moved,
-        params, constants, h * w, W=w, EXPLICIT=explicit, FIELD=field, FRONT=front, MOTION=motion,
+        new_held, params, constants, h * w, W=w, EXPLICIT=explicit, FIELD=field, FRONT=front, MOTION=motion,
         GAIN=gain is not None, PLACE=place, CLEARANCE=clearance, BLOCK=block, enable_fp_fusion=False)
     return (new_x, new_y, (new_gain if gain is not None else None),
-            (new_spin, new_moved) if place else placement)
+            (new_spin, new_moved, new_held) if place else placement)
 
 
 @triton.jit

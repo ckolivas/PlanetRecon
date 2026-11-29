@@ -47,7 +47,7 @@ class FieldOnlyModel(SceneModel):
         dx, dy = sky_to_detector(rx, ry, ref.cx, ref.cy)
         valid = np.isfinite(dx) & np.isfinite(dy)
         if placement:
-            return dx, dy, valid, np.ones(np.shape(dx)), np.zeros(np.shape(dx))
+            return dx, dy, valid, np.ones(np.shape(dx)), np.zeros(np.shape(dx)), np.zeros(np.shape(dx))
         return (dx, dy, valid, np.ones(np.shape(dx))) if gain else (dx, dy, valid)
 
 
@@ -75,7 +75,8 @@ class OblateGlobeModel(SceneModel):
 
     def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False, placement: bool = False):
         """With ``placement`` (and ``gain``) a fifth array: px each globe sample is kept off its
-        spin position by the limb taper (``limb.placement_weight``); 0 for the exact map."""
+        spin position by the limb taper (``limb.placement_weight``), 0 for the exact map; then a
+        sixth, the part held by a ring (none for a bare globe)."""
         sx, sy = detector_to_sky(x, y, src.cx, src.cy)
         if not self.apply_surface or self.globe.surface_rate_rad_s * (src.t_s - ref.t_s) == 0:
             # No longitude change: avoid a lossy sphere round trip, especially
@@ -85,7 +86,7 @@ class OblateGlobeModel(SceneModel):
             dx, dy = sky_to_detector(rx, ry, ref.cx, ref.cy)
             valid = np.isfinite(dx) & np.isfinite(dy)
             if placement:
-                return dx, dy, valid, np.ones(np.shape(dx)), np.zeros(np.shape(dx))
+                return dx, dy, valid, np.ones(np.shape(dx)), np.zeros(np.shape(dx)), np.zeros(np.shape(dx))
             return (dx, dy, valid, np.ones(np.shape(dx))) if gain else (dx, dy, valid)
         if self.apply_field:
             sky_x, sky_y = field_rotate_sky(sx, sy, -src.field_angle_rad)
@@ -126,7 +127,7 @@ class OblateGlobeModel(SceneModel):
         if not placement:
             return dx, dy, valid, scale
         error = np.where(use_globe, (1. - blend) * np.hypot(det_sx - bg_sx, det_sy - bg_sy), 0.)
-        return dx, dy, valid, scale, error
+        return dx, dy, valid, scale, error, np.zeros(np.shape(dx))
 
 
 def deposition_model(model: SceneModel) -> SceneModel:

@@ -109,7 +109,7 @@ partly derotated: at most about 3 px of residual motion at the ends of a
 10-minute Jupiter capture, where limb darkening and blur already dominate.
 
 **Placement weight (long spans).** The limb taper, and Saturn's near ring over
-the globe (which keeps ring alignment, with globe spin fading back in 3-9 px
+the globe (which keeps ring alignment, with globe spin fading back in 1-4 px
 beyond its edges), hold some globe light off its spin position. Within one
 capture that is under a pixel or two. A capture set spanning half an hour turns
 Saturn about 9 degrees, about 14 px at the disc centre, so frames from its first
@@ -129,6 +129,21 @@ differently. When a frame's weight switched within a pixel, the switch from one
 mix of frames to another left a line of its own. So each frame's lost weight is
 widened by 9 px and its edge smoothed by a 6 px Gaussian, and the blurred limb
 just outside the disc comes from the same frames as the light just inside it.
+Beside Saturn's near ring the held light's loss is widened by only 3 px and
+smoothed by 2 px (`limb.RING_SPREAD_PX`), and the loss never extends into the
+ring itself, which every frame places correctly.
+
+With the limb's spread beside the ring too, and the hold fading in 3-9 px beyond
+the ring's edges, a band about 40 px deep around the ring kept only the frames
+nearest the epoch: about 36% of a single capture's weight, and about 8% of a
+five-capture set's (no more data than one capture). Sharpened, the ring band of
+the 2026-11-24 three-capture set was visibly noisier than a single capture's.
+Narrowing the hold to 1-4 px and the spread beside the ring to 3 px / 2 px leaves
+a strip of about 3 px each side of the ring's edges where far frames count less
+(a five-capture set keeps at least 1.6 times a single capture's weight there),
+and the ring's edges stay as sharp as a single capture's (the steepest gradient
+across the ring's upper edge 0.050 against 0.050). With no hold at all every
+frame is kept, but that edge is about 8% softer, in a single capture too.
 
 On a 1-in-50 subsample of the set, the arc and steps went with a 1-3 px tolerance
 and a 6 px / 3 px spread (2-5 px let them back), but light up to 1 px off still left

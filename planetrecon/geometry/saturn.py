@@ -46,7 +46,7 @@ RING_MOTION_FADE_PER_SHIFT = 6.0
 # axisymmetric structure does not move with the globe's spin; it keeps ring
 # (field) alignment. Globe spin fades back in between these sky distances (px)
 # beyond the ring's edges, so the ring edges' blurred light stays with the ring.
-RING_FRONT_EDGE_PX = (3.0, 9.0)
+RING_FRONT_EDGE_PX = (1.0, 4.0)
 # Inside the near ring's edges over the globe the light is mostly ring, which ring
 # alignment places correctly; its share of the globe's misplacement (limb.placement_weight)
 # fades out over this many sky px inside the edges.
@@ -238,6 +238,13 @@ class SaturnSceneModel(SceneModel):
         depth = (inside - (inside - outside).clip(0.0, None)) * self.ring_foreshortening  # The nearer edge.
         return _smoothstep(depth / RING_FRONT_INSIDE_PX) * (z >= 0)
 
+    def ring_light(self, x, y, pose: FramePose):
+        """``front_ring_inside`` at detector pixel centres seen at ``pose`` (numpy)."""
+        sx, sy = detector_to_sky(x, y, pose.cx, pose.cy)
+        if self.apply_field:
+            sx, sy = field_rotate_sky(sx, sy, -pose.field_angle_rad)
+        return self.front_ring_inside(sx, sy)
+
     def ring_turn_chord(self, t_src: float, t_ref: float) -> float:
         """In-plane distance a ring point moves between the two times, per unit ring radius."""
         g = self.globe
@@ -295,8 +302,9 @@ class SaturnSceneModel(SceneModel):
         return np.where(invalid, -1, region)
 
     def src_to_ref(self, x, y, src: FramePose, ref: FramePose, gain: bool = False, placement: bool = False):
-        """With ``placement`` (and ``gain``) a fifth array: px each globe sample is kept off its spin
-        position by the limb taper and the near ring's alignment (``limb.placement_weight``)."""
+        """With ``placement`` (and ``gain``) a fifth and sixth array: px each globe sample is kept off
+        its spin position by the limb taper and the near ring's alignment, and the part of that the
+        ring alignment holds beside the ring (``limb.placement_weight``)."""
         field_src = src if self.apply_field else replace(src, field_angle_rad=0.0)
         field_ref = ref if self.apply_field else replace(ref, field_angle_rad=0.0)
         fx, fy, fv = self.field_model.src_to_ref(x, y, field_src, field_ref)
@@ -304,7 +312,7 @@ class SaturnSceneModel(SceneModel):
         valid = fv if info is None else fv & ~info['moon'] & ~info['ring_degenerate']
         if not self.apply_surface or self.globe.surface_rate_rad_s*(src.t_s-ref.t_s) == 0:
             if placement:
-                return fx, fy, valid, np.ones(np.shape(fx)), np.zeros(np.shape(fx))
+                return fx, fy, valid, np.ones(np.shape(fx)), np.zeros(np.shape(fx)), np.zeros(np.shape(fx))
             return (fx, fy, valid, np.ones(np.shape(fx))) if gain else (fx, fy, valid)
         sx, sy = detector_to_sky(x, y, src.cx, src.cy)
         if self.apply_field:
@@ -356,8 +364,8 @@ class SaturnSceneModel(SceneModel):
             return dx, dy, valid, scale
         # Globe light deposited at fx + keep*blend*(g - f) belongs at g.
         use = info['on_globe'] & visible
-        error = np.where(use, (1. - keep*blend) * np.hypot(gx - fx, gy - fy), 0.)
-        return dx, dy, valid, scale, error * (1. - self.front_ring_inside(sx, sy))
+        spin = np.where(use, np.hypot(gx - fx, gy - fy), 0.) * (1. - self.front_ring_inside(sx, sy))
+        return dx, dy, valid, scale, (1. - keep*blend) * spin, (1. - keep) * blend * spin
 
 
 def fit_saturn_geometry(image: np.ndarray) -> dict:
