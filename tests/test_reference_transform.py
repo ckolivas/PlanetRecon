@@ -51,12 +51,13 @@ def test_prepared_reference_replacement_and_unprepared_mutation(backend):
 
 
 def test_cpu_prepared_reference_removes_repeated_forward_transforms(monkeypatch):
+    from scipy import fft as sfft
     calls = []
-    transform = np.fft.fft2
+    transform = sfft.rfft2
     def record(array, *args, **kwargs):
         calls.append(array.shape)
         return transform(array, *args, **kwargs)
-    monkeypatch.setattr(np.fft, 'fft2', record)
+    monkeypatch.setattr(sfft, 'rfft2', record)
     backend = Backend()
     reference = backend.prepare_reference(scene())
     for i in range(5):

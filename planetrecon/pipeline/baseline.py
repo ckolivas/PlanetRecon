@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 import sys
 import time
 from typing import Callable
@@ -9,13 +10,13 @@ from dataclasses import replace
 from functools import partial
 
 import numpy as np
-from scipy.ndimage import shift as ndshift
 
 from planetrecon import constants as C
-from planetrecon.backends.base import Backend, select_backend
+from planetrecon.backends.base import select_backend
 from planetrecon.calibration import Calibration, apply_calibration, load_calibration
 from planetrecon.detector import (
     bilinear_demosaic,
+    bilinear_shift_zero,
     PreparedBilinearDemosaic,
     cfa_accumulate,
     extract_green_proxy,
@@ -226,6 +227,7 @@ def _stack_source(
             resume_from=resume_from,
             state_checkpoint=state_checkpoint,
             selection=selection, cache_status=cache_status, reference_selection=reference_selection,
+            reader=reader,
         )
         result.warnings = fallback_warnings + list(result.warnings)
         return result
@@ -242,15 +244,11 @@ def _stack_source(
     n = source.n_frames()
     shape = source.frame_shape()
     h, w = int(shape[0]), int(shape[1])
-    if color not in ("mono", "RGB", "BGR", "RGGB", "GRBG", "GBRG", "BGGR"):
-        raise ValueError(f"unsupported reconstruction color mode {color!r}")
     if n < 1 or h < 5 or w < 5:
         raise ValueError("stack requires frames of at least 5 by 5 pixels")
     if config.reference_index >= n:
         raise ValueError("reference_index is outside the capture")
     units = "e-" if calibration and calibration.gain_e_per_adu is not None else meta.units
-    if meta.units == "e-" and calibration and calibration.gain_e_per_adu is not None:
-        raise ValueError("gain calibration cannot be applied to observations already in electrons")
     bayer = is_bayer(color)
     demosaic = PreparedBilinearDemosaic((h, w), color) if bayer else None
     # Alignment points register Bayer captures on bilinear RGB luminance. They
@@ -558,11 +556,12 @@ def _stack_source(
         else:
             def read_moon_plane(index):
                 raw = reader.read_raw(index)
-                calibrated, _ = apply_calibration(raw, calibration)
                 if backend.name == 'cuda' and (colour_registration or not bayer):
                     # The device registration plane is the stack's alignment plane here.
-                    registration = backend.registration_plane(raw if calibration is None else calibrated, color)
+                    image = raw if calibration is None else apply_calibration(raw, calibration)[0]
+                    registration = backend.registration_plane(image, color)
                     return registration.double().cpu().numpy(), registration
+                calibrated, _ = apply_calibration(raw, calibration)
                 plane = np.asarray(alignment_plane(calibrated, color), dtype=np.float64)
                 return plane, plane
 
@@ -573,7 +572,8 @@ def _stack_source(
                                    else selection.accepted), read_moon_plane, backend.phase_correlation, reference,
                     config.max_shift_px, times, t_out, real_time=real_time, points=points,
                     point_reach=.75 * config.ap_size, progress=setup_progress,
-                    check_cancel=check_cancel, plan=reader.expect)
+                    check_cancel=check_cancel, plan=reader.expect,
+                    known_shifts=local_selection.shifts if local_selection is not None else None)
 
             def check_cancel():
                 if should_cancel is not None and should_cancel():
@@ -690,9 +690,11 @@ def _stack_source(
         if device_sums.kernels is None:
             images = images.to(torch.float64)
         planes = backend.registration_planes(images, color)
-        for k, item in enumerate(kept):
-            if item[2] is None:
-                item[2] = backend.phase_correlation(reference, planes[k])
+        missing = [k for k, item in enumerate(kept) if item[2] is None]
+        if missing:
+            sub = planes if len(missing) == len(kept) else planes[torch.as_tensor(missing, device=planes.device)]
+            for k, found in zip(missing, backend.phase_correlations(reference, sub)):
+                kept[k][2] = found
         good = [k for k, (_, _, shift) in enumerate(kept) if np.all(np.isfinite(shift))
                 and abs(shift[0]) <= config.max_shift_px and abs(shift[1]) <= config.max_shift_px]
         if not good:
@@ -771,18 +773,23 @@ def _stack_source(
         forming a 16-megapixel frame's 16 bin maps on the host took 1.3 s, on the device 0.07 s.
         """
         import torch
-        needed = 1 + (len(local_selection.bin_selections(index)[0]) if n_bins else 0)
+        order, selections, outside = local_selection.bin_selections(index) if n_bins else ([], None, -1)
+        needed = 1 + len(order)
         buffer = pinned.get('maps')
         if buffer is None or buffer.shape[0] < needed:
             # The selection map and this frame's rank bins (each frame falls in a bin's one half).
             buffer = pinned['maps'] = torch.empty((needed, h, w), dtype=torch.float64, pin_memory=True)
         buffer[0].copy_(local_selection.weights_tensor(index))
-        order = []
-        if n_bins:
+        if n_bins and order:
             # A few maps at a time keep the device's working set small beside the frame.
-            for j, (b, m) in enumerate(local_selection.bin_weights_tensor(index, chunk=2), 1):
-                buffer[j].copy_(m)
-                order.append(b)
+            j = 1
+            for start in range(0, len(order), 2):
+                part = local_selection._device_maps(selections[start:start + 2], 'cuda:0')
+                rest = local_selection._device[1]
+                for idx_in_part, b in enumerate(order[start:start + len(part)]):
+                    m = part[idx_in_part] + rest if b == outside else part[idx_in_part]
+                    buffer[j].copy_(m)
+                    j += 1
         host = buffer.numpy()
         return host[0], [(b, host[j + 1]) for j, b in enumerate(order)]
 
@@ -791,15 +798,15 @@ def _stack_source(
         index, raw = item
         if selection is not None and not selection.accepted[index]:
             return None
-        if not np.all(np.isfinite(raw)) or (config.reject_saturated and _saturated(raw, bit_depth)):
+        if (raw.dtype.kind not in 'ui' and not np.all(np.isfinite(raw))) or (
+                config.reject_saturated and _saturated(raw, bit_depth)):
             return None
         calibrated, cal_info = apply_calibration(raw, calibration)
-        if not np.all(np.isfinite(calibrated)) or (config.reject_saturated and cal_info["saturated"]):
+        if ((calibration is not None or raw.dtype.kind not in 'ui') and not np.all(np.isfinite(calibrated))) or (
+                config.reject_saturated and cal_info["saturated"]):
             return None
-        demosaiced = (demosaic(calibrated)
-                      if colour_registration and backend.name != 'cuda' else None)
-        if demosaiced is not None:
-            plane = _alignment_plane(demosaiced, 'RGB')
+        if colour_registration and backend.name != 'cuda':
+            plane = _alignment_plane(demosaic(calibrated), 'RGB')
         elif colour_registration and backend.name == 'cuda':
             # The device's colour registration plane (as the grouped CUDA path uses), not a host demosaic.
             try:
@@ -814,6 +821,8 @@ def _stack_source(
             reference_index = int(index)
             prepare_reference()
             shift = (0.0, 0.0)
+        elif local_selection is not None and int(index) in local_selection.shifts:
+            shift = local_selection.shifts[int(index)]
         else:
             try:
                 shift = backend.phase_correlation(reference, plane)
@@ -868,16 +877,13 @@ def _stack_source(
         if bayer:
             add, wt = cfa_accumulate(calibrated, shift, color)
             return score, add, wt, None, None
-        support = ndshift(np.ones((h, w)), shift=(-shift[1], -shift[0]),
-                          order=1, prefilter=False, mode='grid-constant')
+        support = bilinear_shift_zero(np.ones((h, w), dtype=np.float64), (-shift[1], -shift[0]))
         if rgb:
             if calibrated.ndim != 3:
                 raise ValueError('RGB source produced a 2-D frame')
-            add = np.stack([ndshift(calibrated[..., c], shift=(-shift[1], -shift[0]),
-                           order=1, prefilter=False, mode='grid-constant') for c in range(3)], axis=2)
+            add = bilinear_shift_zero(calibrated, (-shift[1], -shift[0]))
             return score, add, support[..., None], None, None
-        add = ndshift(calibrated, shift=(-shift[1], -shift[0]),
-                      order=1, prefilter=False, mode='grid-constant')
+        add = bilinear_shift_zero(calibrated, (-shift[1], -shift[0]))
         return score, add, support, None, None
 
     def accumulate(projected, main=True):
@@ -1081,6 +1087,15 @@ GROUP_BUDGET_BYTES = 1 << 30
 PARALLEL_ADD_VALUES = 1 << 22
 ADD_SUBBAND_BYTES = 1 << 18
 _ADD_POOL = {}
+
+
+def _shutdown_add_pools():
+    for pool in list(_ADD_POOL.values()):
+        pool.shutdown(wait=False)
+    _ADD_POOL.clear()
+
+
+atexit.register(_shutdown_add_pools)
 
 
 def _add_products(terms, threads):

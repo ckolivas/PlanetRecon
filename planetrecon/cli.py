@@ -328,7 +328,7 @@ def main(argv: list[str] | None = None) -> int:
         ) as source:
             result = stack_source(source, cfg, on_event=(
                 (lambda snapshot, info: save_snapshot(args.checkpoint, snapshot)
-                 if snapshot.stage not in ('preprocessing', 'cache_ready') else None) if args.checkpoint else None),
+                 if snapshot.stage not in ('setup', 'cache_ready') else None) if args.checkpoint else None),
                 resume_from=args.resume, state_checkpoint=args.state_checkpoint,
                 preprocessing_cache=args.preprocessing_cache, verify_cache=not args.no_cache_validation)
         npz = args.out / "stack.npz"

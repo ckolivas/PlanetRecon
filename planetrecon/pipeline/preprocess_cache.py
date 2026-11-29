@@ -13,7 +13,7 @@ import numpy as np
 from planetrecon.calibration import load_calibration
 from planetrecon.pipeline.preprocess import (N_MEASUREMENTS, FrameSelection, relative_brightness, screen_source,
                                              quality_range_counts, transparency_compensated)
-from planetrecon.pipeline.provenance import capture_provenance
+from planetrecon.pipeline.provenance import calibration_provenance
 from planetrecon.reconstruction import ReconstructionConfig
 from planetrecon.pipeline.capture_hash import HASH_METHOD, LEGACY_HASH_METHOD, FrameHasher, pixel_hash
 
@@ -49,7 +49,7 @@ def _validation_key(source, config, calibration):
     return (stamp, json.dumps({
         'adapter': type(source).__name__, 'metadata': source.metadata().as_dict(),
         'reject_saturated': config.reject_saturated,
-        'calibration': capture_provenance(source, config, calibration)['calibration'],
+        'calibration': calibration_provenance(calibration),
         **({'target': 'surface'} if config.surface_target else {}),
     }, sort_keys=True))
 
@@ -119,14 +119,15 @@ def identity(source, config, calibration, should_cancel=None, on_progress=None, 
         pixels, legacy = pixel_hash(source, config, should_cancel, on_progress,
                                     method=hash_method, include_legacy=legacy_identity is not None)
     times = source.timestamps()
-    time_hash = None if times is None else hashlib.sha256(np.ascontiguousarray(times).tobytes()).hexdigest()
+    time_hash = (None if times is None
+                 else hashlib.sha256(memoryview(np.ascontiguousarray(times)).cast('B')).hexdigest())
     result = {'schema': SCHEMA, 'pixels_sha256': pixels,
             'shape': list(source.frame_shape()), 'n_frames': source.n_frames(),
             'color_mode': source.color_mode(), 'bit_depth': source.metadata().bit_depth,
             'units': source.metadata().units, 'timestamps_sha256': time_hash,
             'timestamp_scale_s': source.timestamp_scale_s(),
             'reject_saturated': config.reject_saturated,
-            'calibration': capture_provenance(source, config, calibration)['calibration']}
+            'calibration': calibration_provenance(calibration)}
     if config.surface_target:
         # Whole-frame screening measures different quantities; it never stands in for a silhouette screen.
         result['target'] = 'surface'
@@ -169,16 +170,16 @@ def _current_screening(selection):
 def selection_digest(selection):
     h = hashlib.sha256(json.dumps({'identity': selection.identity, 'summary': selection.summary},
                                 sort_keys=True, allow_nan=False).encode())
-    h.update(selection.accepted.tobytes())
-    h.update(selection.measurements.tobytes())
+    h.update(memoryview(np.ascontiguousarray(selection.accepted)).cast('B'))
+    h.update(memoryview(np.ascontiguousarray(selection.measurements)).cast('B'))
     return h.hexdigest()
 
 
 def reconstruction_digest(selection):
     """Only accepted indices/weights and input identity affect accumulator reuse."""
     h = hashlib.sha256(json.dumps(selection.identity, sort_keys=True, allow_nan=False).encode())
-    h.update(selection.accepted.tobytes())
-    h.update(selection.measurements[selection.accepted, 0].tobytes())
+    h.update(memoryview(np.ascontiguousarray(selection.accepted)).cast('B'))
+    h.update(memoryview(np.ascontiguousarray(selection.measurements[selection.accepted, 0])).cast('B'))
     return h.hexdigest()
 
 
@@ -327,6 +328,21 @@ def cache_report(selection, path=None, config=None, source=None):
             'geometry_estimate': estimate}
 
 
+def atomic_save_npz(path, selection, meta):
+    """Atomically write compressed preprocessing arrays and metadata JSON to ``path``."""
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix='.' + path.name, suffix='.tmp', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            np.savez_compressed(stream, accepted=selection.accepted, measurements=selection.measurements,
+                                metadata=json.dumps(meta, sort_keys=True, allow_nan=False))
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        Path(tmp).unlink(missing_ok=True)
+
+
 def save_cache(path, selection, source, config, *, validation_key=None):
     path = Path(path)
     for value in (source.metadata().path, config.bias_path, config.dark_path, config.flat_path):
@@ -348,16 +364,7 @@ def save_cache(path, selection, source, config, *, validation_key=None):
         meta['validation_digest'] = _validation_digest(selection)
     if validation_key is not None:
         meta['source_validation_digest'] = _source_validation_digest(selection, validation_key)
-    fd, tmp = tempfile.mkstemp(prefix='.'+path.name, suffix='.tmp', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            np.savez_compressed(stream, accepted=selection.accepted, measurements=selection.measurements,
-                                metadata=json.dumps(meta, sort_keys=True, allow_nan=False))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    atomic_save_npz(path, selection, meta)
 
 
 def _unhashed_identity(source, config, calibration):
@@ -366,9 +373,10 @@ def _unhashed_identity(source, config, calibration):
     return {'shape': list(source.frame_shape()), 'n_frames': source.n_frames(),
             'color_mode': source.color_mode(), 'bit_depth': source.metadata().bit_depth,
             'units': source.metadata().units,
-            'timestamps_sha256': None if times is None else hashlib.sha256(np.ascontiguousarray(times).tobytes()).hexdigest(),
+            'timestamps_sha256': (None if times is None
+                                  else hashlib.sha256(memoryview(np.ascontiguousarray(times)).cast('B')).hexdigest()),
             'timestamp_scale_s': source.timestamp_scale_s(), 'reject_saturated': config.reject_saturated,
-            'calibration': capture_provenance(source, config, calibration)['calibration'],
+            'calibration': calibration_provenance(calibration),
             # Absent from silhouette screens: compared with .get(), so either mode detects the other.
             'target': 'surface' if config.surface_target else None}
 
@@ -404,7 +412,7 @@ def load_cache(source, config, calibration=None, *, path=None, should_cancel=Non
             meta = json.loads(str(data['metadata']))
             if meta['schema'] != SCHEMA:
                 raise ValueError('unsupported cache schema')
-            selection = FrameSelection(data['accepted'].copy(), data['measurements'].copy(),
+            selection = FrameSelection(data['accepted'], data['measurements'],
                 meta['summary'], identity=meta['identity'], digest=meta['digest'],
                 validation_identity=meta.get('validation_identity'))
         n = source.n_frames()

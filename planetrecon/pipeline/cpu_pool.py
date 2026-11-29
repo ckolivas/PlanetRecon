@@ -7,29 +7,6 @@ import threading
 from planetrecon.runtime import MAX_CPU_THREADS
 
 
-def selected_batches(source, size, *, start, accepted, should_cancel):
-    """Fill work batches with selected frames, without retaining raw batches.
-
-    A 20% quality selection must not leave 80% of CPU workers idle. Detector
-    reads remain serial; copies own only retained observations across batches.
-    """
-    import numpy as np
-    indices, frames = [], []
-    for raw_indices, raw_batch in source.iter_batches(size, start=start, should_cancel=should_cancel):
-        for index, raw in zip(raw_indices, raw_batch):
-            if should_cancel is not None and should_cancel():
-                return
-            if not accepted[index]:
-                continue
-            indices.append(int(index))
-            frames.append(np.array(raw, copy=True))
-            if len(frames) == size:
-                yield indices, frames
-                indices, frames = [], []
-    if frames:
-        yield indices, frames
-
-
 class CPUFramePool:
     def __init__(self, config, shape, n_frames, *, enabled, should_cancel=None):
         import numpy as np

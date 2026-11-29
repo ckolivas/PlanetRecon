@@ -96,12 +96,16 @@ class FrameHasher:
         _cancel(self.should_cancel)
         if self.added >= self.total:
             raise ValueError('more frames hashed than the capture holds')
-        frame = np.ascontiguousarray(frame)
         if self.added == 0:
+            frame = np.ascontiguousarray(frame)
             self._setup(frame.nbytes)
-        if self.pool is not None:
-            # Own worker input; serial hashing finishes before the caller continues.
-            frame = frame.copy()
+            if self.pool is not None:
+                # Own worker input; serial hashing finishes before the caller continues.
+                frame = frame.copy()
+        elif self.pool is not None:
+            frame = np.array(frame, copy=True, order='C')
+        else:
+            frame = np.ascontiguousarray(frame)
         if self.legacy is not None:
             _update(self.legacy, frame)
         self.frames.append(frame)

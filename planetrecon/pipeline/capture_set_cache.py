@@ -9,8 +9,6 @@ member's cache still matches the digest it recorded.
 from __future__ import annotations
 
 import json
-import os
-import tempfile
 from dataclasses import replace
 from pathlib import Path
 from zipfile import BadZipFile
@@ -106,7 +104,7 @@ def load_set_cache(source, config, calibration=None, *, path=None, should_cancel
             meta = json.loads(str(data['metadata']))
             if meta.get('schema') != SET_CACHE_SCHEMA:
                 raise ValueError('unsupported capture set cache schema')
-            selection = FrameSelection(data['accepted'].copy(), data['measurements'].copy(), meta['summary'],
+            selection = FrameSelection(data['accepted'], data['measurements'], meta['summary'],
                                        identity=meta['identity'], digest=meta['digest'])
         if (selection.accepted.shape != (source.n_frames(),) or selection.accepted.dtype != np.bool_
                 or selection.measurements.dtype != np.float64
@@ -178,9 +176,11 @@ def preprocess_set(source, config, *, calibration=None, cache_path=None, should_
             chosen.digest = selection_digest(chosen)
         selections.append(chosen)
         done += member.n_frames()
-    merged = merge_selections(source, selections, len(selections) // 2)
+    default_ref = len(selections) // 2
+    merged = merge_selections(source, selections, default_ref)
     reference = _reference_member(source, config, merged)
-    merged = merge_selections(source, selections, reference)
+    if reference != default_ref:
+        merged = merge_selections(source, selections, reference)
     merged.summary['timing'] = capture_timing(source, cadence_s=config.cadence_s)
     if measure_geometry:
         if on_device:
@@ -212,18 +212,10 @@ def preprocess_set(source, config, *, calibration=None, cache_path=None, should_
 
 
 def save_set_cache(path, selection, source):
+    from planetrecon.pipeline.preprocess_cache import atomic_save_npz
     path = Path(path)
     if any(path.resolve() == Path(f).resolve() for f in [source.path, *source.backing_files()]):
         raise ValueError('preprocessing cache cannot replace a capture')
     meta = {'schema': SET_CACHE_SCHEMA, 'identity': selection.identity, 'summary': selection.summary,
             'digest': selection.digest}
-    fd, tmp = tempfile.mkstemp(prefix='.' + path.name, suffix='.tmp', dir=path.parent)
-    try:
-        with os.fdopen(fd, 'wb') as stream:
-            np.savez_compressed(stream, accepted=selection.accepted, measurements=selection.measurements,
-                                metadata=json.dumps(meta, sort_keys=True, allow_nan=False))
-            stream.flush()
-            os.fsync(stream.fileno())
-        os.replace(tmp, path)
-    finally:
-        Path(tmp).unlink(missing_ok=True)
+    atomic_save_npz(path, selection, meta)

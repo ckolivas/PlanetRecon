@@ -327,7 +327,7 @@ def test_cfa_stays_on_detector_lattice():
     direct = result.layer_coverage["cfa_direct_R"]
     assert np.any(direct > 0) and np.any(direct == 0)
     assert np.all(result.validity[direct > 0, 0])
-    assert result.provenance["demosaic_first"]["label"] == "comparison"
+    assert "demosaic_first" not in result.provenance
 
 
 def test_exposure_warning():

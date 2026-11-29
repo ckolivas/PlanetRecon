@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import sys
+import time
+from contextlib import nullcontext
 from typing import Callable
 from dataclasses import replace
 
@@ -10,7 +13,7 @@ import numpy as np
 from planetrecon import constants as C
 from planetrecon.backends.base import select_backend
 from planetrecon.calibration import Calibration, apply_calibration
-from planetrecon.detector import PreparedBilinearDemosaic, cfa_labels, channel_mask, extract_green_proxy, is_bayer
+from planetrecon.detector import PreparedBilinearDemosaic, cfa_labels, channel_mask, is_bayer
 from planetrecon.geometry.coords import detector_xy_grids
 from planetrecon.geometry.fit import estimate_field_angle, fit_globe_disc, sequence_degeneracy
 from planetrecon.geometry.model import (SceneModel, FieldOnlyModel, OblateGlobeModel, select_scene_model,
@@ -23,10 +26,11 @@ from planetrecon.geometry.limb import PLACEMENT_POLICY, placement_share
 from planetrecon.io.source import FrameSource
 from planetrecon.rank import laplacian_score
 from planetrecon.reconstruction import ReconstructionConfig
-from planetrecon.result import ReconstructionResult
+from planetrecon.result import DeferredResult, ReconstructionResult
+from planetrecon.pipeline.baseline import (CHECKPOINT_INTERVAL_S, _alignment_plane, _normalise_stack, _saturated)
 from planetrecon.pipeline.provenance import capture_provenance
 from planetrecon.pipeline.colour import complete_bayer_rgb
-from planetrecon.pipeline.align import phase_correlation_shift
+from planetrecon.pipeline.align import phase_correlation_shift, prepare_reference_spectrum
 
 
 # Frames per device group: drift, alignment points and accumulation share kernel launches.
@@ -39,26 +43,6 @@ class _UnresolvedMotion(ValueError):
 
 PreviewFn = Callable[[ReconstructionResult, dict], None]
 CancelFn = Callable[[], bool]
-
-
-def _alignment_plane(frame: np.ndarray, color_mode: str) -> np.ndarray:
-    if frame.ndim == 3 and frame.shape[-1] == 3:
-        return 0.5 * frame[..., 1] + 0.25 * frame[..., 0] + 0.25 * frame[..., 2]
-    if is_bayer(color_mode):
-        return extract_green_proxy(frame, color_mode)
-    return np.asarray(frame, dtype=np.float64)
-
-
-def _saturated(frame: np.ndarray, bit_depth: int) -> bool:
-    if bit_depth > 16:
-        return False
-    peak = (1 << min(int(bit_depth), 16)) - 1
-    frac = float(np.mean(np.asarray(frame) >= peak))
-    return bool(frac > 0.05)
-
-
-def _normalise_stack(accum: np.ndarray, weight: np.ndarray) -> np.ndarray:
-    return np.divide(accum, weight, out=np.zeros_like(accum), where=weight > 0)
 
 
 def _warn_exposure(
@@ -447,12 +431,36 @@ def stack_source_geometry(
     selection=None,
     cache_status=None,
     reference_selection=None,
+    reader=None,
 ) -> ReconstructionResult:
     if config.frame_preselection and cache_status is None:
         from planetrecon.pipeline.baseline import stack_source
         return stack_source(source, config, calibration=calibration, on_event=on_event,
                             should_cancel=should_cancel, resume_from=resume_from,
                             state_checkpoint=state_checkpoint)
+    from planetrecon.io.readahead import Readahead
+    own_reader = Readahead(source) if reader is None else nullcontext(reader)
+    with own_reader as active_reader:
+        return _stack_source_geometry(
+            source, config, calibration=calibration, on_event=on_event, should_cancel=should_cancel,
+            resume_from=resume_from, state_checkpoint=state_checkpoint, selection=selection,
+            cache_status=cache_status, reference_selection=reference_selection, reader=active_reader)
+
+
+def _stack_source_geometry(
+    source: FrameSource,
+    config: ReconstructionConfig,
+    *,
+    calibration: Calibration | None = None,
+    on_event: PreviewFn | None = None,
+    should_cancel: CancelFn | None = None,
+    resume_from=None,
+    state_checkpoint=None,
+    selection=None,
+    cache_status=None,
+    reference_selection=None,
+    reader=None,
+) -> ReconstructionResult:
     from planetrecon.geometry.viewing import resolve_viewing
     config.require_motion_parameters(cache_status, allow_auto_latitude=True)
     requested_config = config
@@ -488,8 +496,8 @@ def stack_source_geometry(
         accum = np.zeros((h, w), dtype=np.float64)
         weight = np.zeros((h, w), dtype=np.float64)
         channel_order = "mono"
-    demosaic_accum = np.zeros((h, w, 3), dtype=np.float64) if bayer else None
-    demosaic_weight = np.zeros((h, w, 3), dtype=np.float64) if bayer else None
+    demosaic_accum = None
+    demosaic_weight = None
     globe_weight = np.zeros((h, w), dtype=np.float64)
     ring_weight = np.zeros((h, w), dtype=np.float64)
     # Fourier weighting keeps one accumulator pair per local-quality rank bin and half.
@@ -514,10 +522,12 @@ def stack_source_geometry(
         return result
 
     def usable_frame(raw):
-        if not np.all(np.isfinite(raw)) or (config.reject_saturated and _saturated(raw, meta.bit_depth)):
+        if (raw.dtype.kind not in 'ui' and not np.all(np.isfinite(raw))) or (
+                config.reject_saturated and _saturated(raw, meta.bit_depth)):
             return None
         calibrated, info = apply_calibration(raw, calibration)
-        if not np.all(np.isfinite(calibrated)) or (config.reject_saturated and info["saturated"]):
+        if ((calibration is not None or raw.dtype.kind not in 'ui') and not np.all(np.isfinite(calibrated))) or (
+                config.reject_saturated and info["saturated"]):
             return None
         return calibrated
 
@@ -547,8 +557,6 @@ def stack_source_geometry(
         reference_plan = motion_reference_plan(source, config, unscreened)
         chosen_reference = reference_plan['anchor_index']
     capture_set = hasattr(source, 'member_ranges')
-    if capture_set and config.geometry_mode == 'none':
-        raise ValueError('A capture set needs a motion model to match its captures.')
     # A capture set estimates geometry within its reference capture, as that capture alone;
     # the other captures are matched to it below.
     lo, hi = (source.member_ranges()[int(source.member_of(chosen_reference))] if capture_set else (0, n))
@@ -851,9 +859,27 @@ def stack_source_geometry(
                                                                            tolerate=True))
         return [sampled_displacements.get(index, (0., 0.)) for index in indices]
 
+    anchor_spectrum = (prepare_reference_spectrum(anchor_plane)
+                       if track_translation and static_attitude else None)
+
+    def translation_shift(index, plane, *, render_fn=None):
+        """Translation shift for ``track_translation``, reusing cached shifts and static spectrum."""
+        if index in sampled_displacements:
+            return sampled_displacements[index]
+        if index == anchor_index:
+            shift = (0., 0.)
+        elif static_attitude:
+            shift = phase_correlation_shift(anchor_plane, plane, reference_spectrum=anchor_spectrum)
+        else:
+            predicted = (render_fn(anchor_plane, poses[index], anchor_pose) if render_fn is not None
+                         else render_observed(anchor_plane, model, poses[index], anchor_pose))
+            shift = phase_correlation_shift(predicted, plane)
+        sampled_displacements[index] = shift
+        return shift
+
     def observe(indices):
         """Drift-corrected pose and colour plane per index; None for unusable or out-of-range frames."""
-        frames = [usable_frame(source.read_raw(int(index))) for index in indices]
+        frames = [usable_frame(reader.read_raw(int(index))) for index in indices]
         kept = [k for k, frame in enumerate(frames) if frame is not None]
         observed = [None] * len(indices)
         if not kept:
@@ -868,15 +894,12 @@ def stack_source_geometry(
                 index, frame = int(indices[k]), frames[k]
                 colour_plane = local_plane(frame)
                 plane = colour_plane if colour_retry else _alignment_plane(frame,color)
-                pose = poses[index]
                 if ring_registration is not None or track_surface or track_field:
                     if index not in sampled_displacements:
                         sampled_displacements[index] = required_displacement(index,plane,frame,tolerate=True)
                     shift = sampled_displacements[index]
                 elif track_translation:
-                    predicted = (anchor_plane if static_attitude or index == anchor_index else
-                                 local_render(anchor_plane,pose,anchor_pose))
-                    shift = phase_correlation_shift(predicted,plane)
+                    shift = translation_shift(index, plane, render_fn=local_render)
                 else:
                     shift = 0.,0.
                 colour_planes.append(colour_plane)
@@ -901,9 +924,7 @@ def stack_source_geometry(
             sampled_displacements[index] = required_displacement(index, plane, frame, tolerate=True)
             return sampled_displacements[index]
         if track_translation:
-            predicted = (anchor_plane if static_attitude else
-                         render_observed(anchor_plane, model, poses[index], anchor_pose))
-            return phase_correlation_shift(predicted, plane)
+            return translation_shift(index, plane)
         return 0., 0.
 
     registration_precision = 'float64'
@@ -1016,9 +1037,9 @@ def stack_source_geometry(
     bin_accum = np.zeros((n_bins,) + accum.shape) if n_bins else None
     bin_weight = np.zeros((n_bins,) + weight.shape) if n_bins else None
     xg, yg = detector_xy_grids(h, w)
-    # Optical blur crosses globe/ring/shadow boundaries. Keep full bilinear
-    # footprints and CFA completion; classification is for scoring/diagnostics.
-    target_regions = None
+    cfa_channel_masks = ([(idx, channel_mask(cfa_labels(h, w, color), name))
+                          for name, idx in (("R", 0), ("G", 1), ("B", 2))] if bayer else None)
+    ones_hw = np.ones((h, w), dtype=np.float64)
     n_used = 0
     n_rejected = 0
     # Quality of each accumulated frame (NaN otherwise) for the stack summary;
@@ -1048,7 +1069,6 @@ def stack_source_geometry(
         from planetrecon import resume
         import hashlib
         import json
-        from dataclasses import asdict
         state_identity = resume.identity(source, requested_config, calibration, should_cancel)
         from planetrecon.pipeline.preprocess_cache import reconstruction_digest
         state_identity["preprocessing_digest"] = reconstruction_digest(selection) if selection is not None else None
@@ -1060,7 +1080,9 @@ def stack_source_geometry(
         for pose in poses:
             if should_cancel is not None and should_cancel():
                 raise InterruptedError('checkpoint geometry verification cancelled')
-            pose_hash.update(json.dumps(asdict(pose), sort_keys=True).encode())
+            pose_hash.update(json.dumps({
+                **pose.__dict__, 'degeneracy': list(pose.degeneracy),
+            }, sort_keys=True).encode())
         state_identity['geometry'] = diagnostics
         state_identity['poses_sha256'] = pose_hash.hexdigest()
         if n_bins:
@@ -1073,7 +1095,6 @@ def stack_source_geometry(
         restored = resume.load(resume_from, state_identity, accum.shape, n, bayer, geometry=True, bins=n_bins)
         accum, weight = restored['accum'], restored['weight']
         bin_accum, bin_weight = restored['bin_accum'], restored['bin_weight']
-        demosaic_accum, demosaic_weight = restored['demosaic_accum'], restored['demosaic_weight']
         globe_weight, ring_weight = restored['globe_weight'], restored['ring_weight']
         n_used, n_rejected = restored['n_used'], restored['n_rejected']
         next_index = restored['next_index']
@@ -1112,36 +1133,38 @@ def stack_source_geometry(
         return score
 
     def add_moons(entries):
-        """Accumulate [(index, calibrated frame, drift-corrected pose, scalar weight)] in the moon windows."""
+        """Accumulate [(index, calibrated frame, drift-corrected pose, scalar weight[, plane])] in the moon windows."""
         if moon_stack is None:
             return
-        entries = [(i, f, p, s) for i, f, p, s in entries if s > 0]
-        if not entries:
+        active = [entry for entry in entries if entry[3] > 0]
+        if not active:
             return
-        frames = [(int(index), frame, _alignment_plane(frame, color), moon_placed(pose))
-                  for index, frame, pose, _ in entries]
-        for contribution, (_, _, _, score) in zip(moon_stack.contribute_many(frames), entries):
-            moon_stack.add(contribution, score)
+        frames = [(int(entry[0]), entry[1],
+                   entry[4] if len(entry) > 4 and entry[4] is not None else _alignment_plane(entry[1], color),
+                   moon_placed(entry[2]))
+                  for entry in active]
+        for contribution, entry in zip(moon_stack.contribute_many(frames), active):
+            moon_stack.add(contribution, entry[3])
 
     gpu_accumulator = None
     if backend.name == 'cuda':
         if isinstance(model, SaturnSceneModel):
             from planetrecon.backends.torch_saturn import TorchSaturnAccumulator
             gpu_accumulator = TorchSaturnAccumulator((h,w),model,color,accum,weight,
-                demosaic_accum,demosaic_weight,globe_weight,ring_weight,ref_pose)
+                None,None,globe_weight,ring_weight,ref_pose)
         else:
             from planetrecon.backends.torch_globe import TorchGlobeAccumulator
             gpu_accumulator = TorchGlobeAccumulator((h,w),model,color,accum,weight,
-                                                   demosaic_accum,demosaic_weight)
+                                                   None,None)
         if n_bins:
             gpu_accumulator.enable_bins(bin_accum, bin_weight)
 
     def sync_sums(bins=True):
         """Copy the device sums to the host; previews leave the rank-bin sums on the device."""
-        nonlocal accum, weight, demosaic_accum, demosaic_weight, globe_weight, ring_weight, bin_accum, bin_weight
+        nonlocal accum, weight, globe_weight, ring_weight, bin_accum, bin_weight
         if gpu_accumulator is not None:
             sums = gpu_accumulator.download()
-            accum, weight, demosaic_accum, demosaic_weight = sums[:4]
+            accum, weight = sums[:2]
             if isinstance(model, SaturnSceneModel):
                 globe_weight,ring_weight = sums[4:]
             if n_bins and bins:
@@ -1158,15 +1181,20 @@ def stack_source_geometry(
         nonlocal seq
         if on_event is None:
             return
-        sync_sums(bins=False)  # The preview is the plain weighted mean.
-        cov = weight.copy()
-        image = _normalise_stack(accum, weight)
-        if moon_stack is not None:
-            image = moon_stack.composite(image)
-        result = ReconstructionResult(
-            image=image,
-            coverage=cov,
-            validity=cov > 0,
+
+        def form(result):
+            sync_sums(bins=False)  # The preview is the plain weighted mean.
+            cov = weight.copy()
+            image = _normalise_stack(accum, weight)
+            if moon_stack is not None:
+                image = moon_stack.composite(image)
+            result.image = image
+            result.coverage, result.validity = cov, cov > 0
+            if isinstance(model, SaturnSceneModel):
+                result.layer_coverage = {"globe": globe_weight.copy(), "ring": ring_weight.copy()}
+
+        result = DeferredResult(
+            form,
             units=units,
             channel_order=channel_order,
             backend=backend.name,
@@ -1188,15 +1216,16 @@ def stack_source_geometry(
                 "geometry": diagnostics,
             },
             warnings=list(warnings),
-            layer_coverage={"globe": globe_weight.copy(), "ring": ring_weight.copy()}
-            if isinstance(model, SaturnSceneModel) else {},
         )
-        complete_bayer_rgb(result, target_regions)
+        result.then(complete_bayer_rgb)
         seq += 1
+        held = sys.getrefcount(result)
         on_event(
             result,
             {"seq": seq, "n_used": n_used, "n_processed": n_used + n_rejected, "n_total": n, "backend": backend.name},
         )
+        if not result.formed and sys.getrefcount(result) > held:
+            result.form()
 
     if config.frame_preselection:
         emit("cache_ready", incomplete=True)
@@ -1214,8 +1243,8 @@ def stack_source_geometry(
         import torch
         indices = [index for index, _ in members]
         frames = [frame for _, frame in members]
-        stacked, rgb, colour_planes, planes = group_planes(frames)
-        kept, frame_poses, scores, qualities = [], [], [], []
+        stacked, _, colour_planes, planes = group_planes(frames)
+        kept, frame_poses, scores = [], [], []
         for k, (index, (dx, dy)) in enumerate(zip(indices, group_displacements(indices, planes, frames))):
             if not np.isfinite([dx, dy]).all() or max(abs(dx), abs(dy)) > config.max_shift_px:
                 continue
@@ -1225,7 +1254,6 @@ def stack_source_geometry(
                 continue
             kept.append(k)
             frame_poses.append(replace(poses[index], cx=poses[index].cx + dx, cy=poses[index].cy + dy))
-            qualities.append(score)
             scores.append(score)
         if not kept:
             return 0, len(members)
@@ -1240,33 +1268,59 @@ def stack_source_geometry(
             sample_xy = predicted_local_coordinates_batch(local_template_with_support, colour_planes[chosen],
                                                           frame_poses, anchor_pose, renderer.__self__, point_grid)
         covered = gpu_accumulator.add(stacked[chosen], frame_poses, ref_pose, score,
-                                      rgb[chosen] if bayer else None, sample_xy, bins=bins)
-        add_moons([(indices[k], frames[k], pose, moon_score(indices[k], s))
+                                      None, sample_xy, bins=bins)
+        add_moons([(indices[k], frames[k], pose, moon_score(indices[k], s),
+                    None if colour_retry else planes[k])
                    for k, pose, s, ok in zip(kept, frame_poses, scores, covered) if ok])
         if frame_quality is not None:
-            for k, quality, ok in zip(kept, qualities, covered):
+            for k, quality, ok in zip(kept, scores, covered):
                 if ok:
                     frame_quality[indices[k]] = quality
         return sum(covered), len(members) - sum(covered)
 
-    for indices, batch in source.iter_batches(config.batch_frames, start=next_index, should_cancel=should_cancel):
+    order = np.arange(next_index, n)
+    if selection is not None:
+        order = order[selection.accepted[next_index:]]
+    cursor = next_index
+    last_checkpoint = time.monotonic()
+    dirty = False
+
+    def save_checkpoint():
+        nonlocal last_checkpoint, dirty
+        sync_sums()
+        resume.save(state_checkpoint, state_identity, {
+            'accum': accum, 'weight': weight, 'reference': None,
+            'demosaic_accum': demosaic_accum, 'demosaic_weight': demosaic_weight,
+            'globe_weight': globe_weight, 'ring_weight': ring_weight,
+            'bin_accum': bin_accum, 'bin_weight': bin_weight,
+            'reference_index': diagnostics['reference_index'],
+            'n_used': n_used, 'n_rejected': n_rejected, 'next_index': n_used + n_rejected,
+            resume.FRAME_QUALITY: frame_quality,
+            'execution_history': execution_history, 'warnings': warnings,
+            'moons': moon_state if moon_stack is None else {**moon_state, **moon_stack.state()},
+            'moon_accum': None if moon_stack is None else moon_stack.accum,
+            'moon_weight': None if moon_stack is None else moon_stack.weight}, geometry=True)
+        last_checkpoint, dirty = time.monotonic(), False
+
+    for indices, batch in reader.batches(order, config.batch_frames, should_cancel=should_cancel):
         if should_cancel is not None and should_cancel():
             cancelled = True
             break
+        dirty = True
         members = []
         for local, index in enumerate(indices):
             if should_cancel is not None and should_cancel():
                 cancelled = True
                 break
-            if selection is not None and not selection.accepted[index]:
-                n_rejected += 1
-                continue
+            index = int(index)
+            n_rejected += index - cursor
+            cursor = index + 1
             calibrated = usable_frame(batch[local])
             if calibrated is None:
                 n_rejected += 1
                 continue
             if grouped:
-                members.append((int(index), calibrated))
+                members.append((index, calibrated))
                 if len(members) == group:
                     used, rejected = stack_group(members)
                     n_used, n_rejected, members = n_used + used, n_rejected + rejected, []
@@ -1274,23 +1328,21 @@ def stack_source_geometry(
             gpu_frame = gpu_planes.upload(calibrated) if gpu_planes is not None else None
             if gpu_frame is not None:
                 quality_plane = None
-                demo = gpu_planes.demosaic(gpu_frame) if bayer else None
-                plane = gpu_planes.luminance(gpu_frame) if colour_retry else gpu_planes.tracking(gpu_frame)
+                demo = gpu_planes.demosaic(gpu_frame) if bayer and (colour_retry or config.local_alignment) else None
+                plane = gpu_planes.luminance(gpu_frame, demo) if colour_retry else gpu_planes.tracking(gpu_frame)
             else:
                 quality_plane = _alignment_plane(calibrated, color)
                 demo = demosaic(calibrated) if bayer and (colour_retry or config.local_alignment) else None
                 plane = (_alignment_plane(demo, 'RGB')
                          if colour_retry else quality_plane)
-            pose = poses[int(index)]
+            pose = poses[index]
             if ring_registration is not None or track_surface or track_field:
-                dx, dy = (sampled_displacements[int(index)] if int(index) in sampled_displacements
-                          else required_displacement(int(index), plane, calibrated, tolerate=True))
+                dx, dy = (sampled_displacements[index] if index in sampled_displacements
+                          else required_displacement(index, plane, calibrated, tolerate=True))
             elif track_translation:
                 # Predict the anchor before fitting camera translation, so
                 # registration does not absorb the selected field rotation.
-                predicted = (anchor_plane if static_attitude or int(index) == anchor_index else
-                             render_observed(anchor_plane, model, pose, anchor_pose))
-                dx, dy = phase_correlation_shift(predicted, plane)
+                dx, dy = translation_shift(index, plane)
             if ring_registration is not None or track_translation or track_surface or track_field:
                 if (not np.isfinite([dx, dy]).all() or abs(dx) > config.max_shift_px
                         or abs(dy) > config.max_shift_px):
@@ -1334,23 +1386,21 @@ def stack_source_geometry(
             bins = frame_bins(index, score, gpu_accumulator is not None)
             if local_selection is not None:
                 # Blend of the alignment points that selected this frame, in reference geometry.
-                score = score * (local_selection.weights_tensor(int(index)) if gpu_accumulator is not None
-                                 else local_selection.weights(int(index)))
+                score = score * (local_selection.weights_tensor(index) if gpu_accumulator is not None
+                                 else local_selection.weights(index))
             sample_xy = None
             # Alignment points with device drift tracking always stack in groups (stack_group).
             if config.local_alignment:
-                local_image = (gpu_planes.luminance(gpu_frame).cpu().numpy() if gpu_frame is not None else
+                local_image = (gpu_planes.luminance(gpu_frame, demo).cpu().numpy() if gpu_frame is not None else
                                _alignment_plane(demo,'RGB') if bayer else local_plane(calibrated))
                 sample_xy = local_coordinates(local_template_with_support,local_image,
                     pose,anchor_pose,local_render,backend.name == 'cuda',
                     should_cancel=should_cancel,ap_size=config.ap_size,trust=local_trust)
             if gpu_accumulator is not None:
-                if bayer and demo is None:
-                    demo = demosaic(calibrated)
                 if gpu_accumulator.add(calibrated if gpu_frame is None else gpu_frame,
-                                       pose,ref_pose,score,demo,sample_xy,bins=bins):
+                                       pose,ref_pose,score,None,sample_xy,bins=bins):
                     if frame_quality is not None:
-                        frame_quality[int(index)] = quality
+                        frame_quality[index] = quality
                     add_moons([(index, calibrated, pose, moon_score(index, quality))])
                     n_used += 1
                 else:
@@ -1366,8 +1416,6 @@ def stack_source_geometry(
             # windows sample the frame as recorded.
             calibrated_raw = calibrated
             calibrated = calibrated * (gain[..., None] if calibrated.ndim == 3 else gain)
-            if demo is not None:
-                demo = demo * gain[..., None]
             if isinstance(model,SaturnSceneModel):
                 valid &= ~layer_info['moon'] & ~layer_info['ring_degenerate']
             y_idx = yd - 0.5
@@ -1376,11 +1424,9 @@ def stack_source_geometry(
                 return bilinear_push(samples, yd, xd, shape, valid=valid, weights=placed)
 
             if bayer:
-                labels = cfa_labels(h, w, color)
                 rgb_add = np.zeros((h, w, 3), dtype=np.float64)
                 rgb_w = np.zeros((h, w, 3), dtype=np.float64)
-                for name, idx in (("R", 0), ("G", 1), ("B", 2)):
-                    mask = channel_mask(labels, name)
+                for idx, mask in cfa_channel_masks:
                     a, wt = push_samples(
                         calibrated,
                         y_idx,
@@ -1394,11 +1440,6 @@ def stack_source_geometry(
                 accum += scale * rgb_add
                 weight += scale * rgb_w
                 frame_coverage = rgb_w
-                if demo is None:
-                    demo = demosaic(calibrated)
-                da, dw = push_samples(demo, y_idx, x_idx, (h, w), valid=valid)
-                demosaic_accum += scale * da
-                demosaic_weight += scale * dw
             elif rgb:
                 if calibrated.ndim == 2:
                     raise ValueError("RGB source produced a 2-D frame")
@@ -1421,42 +1462,35 @@ def stack_source_geometry(
                 bin_accum[k] += m * frame_sum
                 bin_weight[k] += m * frame_coverage
             if layer_labels is not None:
-                ones = np.ones((h, w), dtype=np.float64)
                 _ga, gw = push_samples(
-                    ones, y_idx, x_idx, (h, w),
+                    ones_hw, y_idx, x_idx, (h, w),
                     valid=valid & (layer_labels == LAYER_GLOBE),
                 )
                 _ra, rw = push_samples(
-                    ones, y_idx, x_idx, (h, w),
+                    ones_hw, y_idx, x_idx, (h, w),
                     valid=valid & ((layer_labels == LAYER_NEAR_RING) | (layer_labels == LAYER_FAR_RING)),
                 )
                 globe_weight += score * gw
                 ring_weight += score * rw
             if frame_quality is not None:
-                frame_quality[int(index)] = quality
+                frame_quality[index] = quality
             add_moons([(index, calibrated_raw, pose, moon_score(index, quality))])
             n_used += 1
         if members:
             # Frames read before a cancellation still complete, so the checkpoint stays contiguous.
             used, rejected = stack_group(members)
             n_used, n_rejected = n_used + used, n_rejected + rejected
-        if state_checkpoint is not None:
-            sync_sums()
-            resume.save(state_checkpoint, state_identity, {
-                'accum': accum, 'weight': weight, 'reference': None,
-                'demosaic_accum': demosaic_accum, 'demosaic_weight': demosaic_weight,
-                'globe_weight': globe_weight, 'ring_weight': ring_weight,
-                'bin_accum': bin_accum, 'bin_weight': bin_weight,
-                'reference_index': diagnostics['reference_index'],
-                'n_used': n_used, 'n_rejected': n_rejected, 'next_index': n_used+n_rejected,
-                resume.FRAME_QUALITY: frame_quality,
-                'execution_history': execution_history, 'warnings': warnings,
-                'moons': moon_state if moon_stack is None else {**moon_state, **moon_stack.state()},
-                'moon_accum': None if moon_stack is None else moon_stack.accum,
-                'moon_weight': None if moon_stack is None else moon_stack.weight}, geometry=True)
+        cancelled = cancelled or bool(should_cancel is not None and should_cancel())
+        if state_checkpoint is not None and (
+                cancelled or time.monotonic() - last_checkpoint >= CHECKPOINT_INTERVAL_S):
+            save_checkpoint()
         emit("baseline", incomplete=True)
         if cancelled:
             break
+    if not cancelled and not (should_cancel is not None and should_cancel()):
+        n_rejected += n - cursor
+    if state_checkpoint is not None and dirty:
+        save_checkpoint()
 
     cancelled = cancelled or bool(should_cancel is not None and should_cancel())
     if unresolved:
@@ -1489,11 +1523,6 @@ def stack_source_geometry(
             "ring_coverage_mean": float(np.mean(ring_weight)),
         },
     }
-    if bayer and demosaic_accum is not None:
-        provenance["demosaic_first"] = {
-            "label": "comparison",
-            "mean": float(np.mean(_normalise_stack(demosaic_accum, demosaic_weight))),
-        }
     if n_used == 0 and not cancelled:
         raise ValueError("no usable frames remain after rejection")
     from planetrecon.pipeline.baseline import _stack_quality
@@ -1519,7 +1548,7 @@ def stack_source_geometry(
         layer_coverage={"globe": globe_weight, "ring": ring_weight}
         if isinstance(model, SaturnSceneModel) else {},
     )
-    complete_bayer_rgb(result, target_regions)
+    complete_bayer_rgb(result)
     emit(result.stage, incomplete=result.incomplete)
     return result
 

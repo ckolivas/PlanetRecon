@@ -58,8 +58,9 @@ def refine_motion_template(template, indices, read_aligned, *, size, use_cuda=Fa
         image, support = aligned
         field = matcher.displacement(image, (0., 0.)) if len(matcher.centres) else (0., 0.)
         # Rendered planes are already weighted by their bilinear support.
-        total += pull(image, field)
-        weight += pull(support, field)
+        pulled = pull(np.stack((image, support), axis=-1), field)
+        total += pulled[..., 0]
+        weight += pulled[..., 1]
     refined = np.divide(total, weight, out=template.copy(), where=weight > 1e-12)
     return refined, weight >= 4. - 1e-9
 
@@ -83,8 +84,9 @@ def _refine_on_device(template, matcher, indices, read_aligned, should_cancel, p
             continue
         image, support = (torch.as_tensor(a, device='cuda:0', dtype=torch.float64) for a in aligned)
         field = matcher.displacement_tensor(image, (0., 0.))
-        total.add_(sample(image, yy + field[1], xx + field[0]))
-        weight.add_(sample(support, yy + field[1], xx + field[0]))
+        pulled = sample(torch.stack((image, support), 0), yy + field[1], xx + field[0])
+        total.add_(pulled[0])
+        weight.add_(pulled[1])
     total, weight = total.cpu().numpy(), weight.cpu().numpy()
     refined = np.divide(total, weight, out=template.copy(), where=weight > 1e-12)
     return refined, weight >= 4. - 1e-9
@@ -114,8 +116,9 @@ def _refine_groups(template, matcher, indices, read_group, group, should_cancel,
             # Matching runs in the precision of the planes read; sums stay float64.
             points, templates = grid.fixed(matcher, images.dtype)
         field, _ = grid.fixed_fields(gaussian_proxy(images), points, templates)
-        total += sample_frames(images, field).sum(0)
-        weight += sample_frames(supports, field).sum(0)
+        pulled = sample_frames(torch.stack((images, supports), 1), field)
+        total += pulled[:, 0].sum(0)
+        weight += pulled[:, 1].sum(0)
     total, weight = total.cpu().numpy(), weight.cpu().numpy()
     refined = np.divide(total, weight, out=template.copy(), where=weight > 1e-12)
     return refined, weight >= 4. - 1e-9

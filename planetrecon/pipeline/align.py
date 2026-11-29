@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 import numpy as np
+from scipy import fft as sfft
 
 
 @lru_cache(maxsize=4)
@@ -15,6 +16,19 @@ def correlation_filter(shape):
     fy = np.fft.fftfreq(shape[0])[:, None]
     fx = np.fft.fftfreq(shape[1])[None, :]
     return np.exp(-4 * np.pi**2 * 1.5**2 * (fx*fx + fy*fy))
+
+
+@lru_cache(maxsize=4)
+def _rfft_correlation_filter(shape):
+    fy = np.fft.fftfreq(shape[0])[:, None]
+    fx = np.fft.rfftfreq(shape[1])[None, :]
+    return np.exp(-4 * np.pi**2 * 1.5**2 * (fx*fx + fy*fy))
+
+
+def prepare_reference_spectrum(reference: np.ndarray) -> np.ndarray:
+    """Conjugate half-plane rfft2 spectrum premultiplied by the correlation filter."""
+    ref = np.asarray(reference, dtype=np.float64)
+    return np.conj(sfft.rfft2(ref - ref.mean())) * _rfft_correlation_filter(ref.shape)
 
 
 def peak_neighbours(py, px, shape):
@@ -46,8 +60,13 @@ def phase_correlation_shift(reference: np.ndarray, frame: np.ndarray, *, referen
     """Amplitude-weighted correlation avoids phase-only locking to Bayer noise."""
     ref = np.asarray(reference, dtype=np.float64)
     img = np.asarray(frame, dtype=np.float64)
+    h, w = ref.shape
+    half_w = w // 2 + 1
     if reference_spectrum is None:
-        reference_spectrum = np.conj(np.fft.fft2(ref-ref.mean()))
-    cross = np.fft.fft2(img-img.mean()) * reference_spectrum
-    corr = np.fft.ifft2(cross * correlation_filter(ref.shape)).real
+        weighted_ref = np.conj(sfft.rfft2(ref - ref.mean())) * _rfft_correlation_filter((h, w))
+    elif reference_spectrum.shape[1] == half_w:
+        weighted_ref = reference_spectrum
+    else:
+        weighted_ref = reference_spectrum[:, :half_w] * _rfft_correlation_filter((h, w))
+    corr = sfft.irfft2(sfft.rfft2(img - img.mean()) * weighted_ref, s=(h, w))
     return correlation_peak(corr)

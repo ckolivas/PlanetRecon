@@ -18,9 +18,10 @@ def surface_displacement(reference, frame, model, pose, reference_pose, *, rende
         if renderer is not None:
             return renderer(image, pose, reference_pose, gain_channels=gain_channels)
         return render_observed(image, model, pose, reference_pose, gain_channels=gain_channels)
-    predicted = render(reference)
-    y, x = np.indices(reference.shape)
-    rx, ry = x+.5-reference_pose.cx, reference_pose.cy-y-.5
+    h, w = reference.shape
+    y = np.arange(h, dtype=np.float64)[:, None]
+    x = np.arange(w, dtype=np.float64)[None, :]
+    rx, ry = x + .5 - reference_pose.cx, reference_pose.cy - y - .5
     if model.apply_field:
         rx, ry = field_rotate_sky(rx, ry, -reference_pose.field_angle_rad)
     _, _, reference_globe, _ = sky_to_body(rx, ry, model.globe, reference_pose.t_s)
@@ -28,13 +29,15 @@ def surface_displacement(reference, frame, model, pose, reference_pose, *, rende
     # proxy). Foreshortening can stretch that artificial edge deep into the new
     # disc. Require a complete reference neighbourhood before warping support.
     reference_support = minimum_filter(reference_globe, size=3, mode='constant', cval=0)
-    support = render(reference_support.astype(float), gain_channels=0)
-    sx, sy = x+.5-pose.cx, pose.cy-y-.5
+    stacked = np.stack((np.asarray(reference, dtype=np.float64), reference_support.astype(np.float64)), axis=-1)
+    projected = render(stacked, gain_channels=1)
+    predicted, support = projected[..., 0], projected[..., 1]
+    sx, sy = x + .5 - pose.cx, pose.cy - y - .5
     if model.apply_field:
         sx, sy = field_rotate_sky(sx, sy, -pose.field_angle_rad)
     _, _, on_globe, _ = sky_to_body(sx, sy, model.globe, pose.t_s)
     # Exclude the interpolated limb as well as newly visible longitudes. Its
     # pixelated silhouette changes under rotation without any camera drift.
-    mask = minimum_filter((support >= 1.-1e-12) & on_globe,
+    mask = minimum_filter((support >= 1. - 1e-12) & on_globe,
                           size=15, mode='constant', cval=0)
     return MaskedRegistration(predicted, mask).displacement(frame, distinct_peaks=True)

@@ -13,20 +13,40 @@ def _fft_workers():
     return max(1, int(limit)) if limit.isdigit() else default_thread_count()
 
 
-def observed_correlations(proxy, template, mask):
+def _support_correlation(mask):
+    """Exact linear correlation of an all-ones array with mask[::-1, ::-1] via 2D prefix sums."""
+    h, w = mask.shape
+    rev = np.asarray(mask[::-1, ::-1], dtype=np.float64)
+    cs = np.zeros((h + 1, w + 1), dtype=np.float64)
+    np.cumsum(rev, axis=0, out=cs[1:, 1:])
+    np.cumsum(cs[1:, 1:], axis=1, out=cs[1:, 1:])
+    ys = np.arange(2 * h - 1)
+    xs = np.arange(2 * w - 1)
+    r0 = np.maximum(0, ys - h + 1)[:, None]
+    r1 = (np.minimum(h - 1, ys) + 1)[:, None]
+    c0 = np.maximum(0, xs - w + 1)[None, :]
+    c1 = (np.minimum(w - 1, xs) + 1)[None, :]
+    return cs[r1, c1] - cs[r0, c1] - cs[r1, c0] + cs[r0, c0]
+
+
+def observed_correlations(proxy, template, mask, *, _prepared=None):
     """Four linear correlations, sharing the repeated proxy and mask FFTs."""
     full = tuple(2*n-1 for n in proxy.shape)
     shape = tuple(next_fast_len(n, real=True) for n in full)
     # Multithreaded transforms give the same values; the job's thread limit applies.
     workers = _fft_workers()
     observed = rfft2(proxy, s=shape, workers=workers)
-    kernel = rfft2(mask[::-1,::-1], s=shape, workers=workers)
+    if _prepared is None:
+        kernel = rfft2(mask[::-1, ::-1], s=shape, workers=workers)
+        template_fft = rfft2(template[::-1, ::-1], s=shape, workers=workers)
+        support = _support_correlation(mask)
+    else:
+        kernel, template_fft, support = _prepared
     def inverse(product):
         return irfft2(product, s=shape, workers=workers)[:full[0],:full[1]]
-    dot = inverse(observed*rfft2(template[::-1,::-1], s=shape, workers=workers))
+    dot = inverse(observed*template_fft)
     total = inverse(observed*kernel)
     squares = inverse(rfft2(proxy**2, s=shape, workers=workers)*kernel)
-    support = inverse(rfft2(np.ones(proxy.shape), s=shape, workers=workers)*kernel)
     return dot,total,squares,support
 
 
@@ -86,18 +106,32 @@ class MaskedRegistration:
         proxy = gaussian_filter(reference, 1.5)
         self.template = np.zeros(self.shape)
         self.energy = 0.
+        self._prepared = None
         if self.count >= 32:
             self.template[self.mask] = proxy[self.mask] - proxy[self.mask].mean()
             self.energy = float(np.sum(self.template**2))
+
+    def _prepare(self):
+        if self._prepared is None:
+            full = tuple(2 * n - 1 for n in self.shape)
+            shape = tuple(next_fast_len(n, real=True) for n in full)
+            workers = _fft_workers()
+            mask_f = self.mask.astype(float)
+            self._prepared = (
+                rfft2(mask_f[::-1, ::-1], s=shape, workers=workers),
+                rfft2(self.template[::-1, ::-1], s=shape, workers=workers),
+                _support_correlation(mask_f),
+            )
+        return self._prepared
 
     def displacement(self, frame, *, min_improvement=0., distinct_peaks=False):
         """Return a supported displacement, or None when observed pixels do not constrain it."""
         if self.energy <= 1e-12:
             return None
         proxy = gaussian_filter(np.asarray(frame, dtype=float), 1.5)
-        mask = self.mask.astype(float)
         # Linear correlations: padding is never treated as observed dark sky.
-        dot,total,squares,support = observed_correlations(proxy,self.template,mask)
+        dot, total, squares, support = observed_correlations(proxy, self.template, self.mask,
+                                                             _prepared=self._prepare())
         variance = np.maximum(squares - total**2/self.count, 0.)
         denominator = np.sqrt(self.energy*variance)
         valid = (support >= self.count - 1e-6) & (denominator > 1e-12)

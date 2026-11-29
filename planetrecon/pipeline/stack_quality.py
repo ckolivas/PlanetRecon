@@ -1,7 +1,7 @@
 """Stack quality summary: frames, weighting, effective frame count and SNR.
 
-Each accumulated frame contributes with its scalar weight (linear quality or
-equal). The effective number of frames, (sum w)^2 / sum w^2, is the count of
+Each accumulated frame contributes with its scalar weight (linear quality).
+The effective number of frames, (sum w)^2 / sum w^2, is the count of
 equally weighted frames giving the same noise reduction, so stack noise falls
 by sqrt(N_eff) relative to one frame for independent noise. With alignment
 points every point stacks its own best frames, so the count and quality are
@@ -44,10 +44,10 @@ def frame_noise(frame, color_mode):
     for plane in _planes(np.asarray(frame, dtype=np.float64), color_mode):
         if min(plane.shape) < 8:
             continue
-        response = convolve(plane, NOISE_KERNEL, mode='nearest')[1:-1, 1:-1] / 6.
+        across = plane[:, :-2] - 2.0 * plane[:, 1:-1] + plane[:, 2:]
+        response = (across[:-2] - 2.0 * across[1:-1] + across[2:]) / 6.0
         level = uniform_filter(plane, 3, mode='nearest')[1:-1, 1:-1]
-        background = np.percentile(level, 5)
-        top = np.percentile(level, 99.5)
+        background, top = np.percentile(level, (5, 99.5))
         if not top > background:
             continue
         target = level > background + .5 * (top - background)
@@ -132,9 +132,12 @@ def summarise(frame_quality, *, screened=None, local_selection=None, frame_snr=N
         counts = chosen.sum(0)
         if counts.any():
             live = np.flatnonzero(counts)
-            per_point = [_effective(weights[chosen[:, a]]) for a in live]
-            point_quality = [float(np.sum(weights[chosen[:, a]] * quality[chosen[:, a]]) / weights[chosen[:, a]].sum())
-                             for a in live]
+            C = chosen[:, live].astype(np.float64)
+            sw = weights @ C
+            sw2 = (weights * weights) @ C
+            swq = (weights * quality) @ C
+            per_point = np.divide(sw * sw, sw2, out=np.zeros_like(sw), where=sw > 0)
+            point_quality = swq / sw
             summary['alignment_points'] = {'points': int(chosen.shape[1]), 'frames_per_point': _spread(counts[live]),
                                            'effective_frames': _spread(per_point),
                                            'weighted_quality': _spread(point_quality)}

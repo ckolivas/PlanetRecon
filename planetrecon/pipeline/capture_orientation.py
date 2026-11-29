@@ -27,7 +27,7 @@ from scipy.optimize import minimize
 from planetrecon.geometry.coords import detector_xy_grids
 from planetrecon.geometry.model import FieldOnlyModel, render_observed
 from planetrecon.geometry.pose import FramePose
-from planetrecon.pipeline.align import phase_correlation_shift
+from planetrecon.pipeline.align import phase_correlation_shift, prepare_reference_spectrum
 
 METHOD = 'capture base orientation v2'
 WINDOWS = 6          # Windows measured per capture, spread over its duration.
@@ -68,10 +68,12 @@ def _read_window(frames, read_plane, should_cancel=None):
 def _mean_image(planes, reference=None):
     """Translation-registered mean of [(index, plane)] on the first plane (or ``reference``)."""
     images, used = [], []
+    ref_spec = None if reference is None else prepare_reference_spectrum(reference)
     for index, plane in planes:
         if reference is None:
             reference = plane
-        dx, dy = phase_correlation_shift(reference, plane)
+            ref_spec = prepare_reference_spectrum(reference)
+        dx, dy = phase_correlation_shift(reference, plane, reference_spectrum=ref_spec)
         if not np.isfinite([dx, dy]).all():
             continue
         images.append(ndshift(plane, (-dy, -dx), order=3, mode='nearest') if dx or dy else plane)
@@ -112,10 +114,12 @@ def _fit_turn(predicted, support, target, cx, cy, extent):
         sx, sy, _ = field.src_to_ref(x, y, FramePose(0., angle, cx, cy), reference)
         return map_coordinates(coefficients, (sy - .5, sx - .5), order=3, mode='nearest', prefilter=False)
 
+    target_spec = prepare_reference_spectrum(target)
     best = None
     for degrees in np.arange(-SEARCH_DEG, SEARCH_DEG + 1e-9, COARSE_STEP_DEG):
         angle = np.radians(degrees)
-        dx, dy = phase_correlation_shift(rotated(angle), target)
+        dx, dy = phase_correlation_shift(target, rotated(angle), reference_spectrum=target_spec)
+        dx, dy = -dx, -dy
         if not np.isfinite([dx, dy]).all():
             continue
         value = correlation(angle, dx, dy)
@@ -170,8 +174,12 @@ def capture_orientations(source, selection, poses, model, anchor_index, anchor_p
     ref_pose = FramePose(float(np.mean(times[used])), float(np.mean([poses[i].field_angle_rad for i in used])),
                          cx, cy)
     stacked = np.stack((reference, np.ones_like(reference)), -1)
+    def _project_and_fit(pose, image):
+        projected = render_observed(stacked, model, pose, ref_pose, gain_channels=1)
+        return _fit_turn(projected[..., 0], projected[..., 1], image, cx, cy, extent_px)
+
     with ThreadPoolExecutor(max(1, int(threads))) as pool:
-        # Frames are read here in order; window means and turn fits run on the pool.
+        # Frames are read here in order; window means, projections and turn fits run on the pool.
         means = [[pool.submit(_mean_image, _read_window(frames, read_plane, should_cancel))
                   for frames in _windows(selection, times, lo, hi)] for lo, hi in ranges]
         fits = []
@@ -183,9 +191,7 @@ def capture_orientations(source, selection, poses, model, anchor_index, anchor_p
                     continue
                 epoch = float(np.mean(times[chosen]))
                 pose = FramePose(epoch, float(np.mean([poses[i].field_angle_rad for i in chosen])), cx, cy)
-                projected = render_observed(stacked, model, pose, ref_pose, gain_channels=1)
-                fits[-1].append((epoch, len(chosen), pool.submit(
-                    _fit_turn, projected[..., 0], projected[..., 1], image, cx, cy, extent_px)))
+                fits[-1].append((epoch, len(chosen), pool.submit(_project_and_fit, pose, image)))
         fits = [[(epoch, count, fit.result()) for epoch, count, fit in windows] for windows in fits]
     medians = {}
     members, warnings = [], []

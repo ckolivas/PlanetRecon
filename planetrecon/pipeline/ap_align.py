@@ -196,14 +196,19 @@ class AlignmentPoints:
         self.centres = np.asarray(centres, dtype=np.int64).reshape(-1, 2)[keep]
         self.templates = np.asarray(templates, dtype=np.float64).reshape(-1, size, size)[keep]
         self.window = window
+        self._window_sum = float(window.sum())
         self.weighted = self.templates * window
         self._spectra = None  # Conjugate window and template spectra at search-tile size, formed on first use.
+        self._tile_index = None  # Cached (rows, cols) gather indices for search tiles.
         self._upsample = None  # Linear interpolation from the coarse field grid to pixels, formed on first use.
         self.norm = np.sqrt((self.templates ** 2 * window).sum(axis=(1, 2)))
+        self._inv_norm = 1. / np.maximum(self.norm, 1e-15)
         self.gy = _grid(h, FIELD_STEP)
         self.gx = _grid(w, FIELD_STEP)
         self.wy = _gaussians(self.gy, self.centres[:, 0].astype(float), self.sigma)
         self.wx = _gaussians(self.gx, self.centres[:, 1].astype(float), self.sigma)
+        self._coarse_footprints = GridFootprints(self.centres, (len(self.gy), len(self.gx)), self.sigma,
+                                                 coords=(self.gy, self.gx))
         self.accepted = []
         self.trust = None
         if trust:
@@ -241,22 +246,26 @@ class AlignmentPoints:
         from scipy import fft
         size, R = self.size, self.search
         half, span, lags = size // 2, size + 2 * R, 2 * R + 1
+        fft_span = fft.next_fast_len(span, real=True)
         if self._spectra is None:
-            self._spectra = (np.conj(fft.rfft2(self.window, s=(span, span))),
-                             np.conj(fft.rfft2(self.weighted, s=(span, span))))
+            self._spectra = (np.conj(fft.rfft2(self.window, s=(fft_span, fft_span))),
+                             np.conj(fft.rfft2(self.weighted, s=(fft_span, fft_span))))
+        if self._tile_index is None:
+            offsets = np.arange(span)
+            self._tile_index = ((self.centres[:, 0] - half - R)[:, None, None] + offsets[None, :, None],
+                                (self.centres[:, 1] - half - R)[:, None, None] + offsets[None, None, :])
         window, templates = self._spectra
-        offsets = np.arange(span)
-        rows = (self.centres[:, 0] - half - R)[:, None, None] + offsets[None, :, None]
-        cols = (self.centres[:, 1] - half - R)[:, None, None] + offsets[None, None, :]
+        rows, cols = self._tile_index
         tiles = np.asarray(image, dtype=np.float64)[rows, cols]
-        spectrum = fft.rfft2(tiles)
+        spectrum = fft.rfft2(tiles, s=(fft_span, fft_span))
 
         def lagged(product):
-            return fft.irfft2(product, s=(span, span))[:, :lags, :lags]
-        s1, s2 = lagged(spectrum * window), lagged(fft.rfft2(tiles * tiles) * window)
+            return fft.irfft2(product, s=(fft_span, fft_span))[:, :lags, :lags]
+        s1 = lagged(spectrum * window)
+        s2 = lagged(fft.rfft2(tiles * tiles, s=(fft_span, fft_span)) * window)
         num = lagged(spectrum * templates)
-        var = np.maximum(s2 - s1 * s1 / self.window.sum(), 1e-12)
-        return num / (np.sqrt(var) * np.maximum(self.norm, 1e-15)[:, None, None])
+        var = np.maximum(s2 - s1 * s1 / self._window_sum, 1e-12)
+        return num * (self._inv_norm[:, None, None] / np.sqrt(var))
 
     def peak_fits(self, frame, global_shift):
         """(offset, information, accepted) of every point for one frame, before any trust."""
@@ -303,15 +312,16 @@ class AlignmentPoints:
         """Coarse-grid weighted least squares, then bilinear upsampling."""
         H = trusted(H, self.trust)
         Hd = np.einsum('nij,nj->ni', H, offset)
-        A = np.einsum('ky,kx,kij->yxij', self.wy, self.wx, H)
-        b = np.einsum('ky,kx,ki->yxi', self.wy, self.wx, Hd)
+        # H is symmetric: pack its 3 unique entries with the 2 right-hand-side components.
+        packed = np.stack([H[:, 0, 0], H[:, 0, 1], H[:, 1, 1], Hd[:, 0], Hd[:, 1]], axis=0)
+        a00, a01, a11, b0, b1 = self._coarse_footprints(packed)
         trace = (H[:, 0, 0] + H[:, 1, 1])[ok]
         lam = PRIOR * (np.median(trace) if len(trace) else 1.)
-        A[..., 0, 0] += lam
-        A[..., 1, 1] += lam
-        det = A[..., 0, 0] * A[..., 1, 1] - A[..., 0, 1] * A[..., 1, 0]
-        ux = (A[..., 1, 1] * b[..., 0] - A[..., 0, 1] * b[..., 1]) / det
-        uy = (A[..., 0, 0] * b[..., 1] - A[..., 1, 0] * b[..., 0]) / det
+        a00 = a00 + lam
+        a11 = a11 + lam
+        det = a00 * a11 - a01 * a01
+        ux = (a11 * b0 - a01 * b1) / det
+        uy = (a00 * b1 - a01 * b0) / det
         if self._upsample is None:
             h, w = self.shape
             self._upsample = (_interpolation(np.arange(h, dtype=float), self.gy),
@@ -568,12 +578,22 @@ class LocalQuality:
         lap = np.zeros_like(smooth)
         lap[1:-1, 1:-1] = (smooth[:-2, 1:-1] + smooth[2:, 1:-1] + smooth[1:-1, :-2]
                            + smooth[1:-1, 2:] - 4 * smooth[1:-1, 1:-1])
-        wy = _gaussians(self.ys, centres[:, 0], self.sigma)
-        wx = _gaussians(self.xs, centres[:, 1], self.sigma)
-        # Separable weights: one matrix product per map, not an n x h x w tensor.
-        energy = ((wy @ (lap * lap)) * wx).sum(axis=1)
-        level = ((wy @ smooth) * wx).sum(axis=1)
-        norm = wy.sum(1) * wx.sum(1)
+        rows, r_idx = np.unique(centres[:, 0], return_inverse=True)
+        cols, c_idx = np.unique(centres[:, 1], return_inverse=True)
+        lap2 = lap * lap
+        if len(rows) < len(centres) and len(cols) < len(centres):
+            wy_u = _gaussians(self.ys, rows, self.sigma)
+            wx_u = _gaussians(self.xs, cols, self.sigma)
+            energy = (wy_u @ lap2 @ wx_u.T)[r_idx, c_idx]
+            level = (wy_u @ smooth @ wx_u.T)[r_idx, c_idx]
+            norm = wy_u.sum(1)[r_idx] * wx_u.sum(1)[c_idx]
+        else:
+            wy = _gaussians(self.ys, centres[:, 0], self.sigma)
+            wx = _gaussians(self.xs, centres[:, 1], self.sigma)
+            # Separable weights: one matrix product per map, not an n x h x w tensor.
+            energy = ((wy @ lap2) * wx).sum(axis=1)
+            level = ((wy @ smooth) * wx).sum(axis=1)
+            norm = wy.sum(1) * wx.sum(1)
         return (energy / norm) / np.maximum((level / norm) ** 2, 1e-30)
 
 
@@ -587,12 +607,13 @@ class GridFootprints:
     about 100 times fewer operations).
     """
 
-    def __init__(self, centres, shape, sigma):
+    def __init__(self, centres, shape, sigma, coords=None):
         h, w = shape
+        ys, xs = (np.arange(h, dtype=float), np.arange(w, dtype=float)) if coords is None else coords
         rows, self.row = np.unique(np.asarray(centres[:, 0], dtype=float), return_inverse=True)
         cols, self.col = np.unique(np.asarray(centres[:, 1], dtype=float), return_inverse=True)
-        self.gy = _gaussians(np.arange(h, dtype=float), rows, sigma)  # (rows, h)
-        self.gx = _gaussians(np.arange(w, dtype=float), cols, sigma)  # (cols, w)
+        self.gy = _gaussians(ys, rows, sigma)  # (rows, len(ys))
+        self.gx = _gaussians(xs, cols, sigma)  # (cols, len(xs))
         self.grid = (len(rows), len(cols))
 
     def __call__(self, coefficients):
@@ -628,12 +649,10 @@ class LocalSelection:
         Fourier weighting; the global bin applies outside the points.
         """
         h, w = matcher.shape
-        ys, xs = np.arange(h, dtype=float), np.arange(w, dtype=float)
         sigma = .6 * matcher.spacing
-        self.wy = _gaussians(ys, matcher.centres[:, 0].astype(float), sigma)
-        self.wx = _gaussians(xs, matcher.centres[:, 1].astype(float), sigma)
+        self.n_points = len(matcher.centres)
         self.footprints = GridFootprints(matcher.centres, (h, w), sigma)
-        total = self.footprints(np.ones(len(matcher.centres)))
+        total = self.footprints(np.ones(self.n_points))
         cover = np.minimum(total / .5, 1.)
         self.scale = cover / np.maximum(total, 1e-12)
         self.rest = 1. - cover
@@ -652,7 +671,7 @@ class LocalSelection:
 
     def weights(self, index):
         k = self.row.get(int(index))
-        selected = self.chosen[k].astype(float) if k is not None else np.zeros(self.wy.shape[0])
+        selected = self.chosen[k].astype(float) if k is not None else np.zeros(self.n_points)
         local = self.footprints(selected) * self.scale
         return local + self.rest * float(self.global_mask[index])
 
@@ -673,13 +692,13 @@ class LocalSelection:
     def weights_tensor(self, index, device='cuda:0'):
         """Device equivalent of ``weights``."""
         k = self.row.get(int(index))
-        selected = self.chosen[k] if k is not None else np.zeros(self.wy.shape[0], bool)
+        selected = self.chosen[k] if k is not None else np.zeros(self.n_points, bool)
         return self._device_maps(selected[None], device)[0] + self._device[1] * float(self.global_mask[index])
 
     def bin_weights(self, index):
         """[(bin, per-pixel weight)] for one frame; the weights sum to ``weights(index)``."""
         k = self.row.get(int(index))
-        local = self.bins[k] if k is not None else np.full(self.wy.shape[0], -1)
+        local = self.bins[k] if k is not None else np.full(self.n_points, -1)
         outside = int(self.global_bins[index]) if self.global_mask[index] else -1
         result = []
         order = sorted(set(local[local >= 0].tolist()) | ({outside} if outside >= 0 else set()))
@@ -700,7 +719,7 @@ class LocalSelection:
         terms = [(main, chosen, float(self.global_mask[index]))]
         if self.bins is None:
             return terms
-        local = self.bins[k] if k is not None else np.full(self.wy.shape[0], -1)
+        local = self.bins[k] if k is not None else np.full(self.n_points, -1)
         outside = int(self.global_bins[index]) if self.global_mask[index] else -1
         for b in sorted(set(local[local >= 0].tolist()) | ({outside} if outside >= 0 else set())):
             terms.append((2 * b + fourier_weights.half(index), np.flatnonzero(local == b), float(b == outside)))
@@ -711,13 +730,16 @@ class LocalSelection:
         import torch
         from planetrecon.backends import precision
         as_device = lambda a, dtype: torch.as_tensor(np.ascontiguousarray(a), device=device, dtype=dtype)
-        return (as_device(self.wy.T, precision.BLEND), as_device(self.wx, precision.BLEND),
+        fp = self.footprints
+        wyT = np.ascontiguousarray(fp.gy[fp.row].T)
+        wx = np.ascontiguousarray(fp.gx[fp.col])
+        return (as_device(wyT, precision.BLEND), as_device(wx, precision.BLEND),
                 as_device(self.scale.ravel(), torch.float64), as_device(self.rest.ravel(), torch.float64))
 
     def bin_selections(self, index):
         """A frame's rank bins: (bins, (bins, n_ap) point selections, the bin outside the points or -1)."""
         k = self.row.get(int(index))
-        local = self.bins[k] if k is not None else np.full(self.wy.shape[0], -1)
+        local = self.bins[k] if k is not None else np.full(self.n_points, -1)
         outside = int(self.global_bins[index]) if self.global_mask[index] else -1
         order = sorted(set(local[local >= 0].tolist()) | ({outside} if outside >= 0 else set()))
         selections = np.stack([local == b for b in order]) if order else np.zeros((0, len(local)), bool)

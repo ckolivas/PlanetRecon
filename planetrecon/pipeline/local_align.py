@@ -1,4 +1,5 @@
 """Confidence-gated local translation matching; image data are never sharpened."""
+from functools import lru_cache
 import numpy as np
 from scipy.ndimage import gaussian_filter, map_coordinates, shift as ndshift
 
@@ -10,6 +11,13 @@ def patch_centres(length, window, step, max_shift=3):
     if len(centres) == 1:
         centres[0] = (length-1) // 2
     return centres
+
+
+def _map_with_coords(image, coordinates):
+    if image.ndim == 2:
+        return map_coordinates(image, coordinates, order=1, mode='grid-constant', prefilter=False)
+    return np.stack([map_coordinates(image[..., c], coordinates, order=1, mode='grid-constant', prefilter=False)
+                     for c in range(image.shape[2])], axis=-1)
 
 
 def pull(image, shift_xy):
@@ -27,11 +35,10 @@ def pull(image, shift_xy):
                                mode='grid-constant', prefilter=False)
             return (translate(image) if image.ndim == 2 else
                     np.stack([translate(image[..., c]) for c in range(image.shape[2])], axis=-1))
-    yy, xx = np.indices(image.shape[:2], dtype=np.float64)
-    coordinates = [yy + shift_xy[1], xx + shift_xy[0]]
-    if image.ndim == 2:
-        return map_coordinates(image, coordinates, order=1, mode='grid-constant', prefilter=False)
-    return np.stack([map_coordinates(image[..., c], coordinates, order=1, mode='grid-constant', prefilter=False) for c in range(image.shape[2])], axis=-1)
+    h, w = image.shape[:2]
+    coordinates = [np.arange(h, dtype=np.float64)[:, None] + shift_xy[1],
+                   np.arange(w, dtype=np.float64)[None, :] + shift_xy[0]]
+    return _map_with_coords(image, coordinates)
 
 def proxy(frame):
     """Registration proxy: 1.5 px smoothing minus the 8 px background."""
@@ -107,6 +114,7 @@ class LocalRegistration:
         m = self.max_shift
         values = np.zeros((2, len(self.ys), len(self.xs)))
         confidence = np.zeros((len(self.ys), len(self.xs)))
+        strength_floor = self.strength.max() * 0.08
         for j, y in enumerate(self.ys):
             for i, x in enumerate(self.xs):
                 k = j * len(self.xs) + i
@@ -116,7 +124,7 @@ class LocalRegistration:
                 if (x-h-m+global_shift[0] < 0 or x+h+m+global_shift[0] > self.shape[1]-1
                         or y-h-m+global_shift[1] < 0 or y+h+m+global_shift[1] > self.shape[0]-1):
                     continue
-                if not self.texture_valid[k] or self.strength[k] < self.strength.max() * 0.08:
+                if not self.texture_valid[k] or self.strength[k] < strength_floor:
                     continue
                 if all_costs is not None:
                     costs = all_costs[k]
@@ -244,13 +252,33 @@ def build_template(reference, indices, read_plane, correlate, max_shift, should_
     return np.divide(anchored, support, out=reference.copy(), where=support > 0)
 
 
+@lru_cache(maxsize=8)
+def _cfa_masks(shape, color):
+    from planetrecon.detector import cfa_labels
+    masks = (cfa_labels(*shape, color)[..., None] == np.array(list('RGB'))).astype(np.float64)
+    masks.setflags(write=False)
+    return masks
+
+
 def cpu_backproject(raw, shift, color):
     """Resample original colour measurements and their support exactly once: (signal, weight, None, None)
     for Bayer CFA sites, whose weights are their own, else (signal, weight, None, support)."""
-    from planetrecon.detector import is_bayer, cfa_labels
+    from planetrecon.detector import is_bayer
     raw = np.asarray(raw, dtype=np.float64)
+    scalar = not np.ndim(shift[0]) and not np.ndim(shift[1])
     if is_bayer(color):
-        masks = (cfa_labels(*raw.shape, color)[..., None] == np.array(list('RGB'))).astype(float)
-        return pull(raw[..., None]*masks, shift), pull(masks, shift), None, None
-    support = pull(np.ones(raw.shape[:2]), shift)
-    return pull(raw, shift), np.broadcast_to(support[..., None], raw.shape) if raw.ndim == 3 else support, None, None
+        masks = _cfa_masks(raw.shape, color)
+        if scalar:
+            return pull(raw[..., None] * masks, shift), pull(masks, shift), None, None
+        h, w = raw.shape
+        coords = [np.arange(h, dtype=np.float64)[:, None] + shift[1],
+                  np.arange(w, dtype=np.float64)[None, :] + shift[0]]
+        return _map_with_coords(raw[..., None] * masks, coords), _map_with_coords(masks, coords), None, None
+    if scalar:
+        support = pull(np.ones(raw.shape[:2]), shift)
+        return pull(raw, shift), np.broadcast_to(support[..., None], raw.shape) if raw.ndim == 3 else support, None, None
+    h, w = raw.shape[:2]
+    coords = [np.arange(h, dtype=np.float64)[:, None] + shift[1],
+              np.arange(w, dtype=np.float64)[None, :] + shift[0]]
+    support = _map_with_coords(np.ones((h, w), dtype=np.float64), coords)
+    return _map_with_coords(raw, coords), np.broadcast_to(support[..., None], raw.shape) if raw.ndim == 3 else support, None, None

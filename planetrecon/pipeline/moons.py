@@ -84,9 +84,6 @@ class Placement:
         """A detector displacement (..., 2) as a reference displacement."""
         return np.asarray(vector, dtype=np.float64) @ np.linalg.inv(self.matrix).T
 
-    def to_detector_vector(self, vector):
-        return np.asarray(vector, dtype=np.float64) @ self.matrix.T
-
 
 @dataclass
 class Moon:
@@ -184,22 +181,30 @@ def centroids(windows, y0, x0, sigma, half, parity=None):
     if parity is not None:
         win = win * ((yy + xx) % 2 == parity)
     y0, x0 = np.array(y0, dtype=np.float64), np.array(x0, dtype=np.float64)
-    active = np.ones(len(win), bool)
+    active = np.arange(len(win))
     failed = np.zeros(len(win), bool)
+    inv_2s2 = 1. / (2. * sigma * sigma)
     for _ in range(8):
-        g = win * np.exp(-((yy - y0[:, None, None]) ** 2 + (xx - x0[:, None, None]) ** 2) / (2 * sigma * sigma))
-        f = g.sum(axis=(1, 2))
-        bad = active & ~(f > 0)
-        safe = np.where(f > 0, f, 1.)
-        y1, x1 = (g * yy).sum(axis=(1, 2)) / safe, (g * xx).sum(axis=(1, 2)) / safe
-        bad |= active & ((np.abs(y1) > half - 2) | (np.abs(x1) > half - 2))
-        failed |= bad
-        active &= ~bad
-        done = active & (np.abs(y1 - y0) < 1e-3) & (np.abs(x1 - x0) < 1e-3)
-        y0, x0 = np.where(active, y1, y0), np.where(active, x1, x0)
-        active &= ~done
-        if not active.any():
+        if not len(active):
             break
+        ya, xa = y0[active], x0[active]
+        g = win[active] * np.exp(-((yy - ya[:, None, None]) ** 2 + (xx - xa[:, None, None]) ** 2) * inv_2s2)
+        f = g.sum(axis=(1, 2))
+        bad = ~(f > 0)
+        safe = np.where(f > 0, f, 1.)
+        y1 = (g * yy).sum(axis=(1, 2)) / safe
+        x1 = (g * xx).sum(axis=(1, 2)) / safe
+        bad |= (np.abs(y1) > half - 2) | (np.abs(x1) > half - 2)
+        if bad.any():
+            failed[active[bad]] = True
+        good = ~bad
+        if not good.any():
+            break
+        keep = active[good]
+        y1g, x1g = y1[good], x1[good]
+        done = (np.abs(y1g - y0[keep]) < 1e-3) & (np.abs(x1g - x0[keep]) < 1e-3)
+        y0[keep], x0[keep] = y1g, x1g
+        active = keep[~done]
     return np.where(failed, np.nan, y0), np.where(failed, np.nan, x0)
 
 
@@ -347,9 +352,8 @@ def _robust_fit(t, v, degree):
 def _flat(window, half):
     """``window`` less a plane fitted to its border."""
     yy, xx = _offsets(half)
-    border = np.maximum(np.abs(yy), np.abs(xx)) > half - 3
-    design = np.stack([np.ones(border.sum()), yy[border], xx[border]], 1)
-    coef = np.linalg.lstsq(design, window[border], rcond=None)[0]
+    border, operator = _border_fit(half)
+    coef = operator @ window[border]
     return window - (coef[0] + coef[1] * yy + coef[2] * xx)
 
 
@@ -379,6 +383,10 @@ def calibrate(candidates, frames, t_out, *, blank=None, real_time=True, seed=0):
     for c in candidates:
         c['sigma'] = float(np.clip(c['fwhm_px'] / 4, 1.5, 8.))
         c['half'] = int(max(8, np.ceil(4 * c['sigma']) + 3))
+    max_half = max(c['half'] for c in candidates)
+    capture_margin = 2 * max_half + 2
+    blank_crops = [] if blank is not None else None
+    blank_missed = False
     tracks = [[] for _ in candidates]
     profiles = [np.zeros((2 * c['half'] + 1,) * 2) for c in candidates]
     counts = np.zeros(len(candidates))
@@ -386,6 +394,15 @@ def calibrate(candidates, frames, t_out, *, blank=None, real_time=True, seed=0):
     detected = [[] for _ in candidates]  # Detector positions, for the hot-pixel test.
     for t, shift, plane in frames():
         times.append(t)
+        if blank is not None:
+            by, bx = blank
+            if (by - capture_margin >= 0 and bx - capture_margin >= 0
+                    and by + capture_margin < plane.shape[0] and bx + capture_margin < plane.shape[1]):
+                blank_crops.append(np.array(
+                    plane[by - capture_margin:by + capture_margin + 1, bx - capture_margin:bx + capture_margin + 1],
+                    dtype=np.float64, copy=True))
+            else:
+                blank_missed = True
         place = Placement.of(shift)
         for k, c in enumerate(candidates):
             start = place.detector((c['y'], c['x']))
@@ -442,22 +459,48 @@ def calibrate(candidates, frames, t_out, *, blank=None, real_time=True, seed=0):
         th = brightest['c']['half']
         margin = max(f['c']['half'] for f in usable) + th + 2
         rng = np.random.default_rng(seed)
-        errors = {f['k']: [] for f in usable}
-        for t, shift, plane in frames():
+        if blank_missed:
             by, bx = blank
-            if by - margin < 0 or bx - margin < 0 or by + margin >= plane.shape[0] or bx + margin >= plane.shape[1]:
-                continue
-            base = np.asarray(plane[by - margin:by + margin + 1, bx - margin:bx + margin + 1], dtype=np.float64)
+            bases = []
+            for _, _, plane in frames():
+                if by - margin < 0 or bx - margin < 0 or by + margin >= plane.shape[0] or bx + margin >= plane.shape[1]:
+                    continue
+                bases.append(np.asarray(plane[by - margin:by + margin + 1, bx - margin:bx + margin + 1], dtype=np.float64))
+        else:
+            pad = capture_margin - margin
+            bases = [crop[pad:pad + 2 * margin + 1, pad:pad + 2 * margin + 1] if pad else crop
+                     for crop in blank_crops]
+        if bases:
+            # Preserve per-frame, per-moon RNG draw order for reproducible noise calibration.
+            starts = {f['k']: [] for f in usable}
+            for _ in bases:
+                for f in usable:
+                    starts[f['k']].append(rng.normal(0., np.sqrt(f['scatter'])))
+            base_stack = np.stack(bases)
+            psize = 2 * margin + 1
             for f in usable:
-                patch = base.copy()
-                patch[margin - th:margin + th + 1, margin - th:margin + th + 1] += f['flux'] * template
-                start = rng.normal(0., np.sqrt(f['scatter']))
-                got = centroid(patch, margin + start[0], margin + start[1], f['c']['sigma'], f['c']['half'])
-                errors[f['k']].append((np.nan, np.nan) if got is None else (got[0] - margin, got[1] - margin))
-        for k, e in errors.items():
-            variance = _clipped_variance(np.asarray(e, dtype=np.float64).reshape(-1, 2))
-            if variance is not None:
-                noise[k] = (float(np.mean(variance)), 'injected copies of the brightest moon in clear sky')
+                half = f['c']['half']
+                st = np.asarray(starts[f['k']], dtype=np.float64)
+                cy = margin + st[:, 0]
+                cx = margin + st[:, 1]
+                iy = np.rint(cy).astype(np.int64)
+                ix = np.rint(cx).astype(np.int64)
+                valid = (iy - half >= 0) & (ix - half >= 0) & (iy + half < psize) & (ix + half < psize)
+                e = np.full((len(bases), 2), np.nan, dtype=np.float64)
+                if valid.any():
+                    injected = base_stack[valid].copy()
+                    injected[:, margin - th:margin + th + 1, margin - th:margin + th + 1] += f['flux'] * template
+                    n_win = 2 * half + 1
+                    viy, vix = iy[valid], ix[valid]
+                    wins = np.empty((len(viy), n_win, n_win), dtype=np.float64)
+                    for idx_w, (wy0, wx0) in enumerate(zip(viy - half, vix - half)):
+                        wins[idx_w] = injected[idx_w, wy0:wy0 + n_win, wx0:wx0 + n_win]
+                    ry, rx = centroids(wins, cy[valid] - viy, cx[valid] - vix, f['c']['sigma'], half)
+                    e[valid, 0] = viy + ry - margin
+                    e[valid, 1] = vix + rx - margin
+                variance = _clipped_variance(e)
+                if variance is not None:
+                    noise[f['k']] = (float(np.mean(variance)), 'injected copies of the brightest moon in clear sky')
     # Deviations from each drift model; tilt shared with well-measured moons
     # predicts each moon's deviation without its own noise.
     deviation = np.full((len(times), len(fits), 2), np.nan)
@@ -750,17 +793,23 @@ class MoonStack:
 
 
 def setup(indices, read, correlate, reference, max_shift, times, t_out, *, real_time=True,
-          points=(), point_reach=0., progress=None, check_cancel=None, plan=None):
+          points=(), point_reach=0., progress=None, check_cancel=None, plan=None, known_shifts=None):
     """Find and calibrate moons from up to MOON_FRAMES of ``indices``, registered by translation.
 
     ``read(index)`` returns (measurement plane as a NumPy array, registration
     plane for ``correlate``). ``plan`` (optional) is told each pass's reading
     order first, e.g. to read ahead. Returns (moons, summary).
     """
+    cached = {} if known_shifts is None else {int(k): v for k, v in known_shifts.items()}
+
     def place(index):
         plane, registration = read(index)
-        s = correlate(reference, registration)
-        if not np.all(np.isfinite(s)) or max(abs(float(v)) for v in s) > max_shift:
+        if index in cached:
+            s = cached[index]
+        else:
+            s = correlate(reference, registration)
+            cached[index] = s
+        if s is None or not np.all(np.isfinite(s)) or max(abs(float(v)) for v in s) > max_shift:
             return plane, None
         return plane, Placement.of((float(s[0]), float(s[1])))
     return setup_placed(indices, place, times, t_out, real_time=real_time, points=points,
@@ -786,8 +835,11 @@ def setup_placed(indices, read, times, t_out, *, real_time=True, points=(), poin
             continue
         shifts[int(index)] = s
         moved, cover = _placed(plane, s)
-        accum = moved if accum is None else accum + moved
-        support = cover if support is None else support + cover
+        if accum is None:
+            accum, support = moved, cover
+        else:
+            accum += moved
+            support += cover
     summary = {'calibration_frames': len(shifts), 'output_epoch_s' if real_time else 'output_epoch_frame': t_out}
     if len(shifts) < MIN_MEASURED:
         return [], {**summary, 'skipped': 'too few registered calibration frames'}

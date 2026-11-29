@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from functools import partial
 
 import numpy as np
-from scipy.ndimage import binary_dilation, binary_erosion, convolve, gaussian_filter, label, laplace
+from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter, label, laplace
 
 from planetrecon.calibration import apply_calibration
 from planetrecon.detector import is_bayer
@@ -54,7 +54,9 @@ LAPLACIAN_NOISE_GAIN = _laplacian_noise_gain()
 
 
 def noise_residual(plane):
-    return convolve(plane, NOISE_OPERATOR, mode='nearest')
+    p = np.pad(np.asarray(plane, dtype=np.float64), 1, mode='edge')
+    h = p[:, :-2] - 2. * p[:, 1:-1] + p[:, 2:]
+    return h[:-2, :] - 2. * h[1:-1, :] + h[2:, :]
 
 
 def measure_frame(frame, color, surface=False):
@@ -117,42 +119,74 @@ def measure_filtered(smooth, scale, laplacian=None, residual=None, surface=False
     if sizes.max() < 9:
         return (*missing, 'no_target')
     yy, xx = np.nonzero(mask)
-    if xx.min() == 0 or yy.min() == 0 or xx.max() == smooth.shape[1]-1 or yy.max() == smooth.shape[0]-1:
+    h, w = smooth.shape
+    y0, y1 = int(yy.min()), int(yy.max()) + 1
+    x0, x1 = int(xx.min()), int(xx.max()) + 1
+    if x0 == 0 or y0 == 0 or x1 == w or y1 == h:
         return (*missing, 'clipped_target')
-    points = np.column_stack((xx - xx.mean(), yy - yy.mean()))
-    _, axes = np.linalg.eigh(points.T @ points / len(points))
+    dx = xx - xx.mean()
+    dy = yy - yy.mean()
+    inv_n = 1. / len(xx)
+    cxx = float(dx @ dx) * inv_n
+    cxy = float(dx @ dy) * inv_n
+    cyy = float(dy @ dy) * inv_n
     # The major apparent axis becomes horizontal, including a ring system or
     # the long axis of a crescent. Do not force width == height.
-    axis = axes[:, 1]
-    angle = float(np.arctan2(axis[1], axis[0]) % np.pi)
-    projected = points @ axes[:, ::-1]
+    if cxy == 0. and cxx == cyy:
+        c, s = 0., 1.
+    else:
+        theta = 0.5 * np.arctan2(2. * cxy, cxx - cyy)
+        c, s = float(np.cos(theta)), float(np.sin(theta))
+    angle = float(np.arctan2(s, c) % np.pi)
+    p_major = dx * c + dy * s
+    p_minor = -dx * s + dy * c
     # Pixel squares have a projected extent, too; include it at both limbs.
-    extent = np.ptp(projected, axis=0) + np.abs(axes[:, ::-1]).sum(axis=0)
-    width, height = extent * scale
-    support = binary_dilation(mask, iterations=2)
-    support[[0, -1], :] = False
-    support[:, [0, -1]] = False
+    pad = abs(c) + abs(s)
+    width = (float(p_major.max() - p_major.min()) + pad) * scale
+    height = (float(p_minor.max() - p_minor.min()) + pad) * scale
+    ry0, ry1 = max(0, y0 - 7), min(h, y1 + 7)
+    rx0, rx1 = max(0, x0 - 7), min(w, x1 + 7)
+    sub_mask = mask[ry0:ry1, rx0:rx1]
+    sub_dil2 = binary_dilation(sub_mask, iterations=2)
+    sub_support = sub_dil2.copy()
+    if ry0 == 0:
+        sub_support[0, :] = False
+    if ry1 == h:
+        sub_support[-1, :] = False
+    if rx0 == 0:
+        sub_support[:, 0] = False
+    if rx1 == w:
+        sub_support[:, -1] = False
     if laplacian is None:
-        laplacian = laplace(smooth, mode='nearest')
-    quality = float(np.mean(laplacian[support] ** 2))
-    level = float(np.mean(smooth[support]))
-    slope, offset = _noise_line(smooth, residual, mask) if residual is not None else (np.nan, np.nan)
+        ly0, ly1 = max(0, ry0 - 1), min(h, ry1 + 1)
+        lx0, lx1 = max(0, rx0 - 1), min(w, rx1 + 1)
+        sub_lap = laplace(smooth[ly0:ly1, lx0:lx1], mode='nearest')[ry0 - ly0:ry1 - ly0, rx0 - lx0:rx1 - lx0]
+    else:
+        sub_lap = laplacian[ry0:ry1, rx0:rx1]
+    quality = float(np.mean(sub_lap[sub_support] ** 2))
+    level = float(np.mean(smooth[ry0:ry1, rx0:rx1][sub_support]))
+    slope, offset = (_noise_line(smooth, residual, sub_mask, sub_dil2, ry0, ry1, rx0, rx1)
+                     if residual is not None else (np.nan, np.nan))
     return quality, float(width), float(height), angle, level, sky, slope, offset, 'ok'
 
 
-def _noise_line(smooth, residual, mask):
+def _noise_line(smooth, residual, sub_mask, sub_dil2, ry0, ry1, rx0, rx1):
     """Pixel noise variance as slope * brightness + offset (photon plus read noise).
 
     Mean squares (not medians), so 8-bit quantisation counts as the noise it
     is. Measured inside the disc clear of the limb, which the operator sees,
     and on the sky clear of the halo.
     """
-    inner = binary_erosion(mask, iterations=3)
+    inner = binary_erosion(sub_mask, iterations=3)
     if inner.sum() < 9:
-        inner = mask
-    outer = ~binary_dilation(mask, iterations=6)
+        inner = sub_mask
+    sub_res = residual[ry0:ry1, rx0:rx1]
+    sub_sm = smooth[ry0:ry1, rx0:rx1]
+    v_in, l_in = float(np.mean(sub_res[inner] ** 2)) / 36, float(np.mean(sub_sm[inner]))
+    sub_dil6 = binary_dilation(sub_dil2, iterations=4)
+    outer = np.ones(smooth.shape, dtype=bool)
+    outer[ry0:ry1, rx0:rx1] = ~sub_dil6
     outer[[0, -1], :] = outer[:, [0, -1]] = False
-    v_in, l_in = float(np.mean(residual[inner] ** 2)) / 36, float(np.mean(smooth[inner]))
     if outer.sum() < 9:
         return 0., v_in
     v_out, l_out = float(np.mean(residual[outer] ** 2)) / 36, float(np.mean(smooth[outer]))
@@ -252,12 +286,12 @@ class FrameSelection:
 def _measure_observation(raw, *, color, bit_depth, reject_saturated, calibration, surface=False):
     from planetrecon.pipeline.baseline import _saturated
     values, status = (np.nan,)*N_MEASUREMENTS, 'invalid'
-    if np.isfinite(raw).all():
+    if raw.dtype.kind in 'ui' or np.isfinite(raw).all():
         if reject_saturated and _saturated(raw, bit_depth):
             status = 'saturated'
         else:
             calibrated, info = apply_calibration(raw, calibration)
-            if np.isfinite(calibrated).all():
+            if (calibration is None and raw.dtype.kind in 'ui') or np.isfinite(calibrated).all():
                 if reject_saturated and info['saturated']:
                     status = 'saturated'
                 else:
@@ -349,7 +383,8 @@ def _measurement_batches(source, config, calibration, accelerator, execution, sh
             if hasher is not None:
                 for frame in batch:
                     hasher.add(frame)
-            if config.reject_saturated and bit_depth is None and any(np.isfinite(raw).all() for raw in batch):
+            if config.reject_saturated and bit_depth is None and any(
+                    raw.dtype.kind in 'ui' or np.isfinite(raw).all() for raw in batch):
                 bit_depth = source.metadata().bit_depth
             measure = partial(_measure_observation, color=source.color_mode(), bit_depth=bit_depth,
                               reject_saturated=config.reject_saturated, calibration=calibration,

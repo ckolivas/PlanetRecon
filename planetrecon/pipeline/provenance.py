@@ -18,6 +18,24 @@ def _file_identity(path):
             "sample_sha256": hashlib.sha256(first + last).hexdigest(), "full_file_checksum": False}
 
 
+def calibration_provenance(calibration):
+    cal = {}
+    if calibration is not None:
+        for field in fields(calibration):
+            value = getattr(calibration, field.name)
+            if isinstance(value, np.ndarray):
+                arr = np.ascontiguousarray(value)
+                cal[field.name] = {"shape": list(arr.shape), "dtype": arr.dtype.str,
+                                   "sha256": hashlib.sha256(memoryview(arr).cast("B")).hexdigest()}
+                if field.name == 'flat':
+                    # Both preprocessing and accumulator identities consume
+                    # this policy; old clamped-flat results must not be reused.
+                    cal[field.name]['normalisation'] = 'median-relative sensitivity without absolute floor v2'
+            else:
+                cal[field.name] = value
+    return cal
+
+
 def capture_provenance(source, config, calibration):
     path = Path(source.metadata().path)
     identity = {"method": "unavailable", "reason": "source has no accessible backing file"}
@@ -27,29 +45,8 @@ def capture_provenance(source, config, calibration):
                     "members": [_file_identity(member) for member in source.backing_files()]}
     elif path.is_file():
         # A bounded identity, explicitly not a full-file checksum for huge SERs.
-        with path.open("rb") as stream:
-            stat = path.stat()
-            first = stream.read(65536)
-            stream.seek(max(0, stat.st_size - 65536))
-            last = stream.read(65536)
-        identity = {"method": "size-mtime-first-last-64KiB-sha256",
-                    "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns,
-                    "sample_sha256": hashlib.sha256(first + last).hexdigest(),
-                    "full_file_checksum": False}
-    cal = {}
-    if calibration is not None:
-        for field in fields(calibration):
-            value = getattr(calibration, field.name)
-            if isinstance(value, np.ndarray):
-                arr = np.ascontiguousarray(value)
-                cal[field.name] = {"shape": list(arr.shape), "dtype": arr.dtype.str,
-                                   "sha256": hashlib.sha256(arr.tobytes()).hexdigest()}
-                if field.name == 'flat':
-                    # Both preprocessing and accumulator identities consume
-                    # this policy; old clamped-flat results must not be reused.
-                    cal[field.name]['normalisation'] = 'median-relative sensitivity without absolute floor v2'
-            else:
-                cal[field.name] = value
+        identity = _file_identity(path)
+    cal = calibration_provenance(calibration)
     from planetrecon.geometry.pose import capture_exposure
     result = {"exposure": capture_exposure(source, config.exposure_s), "config": config.to_dict(), "input_identity": identity,
             "calibration": cal, "calibration_mode": calibration.mode if calibration else "approximate-noise"}

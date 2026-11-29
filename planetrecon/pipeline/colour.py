@@ -34,7 +34,9 @@ def complete_bayer_rgb(result, regions=None):
     # Only footprint pixels missing a colour can change. When they are few, fill just them
     # (same offsets, order and sources); otherwise sweep whole shifted planes.
     py, px = np.nonzero(footprint & ~result.validity.all(axis=2))
-    if len(py) <= SPARSE_FRACTION * h * w:
+    if not len(py):
+        pass
+    elif len(py) <= SPARSE_FRACTION * h * w:
         valid = result.validity[py, px]
         values, weights = image[py, px], result.coverage[py, px]
         for dy, dx in offsets:
