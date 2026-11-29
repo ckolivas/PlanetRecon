@@ -668,9 +668,7 @@ class MainWindow:
         self.input_stride = 1
         self.input_metadata = {}
         self.input_max = None
-        self.last_result = None
-        self.preview = None
-        self.result_label.setText('No scientific result yet for this batch capture')
+        self._forget_result('No scientific result yet for this batch capture')
         self.source_label.setText(str(self.path))
         item.status = 'processing'
         self._batch_display()
@@ -712,6 +710,12 @@ class MainWindow:
         if self.batch_items:
             self._batch_display()
 
+    def _forget_result(self, text='No scientific result yet'):
+        """Drop the displayed stack (Result, Validity and Coverage views show nothing)."""
+        self.last_result = None
+        self.preview = None
+        self.result_label.setText(text)
+
     def _clear_batch(self):
         """Forget a finished or stopped queue so it is not shown with another capture."""
         if self.batch_active or self.batch_saving:
@@ -740,6 +744,8 @@ class MainWindow:
             self.input_stride = 1
             self.input_metadata = {}
             self.input_max = None
+            # Another capture: the previous stack is not this capture's result.
+            self._forget_result()
             self.view.setCurrentText('Input')
             self._capture_ready()
             self._save_settings()

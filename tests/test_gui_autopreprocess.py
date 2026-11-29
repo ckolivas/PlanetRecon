@@ -152,3 +152,32 @@ def test_result_display_error_releases_finished_worker(gui, monkeypatch, event_k
     assert closed == [True] and win.job is None and win.run_stage is None
     assert not win.cancel_btn.isEnabled()
     assert 'bad preview' in win.error.text()
+
+
+@pytest.mark.parametrize('cached', [False, True])
+def test_opening_another_capture_blanks_the_previous_result(gui, tmp_path, monkeypatch, cached):
+    from PySide6.QtWidgets import QFileDialog
+    app, win = gui
+    y, x = np.indices((48, 48))
+    frame = (1000*np.exp(-((x-24)**2+(y-24)**2)/90)).astype('u2')
+    win.path = write_ser(tmp_path / 'first.ser', np.repeat(frame[None], 8, axis=0))
+    other = write_ser(tmp_path / 'second.ser', np.repeat(frame[None], 8, axis=0))
+    win.controls.fields['cadence_s'].setText('0.1')
+    if cached:  # The second capture's preprocessing cache loads on open.
+        first, win.path = win.path, other
+        win._preprocess()
+        pump(app, lambda: win.job is None and win.run_stage is None, timeout=20)
+        win.path = first
+    win._run()
+    pump(app, lambda: win.job is None and win.run_stage is None, timeout=20)
+    assert win.last_result is not None and win.save_btn.isEnabled()
+    monkeypatch.setattr(QFileDialog, 'getOpenFileNames', lambda *a, **k: ([str(other)], ''))
+    win._choose()
+    pump(app, lambda: win.job is None and win.run_stage is None, timeout=20)
+    assert win.last_result is None and win.preview is None
+    assert win.result_label.text() == 'No scientific result yet' and not win.save_btn.isEnabled()
+    for mode in ('Result', 'Validity', 'Coverage'):
+        win.view.setCurrentText(mode)
+        assert win._view_data() == (None, None)
+    win.view.setCurrentText('Input')
+    assert win.input_image is not None
