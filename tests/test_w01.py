@@ -38,7 +38,6 @@ from planetrecon.provenance import (
     current_method_fingerprint,
     physics_compatible,
 )
-from planetrecon.validate import check_lowfreq_ranking, ranking_jaccard
 
 
 def _legacy_clip_project(image, support):
@@ -304,13 +303,6 @@ def test_scalar_noise_is_an_approximation():
     assert stats["scalar_variance"] == pytest.approx(float(expected.mean() + 4.0))
     assert stats["variance_rel_rms"] > 0.05
     assert stats["true_var_dynamic_range"] > 2.0
-
-
-def test_lowfreq_ranking_overlap_is_bounded():
-    checks = check_lowfreq_ranking()
-    assert checks and checks[0].name == "lowfreq_ranking_subharmonics"
-    assert checks[0].passed, checks[0].message
-    assert ranking_jaccard([1, 2, 3], [2, 3, 4]) == pytest.approx(0.5)
 
 
 def test_stale_and_mismatched_certificates_are_rejected():

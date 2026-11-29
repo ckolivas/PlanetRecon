@@ -7,7 +7,6 @@ import pytest
 from planetrecon.backends.base import probe_torch_cuda, select_backend
 from planetrecon.calibration import Calibration, apply_calibration
 from planetrecon.detector import cfa_accumulate, extract_green_proxy, is_bayer
-from planetrecon.io.hdf5_source import HDF5ObservedSource
 from planetrecon.io.ser import COLOR_BGR, COLOR_RGB, COLOR_RGGB, write_ser
 from planetrecon.io.source import ArraySource, open_source
 from planetrecon.jobs import load_checkpoint, start_stack_job
@@ -123,11 +122,6 @@ def test_ser_truncated_and_recover(tmp_path):
         open_source(cut)
     with open_source(cut, recover_complete_frames=True) as src:
         assert src.n_frames() == 1
-
-
-def test_hdf5_source_rejects_truth(tmp_path, monkeypatch):
-    with pytest.raises(ValueError, match="truth"):
-        HDF5ObservedSource(tmp_path / "x.h5", truth=True)
 
 
 def test_phase_correlation_recovers_shift():

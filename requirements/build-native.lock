@@ -1,7 +1,6 @@
 # Python 3.13.5 native release builders. Target-specific wheels are resolved on
 # each OS/architecture; every installed version is captured in the build manifest.
 altgraph==0.17.5
-h5py==3.16.0
 numpy==2.5.2
 packaging==26.3
 pip==26.2.1

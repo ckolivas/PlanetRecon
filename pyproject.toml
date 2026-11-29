@@ -5,13 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "planetrecon"
 version = "0.1.0"
-description = "Planetary multi-frame atmospheric reconstruction — Gate-1 simulator, known-transfer estimators, Q2 MFBD, and W00/W01 operator audit (R10 roadmap)"
+description = "Planetary capture stacking with motion models for rotating planets"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
     "numpy",
     "scipy",
-    "h5py",
     "tifffile",
     "threadpoolctl",
 ]

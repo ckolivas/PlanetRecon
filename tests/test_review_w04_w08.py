@@ -7,7 +7,6 @@ import sys
 import time
 from types import SimpleNamespace
 
-import h5py
 import numpy as np
 import pytest
 from scipy.ndimage import shift as ndshift
@@ -88,16 +87,6 @@ def test_reference_selection_and_calibration_saturation(monkeypatch):
     assert result.n_rejected == 1
     assert result.provenance["reference_index"] == 1
     assert all(np.all(ref == 20) for ref in refs)
-
-
-def test_hdf5_electrons_are_not_adc_clipped(tmp_path):
-    path = tmp_path / "observed.h5"
-    with h5py.File(path, "w") as f:
-        f.create_dataset("frames/feature_observed_e", data=np.full((1, 10, 10), 100000.))
-    with open_source(path) as source:
-        result = stack_source(source, cpu_config())
-    assert result.units == "e-"
-    np.testing.assert_allclose(result.image, 100000.)
 
 
 @pytest.mark.parametrize("offset,value", [(26, 0), (30, -2), (34, 17), (38, -1), (22, 5)])

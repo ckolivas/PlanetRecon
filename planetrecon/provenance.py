@@ -169,70 +169,6 @@ def current_method_fingerprint(cfg: SimConfig | None = None) -> dict[str, Any]:
     return fp
 
 
-def fingerprint_from_h5(path: Path) -> dict[str, Any]:
-    import h5py
-
-    path = Path(path)
-    with h5py.File(path, "r") as f:
-        g = f["/config"]
-        n_diam = int(round(float(g.attrs["D_m"]) / float(g.attrs["screen_dx_m"])))
-        pupil_n = int(g.attrs["pupil_grid_size"])
-        stored = {}
-        # Generation identity is immutable evidence, not a certificate stamped
-        # later by whichever code happens to run certification.
-        if "generation_method_json" in g.attrs:
-            raw = g.attrs["generation_method_json"]
-            if isinstance(raw, bytes):
-                raw = raw.decode("utf-8")
-            stored = json.loads(str(raw))
-            if not isinstance(stored, dict):
-                raise ValueError("generation method must be a JSON object")
-        fp = {
-            "revision": str(f.attrs.get("revision", "")),
-            "schema_name": str(f.attrs.get("schema_name", "")),
-            "schema_version": str(f.attrs.get("schema_version", "")),
-            "simulator_operator_version": str(
-                stored.get(
-                    "simulator_operator_version",
-                    g.attrs.get("simulator_operator_version", "unknown"),
-                )
-            ),
-            "estimator_operator_version": str(
-                stored.get("estimator_operator_version", "unknown")
-            ),
-            "D_m": float(g.attrs["D_m"]),
-            "obstruction_ratio": float(g.attrs["obstruction_ratio"]),
-            "wavelength_m": float(g.attrs["wavelength_m"]),
-            "wind_m_s": float(g.attrs["wind_m_s"]),
-            "n_diam": n_diam,
-            "pupil_pad_factor": float(pupil_n) / float(n_diam),
-            "pupil_grid_size": pupil_n,
-            "exposure_samples_J": int(g.attrs["exposure_samples_J"]),
-            "padding_detector_px": int(g.attrs["padding_detector_px"]),
-            "subharmonic_levels": int(g.attrs["subharmonic_levels"]),
-            "eval_size": int(f["/object/feature_truth"].shape[0]),
-            "object_oversample": stored.get("object_oversample", "unknown"),
-            "bin_factor_locked": int(round(
-                float(g.attrs["detector_pixel_scale_rad"]) * pupil_n
-                * float(g.attrs["screen_dx_m"]) / float(g.attrs["wavelength_m"])
-            )),
-            "tau0_factor": float(g.attrs["tau0_s"]) * float(g.attrs["wind_m_s"]) / float(g.attrs["r0_m"]),
-            "texp_over_tau0": float(g.attrs["texp_s"]) / float(g.attrs["tau0_s"]),
-            "dt_over_tau0": float(g.attrs["dt_s"]) / float(g.attrs["tau0_s"]),
-            "detector_samp_factor": float(g.attrs["detector_pixel_scale_rad"]) * float(g.attrs["D_m"]) / float(g.attrs["wavelength_m"]),
-            "read_noise_e": float(g.attrs["read_noise_e"]),
-            "seed": int(f.attrs["seed"]),
-            "Dr0": float(g.attrs["Dr0"]),
-            "N_frames": int(g.attrs["N_frames"]),
-            "path": str(path),
-        }
-        if stored.get("source_hash"):
-            fp["source_hash"] = stored["source_hash"]
-        if stored.get("config_hash"):
-            fp["config_hash"] = stored["config_hash"]
-        return fp
-
-
 def compatibility_view(
     fp: dict[str, Any], keys: tuple[str, ...] = COMPAT_KEYS
 ) -> dict[str, Any]:
@@ -419,29 +355,3 @@ def load_manifest(path: Path) -> dict[str, Any]:
     if errors:
         raise ValueError(f"{path}: " + "; ".join(errors))
     return manifest
-
-
-def write_certificate_dataset(group, fingerprint: dict[str, Any]) -> None:
-    import h5py
-
-    payload = json.dumps(fingerprint, sort_keys=True)
-    if "method_certificate_json" in group:
-        del group["method_certificate_json"]
-    group.create_dataset(
-        "method_certificate_json",
-        data=payload,
-        dtype=h5py.string_dtype(encoding="utf-8"),
-    )
-
-
-def load_stored_certificate(path: Path) -> dict[str, Any] | None:
-    import h5py
-
-    path = Path(path)
-    with h5py.File(path, "r") as f:
-        if "method_certificate_json" not in f["/validation"]:
-            return None
-        raw = f["/validation/method_certificate_json"][()]
-        if isinstance(raw, bytes):
-            raw = raw.decode("utf-8")
-        return json.loads(str(raw))

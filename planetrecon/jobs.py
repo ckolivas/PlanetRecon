@@ -151,7 +151,6 @@ def _worker_run(
             endian_override=config.endian_override,
             bayer_override=config.bayer_override,
             recover_complete_frames=config.recover_complete_frames,
-            crop=config.crop,
             region=config.region,
         )
 
@@ -161,7 +160,7 @@ def _worker_run(
                 return input_frame_preview(source, index)
             with open_source(source_path, endian_convention=config.endian_convention,
                              endian_override=config.endian_override, bayer_override=config.bayer_override,
-                             recover_complete_frames=config.recover_complete_frames, crop=config.crop) as whole:
+                             recover_complete_frames=config.recover_complete_frames) as whole:
                 return input_frame_preview(whole, index)
         if preview_frame is not None:
             emit('completed', whole_frame_preview(preview_frame))

@@ -37,6 +37,23 @@ def atomic_write(path, data):
         Path(name).unlink(missing_ok=True)
 
 
+
+def _to_jsonable(obj):
+    """Plain JSON values; non-finite floats become null."""
+    if isinstance(obj, dict):
+        return {str(k): _to_jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_to_jsonable(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return _to_jsonable(obj.tolist())
+    if isinstance(obj, (np.floating, float)):
+        return float(obj) if np.isfinite(obj) else None
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
+    if isinstance(obj, (np.integer, int)):
+        return int(obj)
+    return obj
+
 class StageStore:
     def __init__(self, directory, identity, *, deadline=None):
         self.directory = Path(directory)
@@ -71,7 +88,6 @@ class StageStore:
         started = time.monotonic()
         try:
             image, info = compute()
-            from planetrecon.evaluate import _to_jsonable
             metadata = {k: _to_jsonable(v) for k, v in info.items() if not isinstance(v, np.ndarray)}
             arrays = {'info_'+k: v for k, v in info.items() if isinstance(v, np.ndarray)}
             from io import BytesIO
@@ -79,7 +95,7 @@ class StageStore:
             np.savez_compressed(stream, image=image, metadata=canonical(metadata), **arrays)
             blob = stream.getvalue()
             atomic_write(payload, blob)
-            from planetrecon.physics_audit import peak_rss_bytes
+            from planetrecon.memory import peak_rss_bytes
             record = {'sha256': hashlib.sha256(blob).hexdigest(),
                       'wall_s': time.monotonic()-started,
                       'process_peak_rss_bytes': peak_rss_bytes(),

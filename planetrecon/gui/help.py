@@ -18,7 +18,6 @@ CONTROL_HELP = {
     'batch_frames': 'Number of frames read per batch. Larger batches use more memory; progress and checkpoints update after each batch.',
     'max_ram_bytes': 'Optional Linux process memory limit in MiB, including mapped libraries. Leave blank for the default memory policy.',
     'max_vram_bytes': 'Optional CUDA tensor memory budget in MiB. Driver and external library memory are additional. Leave blank for the default policy.',
-    'crop': 'Select the feature or bland observed crop when opening a simulation HDF5 capture.',
     'region': 'Stack only this part of the detector: x, y, width, height in pixels (blank = whole frame). Drag a box on the Input view to set it; drag its inside to move it and its edges or corners to resize it. Preprocessing, geometry and the stack then use the region alone, with its own preprocessing cache, and positions such as the centre are in the region\'s pixels. Colour (Bayer) regions start on even rows and columns.',
     'bayer_override': 'Use the capture header, force monochrome, or select the sensor Bayer pattern. Bayer captures reconstruct as RGB.',
     'endian_override': 'Force little-endian or big-endian sample decoding when the capture header describes the byte order incorrectly.',

@@ -210,10 +210,6 @@ def open_source(path: str | Path, *, region=None, **kwargs) -> FrameSource:
         from planetrecon.io.ser import SERSource
 
         source = SERSource(path, **kwargs)
-    elif suffix in {".h5", ".hdf5"}:
-        from planetrecon.io.hdf5_source import HDF5ObservedSource
-
-        source = HDF5ObservedSource(path, **kwargs)
     else:
         raise ValueError(f"unsupported capture type: {path.suffix}")
     if region is None:

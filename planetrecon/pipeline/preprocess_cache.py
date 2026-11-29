@@ -41,8 +41,7 @@ def _validation_key(source, config, calibration):
     # change independently of the path in their metadata and must be hashed.
     from planetrecon.io.ser import SERSource
     from planetrecon.io.avi import AVISource
-    from planetrecon.io.hdf5_source import HDF5ObservedSource
-    if type(source) not in (SERSource, AVISource, HDF5ObservedSource):
+    if type(source) not in (SERSource, AVISource):
         return None
     stamp = _file_stamp(source.metadata().path)
     if stamp is None:

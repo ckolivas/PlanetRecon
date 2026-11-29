@@ -29,7 +29,7 @@ from planetrecon.runtime import apply_thread_limits, detected_thread_count
 
 
 # Capture sets (*.planetrecon-set) list several captures of one target, stacked as one.
-CAPTURE_FILTER = 'Captures (*.ser *.avi *.h5 *.hdf5 *.planetrecon-set)'
+CAPTURE_FILTER = 'Captures (*.ser *.avi *.planetrecon-set)'
 
 
 def _draw_arrow(painter, points, colour, head, label, label_at_head=False):
@@ -275,7 +275,7 @@ class MainWindow:
         checkpoint_row.addWidget(self.checkpoint_btn)
         checkpoint_row.addWidget(self.resume_check)
         layout.addLayout(checkpoint_row)
-        self.source_label = QLabel(str(self.path) if self.path else 'Open a SER, AVI or observed HDF5 capture')
+        self.source_label = QLabel(str(self.path) if self.path else 'Open a SER or AVI capture')
         self.source_label.setWordWrap(True)
         layout.addWidget(self.source_label)
         self.preprocessing_info = {}
@@ -320,7 +320,7 @@ class MainWindow:
         self.controls.fields['stack_percent'].valueChanged.connect(self._refresh_preprocessing)
         self.controls.fields['frame_selection_mode'].currentIndexChanged.connect(self._refresh_preprocessing)
         self.controls.fields['transparency_compensation'].toggled.connect(self._transparency_changed)
-        for key in ('bayer_override', 'endian_override', 'endian_convention', 'crop',
+        for key in ('bayer_override', 'endian_override', 'endian_convention',
                     'recover_complete_frames', 'reject_saturated', 'bias_path', 'dark_path',
                     'flat_path', 'gain_e_per_adu', 'read_noise_e', 'saturate_adu'):
             edit = self.controls.fields[key]
@@ -468,7 +468,7 @@ class MainWindow:
         layout.addWidget(self.error)
         self.window.setCentralWidget(root)
         tips = {
-            self.open_btn: 'Open a SER, AVI or observed HDF5 capture. Existing preprocessing is loaded to display the input preview and frame quality; it is validated against the capture when Stack or SER export uses it. Use Preprocess for new measurements or Stack to process.',
+            self.open_btn: 'Open a SER or AVI capture. Existing preprocessing is loaded to display the input preview and frame quality; it is validated against the capture when Stack or SER export uses it. Use Preprocess for new measurements or Stack to process.',
             self.cancel_btn: 'Request cancellation of processing. The last received result remains available for viewing and saving.',
             self.checkpoint_btn: 'Choose the NPZ file used to save accumulator progress after each batch. To resume, choose an existing file and enable Resume.',
             self.checkpoint_path: 'Optional accumulator checkpoint path. Progress is saved here during processing; leave blank to disable checkpoints.',
@@ -1027,7 +1027,7 @@ class MainWindow:
             cfg = self.config
             self.frame_source = open_source(self.path, endian_convention=cfg.endian_convention,
                                             endian_override=cfg.endian_override, bayer_override=cfg.bayer_override,
-                                            recover_complete_frames=cfg.recover_complete_frames, crop=cfg.crop)
+                                            recover_complete_frames=cfg.recover_complete_frames)
         from planetrecon.jobs import input_frame_preview
         return input_frame_preview(self.frame_source, int(index))
 

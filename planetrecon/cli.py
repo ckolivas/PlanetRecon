@@ -1,4 +1,4 @@
-"""Command-line entry points for Prompts 1–2, Q2, and W00 evidence."""
+"""Command-line entry points: stacking, preprocessing, capture sets, export and the GUI."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from pathlib import Path
 
 from planetrecon.runtime import apply_thread_limits
 
-from planetrecon import constants as C
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -18,7 +17,7 @@ def main(argv: list[str] | None = None) -> int:
         argv = ["gui"]
     parser = argparse.ArgumentParser(
         prog="planetrecon",
-        description="PlanetRecon Gate-1 simulator, known-transfer estimators, and Q2 MFBD (R9)",
+        description="PlanetRecon planetary capture stacking",
     )
     from planetrecon import __version__
     parser.add_argument('--version', action='version', version=f'PlanetRecon {__version__}')
@@ -33,116 +32,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
-    g = sub.add_parser("generate", help="generate one seed/regime HDF5 truth file")
-    g.add_argument("--seed", type=int, required=True)
-    g.add_argument("--dr0", type=float, required=True, help="D/r0 (8 or 4)")
-    g.add_argument("--out", type=Path, default=Path("out"))
-    g.add_argument("--n-frames", type=int, default=C.N_FRAMES)
-    g.add_argument("--j", type=int, default=C.DEFAULT_J)
-    g.add_argument("--padding", type=int, default=C.DEFAULT_PADDING_DET_PX)
-
-    v = sub.add_parser(
-        "validate-dev",
-        help="run the Prompt 1 development validation suite",
-    )
-    v.add_argument("--out", type=Path, default=Path("out"))
-    v.add_argument(
-        "--no-generate",
-        action="store_true",
-        help="do not generate missing development HDF5 files",
-    )
-
-    fr = sub.add_parser(
-        "freeze-reg",
-        help="choose E1/E2a λ_rel on development seeds and write the scan",
-    )
-    fr.add_argument("--out", type=Path, default=Path("out"))
-
-    ev = sub.add_parser(
-        "evaluate",
-        help="Prompt 2 reconstructions, G1/G2/G3, and classification tables",
-    )
-    ev.add_argument("--out", type=Path, default=Path("out"))
-    ev.add_argument(
-        "--family",
-        choices=("dev", "eval", "ext"),
-        default="eval",
-        help="seed family: development 1001-1003, evaluation 2001-2012, or extension 2013-2024",
-    )
-    ev.add_argument(
-        "--no-generate",
-        action="store_true",
-        help="do not generate missing truth files",
-    )
-    ev.add_argument(
-        "--workers",
-        type=int,
-        default=1,
-        help="process workers for truth-file generation",
-    )
-    ev.add_argument(
-        "--eval-workers",
-        type=int,
-        default=1,
-        help="process workers for reconstructions",
-    )
-
-    rec = sub.add_parser("reconstruct", help="run Prompt 2 estimators on one truth file")
-    rec.add_argument("--path", type=Path, required=True)
-    rec.add_argument("--out", type=Path, default=Path("out/prompt2"))
-
-    fp = sub.add_parser(
-        "freeze-prior",
-        help="choose E2b TV μ on development seeds and lock E2*",
-    )
-    fp.add_argument("--out", type=Path, default=Path("out"))
-
-    q2 = sub.add_parser(
-        "q2",
-        help="Q2 all-frame D/D-tail reconstructions and closure tables",
-    )
-    q2.add_argument("--out", type=Path, default=Path("out"))
-    q2.add_argument(
-        "--family",
-        choices=("dev", "eval", "ext"),
-        default="dev",
-        help="seed family; development also runs separate selection/assessment diagnostics",
-    )
-    q2.add_argument(
-        "--dr0",
-        type=float,
-        nargs="+",
-        default=list(C.Q2_SCOPE_DR0),
-        help="seeing regimes (default: 4, the strong-G1 moderate-seeing scope)",
-    )
-    q2.add_argument("--no-generate", action="store_true")
-    q2.add_argument("--workers", type=int, default=1)
-    q2.add_argument("--eval-workers", type=int, default=1)
-    q2.add_argument(
-        "--frame-workers",
-        type=int,
-        default=C.Q2_FRAME_WORKERS,
-        help="threads for per-frame PSF/phase updates inside one reconstruction",
-    )
-    hold = q2.add_mutually_exclusive_group()
-    hold.add_argument(
-        "--holdout",
-        action="store_true",
-        help="add training/selection/assessment partitions (approximately 80/10/10; at least 3 frames)",
-    )
-    hold.add_argument(
-        "--no-holdout",
-        action="store_true",
-        help="skip the held-out diagnostic (default for eval/ext)",
-    )
-
-    evd = sub.add_parser(
-        "evidence",
-        help="write W00/W01 evidence manifests without regenerating R9 tables",
-    )
-    evd.add_argument("--results", type=Path, default=Path("results"))
-
-    st = sub.add_parser("stack", help="W07 baseline stack of a SER, AVI, observed HDF5 crop or capture set")
+    st = sub.add_parser("stack", help="stack a SER or AVI capture, or a capture set")
     st.add_argument("--path", type=Path, required=True)
     st.add_argument("--out", type=Path, default=Path("out/stack"))
     st.add_argument("--export", choices=("png16", "tiff16", "tiff32", "tiff32_raw"), default=None,
@@ -190,7 +80,6 @@ def main(argv: list[str] | None = None) -> int:
                     help='quality_range: 50 keeps scores above (capture best + worst)/2; frame_count: ranked percentage of screened frames')
     st.add_argument("--cuda-memory-mib", type=int, help="CUDA tensor allocator cap in MiB; excludes driver/library memory")
     st.add_argument("--cpu-memory-mib", type=int, help="Linux CPU process address-space cap in MiB, including mapped libraries")
-    st.add_argument("--crop", choices=("feature", "bland"), default="feature")
     st.add_argument("--region", default=None, help="stack only this detector window: x,y,width,height in pixels (even x,y for colour); its own preprocessing cache")
     st.add_argument("--bayer", "--color", default=None, help="raw colour override: mono or a Bayer pattern such as RGGB")
     for name in ("bias", "dark", "flat"):
@@ -322,88 +211,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"wrote {report.path} metadata={report.sidecar} "
               f"incomplete={report.metadata['result']['incomplete']} counts={report.metadata['counts']}")
         return 0
-    if args.cmd == "generate":
-        from planetrecon.simulate import generate_one
-
-        generate_one(
-            args.seed,
-            args.dr0,
-            args.out,
-            n_frames=args.n_frames,
-            exposure_samples_j=args.j,
-            padding_detector_px=args.padding,
-        )
-        return 0
-    if args.cmd == "validate-dev":
-        from planetrecon.validate import run_development_suite
-
-        return run_development_suite(args.out, generate=not args.no_generate)
-    if args.cmd == "freeze-reg":
-        from planetrecon.gate import run_freeze
-
-        run_freeze(args.out)
-        return 0
-    if args.cmd == "evaluate":
-        from planetrecon.gate import run_family
-
-        seeds = {
-            "dev": C.DEV_SEEDS,
-            "eval": C.EVAL_SEEDS,
-            "ext": C.EXT_SEEDS,
-        }[args.family]
-        run_family(
-            args.out,
-            seeds,
-            family_name=args.family,
-            generate=not args.no_generate,
-            workers=args.workers,
-            eval_workers=args.eval_workers,
-        )
-        return 0
-    if args.cmd == "reconstruct":
-        from planetrecon.evaluate import evaluate_file
-
-        result = evaluate_file(args.path, out_dir=args.out)
-        print(result.get("metrics_path", "ok"))
-        return 0
-    if args.cmd == "freeze-prior":
-        from planetrecon.q2 import run_freeze_prior
-
-        run_freeze_prior(args.out)
-        return 0
-    if args.cmd == "q2":
-        from planetrecon.q2 import run_q2_family
-
-        seeds = {
-            "dev": C.DEV_SEEDS,
-            "eval": C.EVAL_SEEDS,
-            "ext": C.EXT_SEEDS,
-        }[args.family]
-        if args.no_holdout:
-            holdout = False
-        elif args.holdout:
-            holdout = True
-        else:
-            holdout = args.family == "dev"
-        run_q2_family(
-            args.out,
-            seeds,
-            family_name=args.family,
-            dr0s=tuple(float(v) for v in args.dr0),
-            generate=not args.no_generate,
-            workers=args.workers,
-            eval_workers=args.eval_workers,
-            holdout=holdout,
-            frame_workers=args.frame_workers,
-        )
-        return 0
-    if args.cmd == "evidence":
-        from planetrecon.evidence import write_evidence_manifests
-
-        written = write_evidence_manifests(args.results)
-        for path in written:
-            print(path)
-        return 0
     if args.cmd == "probe-device":
         from planetrecon.backends import select_backend
 
@@ -441,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
             from planetrecon.io.region import parse_region
             updates['region'] = parse_region(args.region)
         cfg = replace(cfg, **updates)
-        with open_source(args.path, bayer_override=cfg.bayer_override, crop=cfg.crop, region=cfg.region,
+        with open_source(args.path, bayer_override=cfg.bayer_override, region=cfg.region,
                          endian_override=cfg.endian_override, endian_convention=cfg.endian_convention,
                          recover_complete_frames=cfg.recover_complete_frames) as source:
             selected = preprocess_source(source, cfg, cache_path=args.cache,
@@ -484,7 +291,6 @@ def main(argv: list[str] | None = None) -> int:
             fourier_power=args.fourier_power,
             max_vram_bytes=None if args.cuda_memory_mib is None else args.cuda_memory_mib * 1024**2,
             max_ram_bytes=None if args.cpu_memory_mib is None else args.cpu_memory_mib * 1024**2,
-            crop=args.crop,
             region=None if args.region is None else parse_region(args.region),
             bayer_override=args.bayer,
             bias_path=args.bias, dark_path=args.dark, flat_path=args.flat,
@@ -520,7 +326,6 @@ def main(argv: list[str] | None = None) -> int:
         )
         with open_source(
             args.path,
-            crop=args.crop,
             region=cfg.region,
             bayer_override=args.bayer,
         ) as source:

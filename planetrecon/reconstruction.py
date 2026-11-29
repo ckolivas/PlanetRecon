@@ -45,7 +45,6 @@ class ReconstructionConfig:
     max_shift_px: float = 32.0
     reference_index: int = 0
     motion_reference: str = "midpoint"
-    crop: str = "feature"
     # Detector window stacked (x, y, width, height in pixels); None stacks the whole frame.
     region: tuple[int, int, int, int] | None = None
     baseline_operator_version: str = C.BASELINE_OPERATOR_VERSION
@@ -219,8 +218,6 @@ class ReconstructionConfig:
             raise ValueError("unknown endian override")
         if self.endian_convention not in ("ecosystem", "spec"):
             raise ValueError("unknown endian convention")
-        if self.crop not in ("feature", "bland"):
-            raise ValueError("unknown crop")
         if self.region is not None:
             from planetrecon.io.region import parse_region
             object.__setattr__(self, 'region', parse_region(self.region))
@@ -384,9 +381,10 @@ class ReconstructionConfig:
         if data.get("local_alignment") and method != "alignment_points":
             raise ValueError("Square and circular local alignment were removed; create a new stacking job "
                              "with alignment points")
+        # "crop" chose a window inside the removed simulation HDF5 captures; SER and AVI ignored it.
         data = {key: value for key, value in data.items() if key not in (
             "alignment_method", "local_patch_size", "sampling_multiplier", "alignment_wavelength_nm",
-            "geometry_duration_warn_s")}
+            "geometry_duration_warn_s", "crop")}
         known = set(cls.__dataclass_fields__)
         if set(data) - known:
             raise ValueError(f"unknown config fields: {sorted(set(data) - known)}")

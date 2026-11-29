@@ -2,7 +2,6 @@
 altgraph==0.17.5
 filelock==3.32.3
 fsspec==2026.7.0
-h5py==3.16.0
 iniconfig==2.3.0
 Jinja2==3.1.6
 MarkupSafe==3.0.3

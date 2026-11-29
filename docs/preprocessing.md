@@ -83,7 +83,7 @@ unchanged, for example on read-only drives where no verification record can be s
 and every stack would otherwise reread the capture. Pixels edited in place, with the
 header and timestamps left alone, go undetected.
 
-This shortcut applies to concrete SER, AVI and HDF5 adapters. Custom and in-memory
+This shortcut applies to concrete SER and AVI adapters. Custom and in-memory
 sources still receive full checks. The desktop also passes validation between
 its inspection and stacking workers. Library callers can request a strict full
 check with `load_cache(..., force_full_validation=True)`. Resumable accumulator
@@ -103,7 +103,7 @@ validation adds the file-metadata record and parallel verification data atomical
 subsequent sessions use fast metadata checks without recalculating quality or geometry. Measurements, selection digests
 and existing checkpoint identities are preserved. Read-only caches remain usable
 but cannot retain this upgrade. Newly preprocessed caches save the verification
-record immediately. Preprocess reads a SER, AVI or HDF5 capture once. Screening hashes each
+record immediately. Preprocess reads a SER or AVI capture once. Screening hashes each
 frame as it reads it (`capture_hash.FrameHasher`, on worker threads, giving the same digest as a
 separate check). The file record taken before and after proves the capture unchanged in between.
 Other sources are also hashed before measuring. Geometry estimation rereads only a sample of

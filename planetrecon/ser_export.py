@@ -89,7 +89,7 @@ def export_filtered_ser(source_path, destination, config, *, cache_path=None,
         options = dict(bayer_override=config.bayer_override, endian_override=config.endian_override,
                        endian_convention=config.endian_convention,
                        recover_complete_frames=config.recover_complete_frames)
-        with open_source(source_path, crop=config.crop, region=config.region, **options) as measured, \
+        with open_source(source_path, region=config.region, **options) as measured, \
                 SERSource(source_path, **options) as raw:
             progress('Validating capture', 0, raw.n_frames())
             selection, report = load_cache(measured, config, path=cache_path, validation=validation,

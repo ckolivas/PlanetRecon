@@ -21,10 +21,9 @@ def write_json(path,value):
 
 def identities(paths):
     from planetrecon.provenance import source_hash
-    dependencies=set(map(Path,paths))|{Path(__file__),ROOT/'tools/experiment_stages.py',
-        ROOT/'tools/input_compatibility.py',ROOT/'results/r10-full-grid-inputs/compatibility.json'}
+    dependencies=set(map(Path,paths))|{Path(__file__),ROOT/'tools/experiment_stages.py'}
     versions={}
-    for name in ('numpy','scipy','h5py','torch'):
+    for name in ('numpy','scipy','torch'):
         try:versions[name]=importlib.metadata.version(name)
         except importlib.metadata.PackageNotFoundError:
             if name!='torch':raise

@@ -48,7 +48,6 @@ class ConfigControls(QTabWidget):
         if config.max_vram_bytes is not None:
             self.fields['max_vram_bytes'].setText(str(config.max_vram_bytes / 1024**2))
         capture.addRow(QLabel('CPU cap includes mapped libraries; excludes this UI.\nCUDA cap excludes driver/library memory.\nSurface, combined and Saturn motion support CUDA float64.'))
-        self._choice(capture, 'crop', 'HDF5 crop', ['feature', 'bland'])
         from planetrecon.io.region import region_text
         region = QLineEdit(region_text(config.region))
         region.setPlaceholderText('Whole frame')

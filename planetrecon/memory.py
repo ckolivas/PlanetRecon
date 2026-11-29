@@ -67,3 +67,14 @@ def cpu_memory_limit(max_bytes):
             # Restore first so exception reporting can allocate even after ENOMEM.
             resource.setrlimit(resource.RLIMIT_AS, old)
             report['process_peak_rss_bytes'] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024
+
+
+def peak_rss_bytes():
+    """This process's peak resident memory in bytes, or None where unavailable."""
+    try:
+        import resource
+    except ImportError:
+        return None
+    import sys
+    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return int(peak) * (1 if sys.platform == 'darwin' else 1024)

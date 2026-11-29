@@ -4,35 +4,6 @@ import numpy as np
 import pytest
 
 from tools.experiment_stages import StageStore
-from test_full_gate1_audit import small_crop
-from planetrecon.evaluate import evaluate_crop
-
-
-def test_partial_crop_reuses_exact_completed_stages(tmp_path):
-    store = StageStore(tmp_path/'stages', {'input': 'sha', 'budget': 1})
-    calls = []
-    def interrupted(name, compute):
-        calls.append(name)
-        if name == 'p10-A1o':
-            raise KeyboardInterrupt()
-        return store.run(name, compute)
-    with pytest.raises(KeyboardInterrupt):
-        evaluate_crop(*small_crop(), maxiter=1, require_convergence=False, stage_runner=interrupted)
-    completed = list((tmp_path/'stages').glob('p*.json'))
-    assert len(completed) == 5
-    def resumed(name, compute):
-        if name in calls[:-1]:
-            compute = lambda: pytest.fail('completed solve repeated')
-        return store.run(name, compute)
-    result = evaluate_crop(*small_crop(), maxiter=1, require_convergence=False,
-                           return_reconstructions=True, stage_runner=resumed)
-    direct = evaluate_crop(*small_crop(), maxiter=1, require_convergence=False, return_reconstructions=True)
-    for p, block in result.pop('_reconstructions').items():
-        for key, image in block.items():
-            np.testing.assert_array_equal(image, direct['_reconstructions'][p][key])
-    direct.pop('_reconstructions')
-    assert result == direct
-    assert result['status'] == 'incomplete'
 
 
 @pytest.mark.parametrize('key', ['input', 'physics', 'sampling', 'calibration', 'solver', 'protocol'])

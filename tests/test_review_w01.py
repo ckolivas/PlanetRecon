@@ -113,18 +113,6 @@ def test_manifest_validates_nested_results(entry):
     assert manifest_errors(manifest)
 
 
-def test_historical_manifest_keeps_historical_identity(tmp_path):
-    from planetrecon.evidence import r9_historical_manifest, write_evidence_manifests
-    from planetrecon.provenance import load_manifest
-
-    historical = r9_historical_manifest()
-    assert historical['estimator_operator_version'] == '1.0'
-    assert historical['code_baseline'] == 'd1b600a'
-    assert historical['artifact_hashes']
-    write_evidence_manifests(tmp_path)
-    assert load_manifest(tmp_path/'manifests/r9-historical.json') == historical
-
-
 def test_cli_does_not_import_numpy_before_parsing_thread_limit():
     result = subprocess.run(
         [sys.executable, '-c',
@@ -140,16 +128,3 @@ def test_thread_limit_is_inherited_by_spawned_workers(monkeypatch):
         monkeypatch.setenv(key, os.environ.get(key, '2'))
     apply_thread_limits(3)
     assert os.environ['PLANETRECON_THREADS'] == '3'
-
-
-def test_high_rank_correlation_does_not_excuse_unstable_top_subset(monkeypatch):
-    from planetrecon import rank
-    from planetrecon.validate import check_lowfreq_ranking
-    from scipy.stats import spearmanr
-    scores = np.arange(80, dtype=float)
-    permuted = scores.copy()
-    permuted[-16:-8], permuted[-8:] = scores[-8:], scores[-16:-8]
-    assert spearmanr(scores, permuted).statistic > .85
-    outputs = iter([scores, permuted])
-    monkeypatch.setattr(rank, 'score_sequence', lambda *a, **k: next(outputs))
-    assert not check_lowfreq_ranking()[0].passed

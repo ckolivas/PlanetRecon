@@ -2,82 +2,17 @@
 
 by Con Kolivas
 
-Planetary multi-frame atmospheric reconstruction. The prototype processes synthetic observations and
-monochrome, RGB and raw Bayer planetary SER captures on CPU.
+Planetary capture stacking for monochrome, RGB and raw Bayer SER and AVI captures,
+with motion models for rotating planets (field rotation, globe surface rotation,
+and Saturn's globe and rings), on CPU or CUDA.
 
-This is MOMFBD / short-exposure inverse imaging in an amateur-planetary
-regime, tested against lucky-imaging architectures.
+The [status matrix](docs/status.md) lists implemented features and remaining
+qualification work; the [development plan](docs/development-plan.md) lists what comes next.
 
-The [R10 evidence review and implementation roadmap](planetary_multi_frame_reconstruction_proposal.md)
-retains the frozen R9 Gate-1 experiment and plans the remaining application work
-in sections 21–26: CPU/optional GPU execution, Qt6 live preview and progress,
-raw-CFA SER reconstruction, field/surface rotation, Saturn's globe and rings,
-16-bit PNG and 16/32-bit TIFF export, and standalone Windows/Linux/macOS builds.
-Implementation status and remaining qualification work are listed below.
-Prompt 1 is the synthetic simulator and its validation tests (Python, NumPy/SciPy, HDF5).
-Prompt 2 is the known-transfer estimators, Laplacian ranking, and G1/G2/G3
-tables. Q2 is E2b plus all-frame blind D / D-tail and the 40% closure gate.
+## Application overview
 
-## Current status
-
-The [current status matrix](docs/status.md) distinguishes implemented application
-features from numerical and scientific qualification. Follow the
-[updated development plan](docs/development-plan.md) for remaining work.
-Full-resolution legacy development solves remain incomplete. The new extended
-scene-to-detector model matches all 3,000 development frames, and its constrained
-reference solver now passes the [12-case development numerical pilot](results/p2-development-numerical-pilot/DECISION.md)
-using 11 of 500 frames per case, with shared CPU/CUDA transforms and iteration
-resume. Full 500-frame operator parity and bounded parallel CPU verification also
-pass; the 25-frame selected endpoint passes both tested solvers, while full-frame
-convergence and scientific prior/likelihood qualification remain;
-no current Gate-1/Q2 pass or Q3 authorization is claimed.
-
-## Historical scientific results and application foundations
-
-The following R9 tables describe the archived method, not qualification of the
-current solver. Later evidence and corrections are linked in the status matrix.
-
-
-Prompt 1 simulator is implemented. Prompt 2 estimators, Laplacian ranking,
-and G1/G2/G3 tables are implemented. E2b and Q2 all-frame MFBD (D / D-tail)
-are implemented.
-
-On the 12 evaluation seeds, feature-rich crop, fixed \(p=10\):
-
-| Regime | G1 | G2 | G3 |
-|---|---|---|---|
-| \(D/r_0=4\) | strong (median \(g=10.3\%\)) | negative (median \(g=0.95\%\)) | strong |
-| \(D/r_0=8\) | negative | negative | negative |
-
-G1 at \(D/r_0=4\) is **oracle-sensitive**: E2a0 classifies that gap as
-inconclusive. Positivity/support in E2a slightly improves the all-frame
-reconstruction relative to unconstrained E1/E2a0. Bland-crop \(E_H\) is
-high-band ill-conditioned (\(R_H<10^{-5}\)) and does not override the
-feature-rich decision. Full tables: `results/prompt2/` and `out/prompt2/`.
-
-Q2 is scoped to moderate seeing (\(D/r_0=4\)), all-frame D / D-tail, because
-G1 is strong only there. E2b's production TV weight froze at \(\mu=0\)
-(within 2% of the scan minimum), so \(\mathrm{E2}^*=\mathrm{E2b}=\mathrm{E2a}\)
-and the result is not prior-limited. Closure tables: `results/q2/`.
-
-| Family | Crop | median \(C\) | vs 0.40 |
-|---|---|---:|---|
-| development (n=3) | feature-rich | 0.47 | pass |
-| evaluation (n=12) | feature-rich | 0.36 | fail |
-| evaluation (n=12) | bland | 0.88 | diagnostic only |
-
-The evaluation feature-rich median is short of the 40% gate, so Q3
-(\(N=10^3,5\times10^3,2\times10^4\)) does not start. D recovers most of its
-gain from known translations placed in pupil tip/tilt; D-tail modes 15→60
-change \(E_H\) only weakly. Bland \(C\) can exceed 1 because that crop is
-high-band ill-conditioned. A two-initialization held-out-frame diagnostic on
-development seed 1001 (feature, 90/10 split) selects the `subset` start and has
-holdout/train residual 1.0103; the all-frame closure remains 0.5244.
-
-W00/W01 bounded operator audit is implemented; full scientific qualification
-and development-family ranking/gap checks remain outstanding.
-The W04–W08 prototype opens a SER or observed HDF5
-crop, runs an owned cancellable baseline stack (mono / RGB / raw CFA RGB),
+The W04–W08 prototype opens a SER or AVI capture,
+runs an owned cancellable baseline stack (mono / RGB / raw CFA RGB),
 and shows it in a Qt6 raster shell. W09 adds field rotation and a rigid
 oblate-globe surface model as composable operators, with geometry-aware
 accumulation, coverage masks and degeneracy warnings. W10 adds Saturn as
@@ -294,12 +229,11 @@ Moon positions and velocities use the reference detector axes (+x right, +y down
 and then follow field rotation. A moving moon requires known cadence or timestamps.
 
 Local one-shot-colour RGGB `.ser` files may sit in the repository root for
-later real-data tests. They are gitignored. Prompts 1 and 2 do not read them.
+later real-data tests. They are gitignored.
 
 ## Run
 
-From the repository root (Python 3 with numpy, scipy, h5py, tifffile, pytest). Default
-scientific commands use CPU; the extended-scene audit tools also support CUDA.
+From the repository root (Python 3 with numpy, scipy, tifffile, pytest).
 Capture commands expose CPU/auto/GPU selection. The default per-process thread cap is 32, reduced by
 `PLANETRECON_THREADS` or `--threads`; some FFT stages use one thread. Worker counts
 are separate limits, not an overall 32-thread budget:
@@ -307,7 +241,6 @@ are separate limits, not an overall 32-thread budget:
 ```bash
 export PLANETRECON_THREADS=32
 export OMP_NUM_THREADS=32 OPENBLAS_NUM_THREADS=32 MKL_NUM_THREADS=32
-python3 -m planetrecon evidence --results results
 python3 -m planetrecon probe-device --device auto
 python3 -m planetrecon stack --path capture.ser --device auto --out out/stack
 python3 -m planetrecon stack --path capture.ser --geometry combined \
@@ -321,14 +254,6 @@ python3 -m planetrecon gui --path capture.ser
 python3 -m planetrecon ser capture.ser
 python3 -m pytest tests -q -n 8
 python3 -m pytest tests -q --run-slow
-python3 -m planetrecon generate --seed 1001 --dr0 8 --out out
-python3 -m planetrecon validate-dev --out out
-python3 -m planetrecon freeze-reg --out out
-python3 -m planetrecon evaluate --family dev --out out --no-generate
-python3 -m planetrecon evaluate --family eval --out out --workers 4 --eval-workers 2
-python3 -m planetrecon freeze-prior --out out
-python3 -m planetrecon q2 --family dev --out out --no-generate
-python3 -m planetrecon q2 --family eval --out out --no-generate --eval-workers 2
 ```
 
 `pytest tests -q` is the default CPU suite: unit tests and bounded integration.
@@ -345,24 +270,6 @@ processes that share the default thread budget (`tests/conftest.py`); on a
 32-thread machine it takes about 1.5 minutes instead of 6. Avoid `-n auto` on a
 many-core machine: each worker opens its own CUDA context, and 32 of them
 exhaust a 12 GB GPU.
-
-`python3 -m planetrecon evidence` verifies the archived bundle's checksums and
-writes `results/manifests/` without modifying or relabelling archived R9 tables.
-Their estimator version is `1.0`; current legacy estimators use `1.7`. Legacy HDF5 files remain
-readable, but absent/stale generation identities or certificates cannot authorize
-new Gate tables. They require explicit revalidation/regeneration, not an automatic
-stamp from current code. No historical capture or result was regenerated here.
-
-`validate-dev` runs the mandatory physics checks and, unless `--no-generate`
-is given, writes development-seed HDF5 files for `D/r0 = 8` and `4` at
-seeds 1001–1003. Structure-function and numerical-method convergence outcomes
-are frozen from those six files; evaluation files retain their own convergence
-numbers as diagnostics but inherit only the development pass/fail decisions.
-
-`evaluate --family eval` generates the 12 evaluation seeds in both seeing
-regimes if they are missing, then writes classification tables under
-`out/prompt2/`. Extension seeds `2013–2024` are only for an inconclusive
-12-seed result.
 
 ## SER tool
 
@@ -529,7 +436,7 @@ CFA inputs show labelled nearest-neighbour RGB previews; reconstruction still us
 The four settings tabs expose:
 
 - **Capture:** CPU/Auto/GPU, 1–32 CPU threads, batch size, Bayer and byte-order
-  overrides, HDF5 crop, rejection, reference frame, cadence and exposure.
+  overrides, rejection, reference frame, cadence and exposure.
 - **Calibration:** bias/dark/flat `.npy` tables matching the entire raw frame shape,
   optional gain and saturation threshold, and read-noise metadata. Dark tables
   must already be exposure-scaled. Flat tables must be finite and positive;
@@ -675,333 +582,3 @@ python3 packaging/smoke_export.py dist/planetrecon/planetrecon
 
 The smoke checks all six mono/RGB encodings; it does not qualify clean-system,
 Windows or macOS releases.
-
-## Numerical conventions (Prompt 1)
-
-- **FFT (optics / convolution).** NumPy default: forward unnormalised,
-  inverse `1/N`. A centered optical PSF is formed as
-  `fftshift(fft2(ifftshift(P exp(iφ))))`, then sum-normalised to 1.
-  Object convolution uses `scipy.signal.fftconvolve(..., mode="same")`.
-- **FFT (metric).** Two-dimensional orthonormal FFT (`norm="ortho"`) of
-  the Tukey-windowed 128×128 crop. Frequency axes are `fftfreq(n, d=Δθ)`
-  with `Δθ = 0.5 λ/D`. Detector Nyquist equals `f_c = D/λ`.
-- **OTF storage.** `fft2(ifftshift(psf))` so DC is at `[0, 0]`.
-- **Phase screen.** Kolmogorov PSD `0.023 r0^{-5/3} f^{-11/3}` (DC zeroed),
-  Fourier synthesis plus four Johansson–Gavel / Schmidt subharmonic
-  levels. No finite outer scale. Bilinear extraction, no wrap.
-- **Frozen flow.** Wind `v = 5 m/s` along +x. Finite-exposure PSF is the
-  average of `J=8` instantaneous **intensity** PSFs at bin midpoints of
-  `[t_k, t_k+T_exp]`. Never an averaged phase screen. Doubling to `J=16`
-  changes the high-band PSF metric by ≪ 0.5%, so `J=8` is frozen.
-- **Paired seeds.** The unit random field depends only on the integer
-  seed. Amplitude scales as `(r0_ref/r0)^{5/6}` with `r0_ref = 1 m`.
-  Along-wind length is sized for `D/r0 = 4` so both regimes share the
-  field. Noise is independent per `(seed, regime, frame)`.
-- **Detector.** Optical sampling is `0.125 λ/D` (`L_pupil = 8D`). Detector
-  pixels sum 4×4 optical samples (area integration).
-- **Flux.** Source rate is locked so the diffraction-limited feature-rich
-  crop has mean 800 e⁻/pixel over the reference disk mask at
-  `T0 = 0.58875 ms`. Frames scale as `T_exp/T0`. No post-seeing
-  renormalisation.
-- **Padding.** Default 64 detector pixels around the 80 px-radius disk.
-  Crops are taken only after convolution and detector integration.
-- **Coordinates.** Array index `[y, x]`; `x` is column / along-wind;
-  `y` is row. Crop origins and `shift_xy` are `(x, y)` in detector pixels.
-
-## Numerical conventions (Prompt 2)
-
-- **E1.** Noise-weighted multi-frame Wiener in the unnormalised NumPy FFT
-  layout: \(\hat O(f)=\sum_k H_k^* I_k/\sigma_k^2\big/\big(\sum_k|H_k|^2/\sigma_k^2+\lambda(f)\big)\).
-  \(\sigma_k^2\) is the spatially averaged Poisson+read variance of frame \(k\).
-  Detector MTF is already in the stored finite-exposure OTF.
-- **Stabilisation.** \(\lambda(f)=\lambda_{\rm rel}\) (constant), frozen on
-  development seeds 1001–1003, both regimes, feature-rich `E1(S_100)`, as the
-  smallest value whose median \(E_H\) is within 2% of the scan minimum.
-  Frozen value: `E1_LAMBDA_REL = E2A_LAMBDA_REL = 0.03`.
-- **E2a0.** Independent conjugate-gradient solve of the same quadratic as E1,
-  started without the analytical E1 solution. No positivity. Relative \(E_H\)
-  must match E1 to \(<10^{-4}\) and the image norm to \(<10^{-6}\).
-- **E2a / A1o.** Same quadratic as E1 with positivity and \(|f|\le f_c\)
-  spectral support, solved by FISTA. The feasible set is the intersection of
-  those two convex constraints; W01 projects onto it with Dykstra rather than
-  clip-then-support-then-clip. A1o registers with the known Fourier shift,
-  forms the uniform mean stack, uses \(H_{\rm eff}=\mathrm{mean}(H_k)\) of the
-  registered OTFs, and the exact stacked white-noise variance
-  \(\mathrm{mean}(\sigma_k^2)/|S|\). Current legacy estimator operator version: `1.7`.
-  Convergence requires feasibility and a projected-gradient residual, with
-  correctly rebased warm-start duals. Iteration exhaustion is not convergence.
-  Simulator convolution remains the padded linear operator (version `1.0`);
-  crop-FFT circular convolution is the frozen estimator model, audited as an
-  a proposed interior approximation; full scientific qualification is pending.
-- **Ranking.** Exact Fourier registration, sky-median subtraction if a sky
-  mask is present, 4-neighbour Laplacian energy, 2-pixel border ignored.
-  Decision subset \(p=10\). Diagnostic grid \(\{5,10,25,50,100\}\).
-- **Metric.** Tukey \(\alpha=0.125\), orthonormal FFT, MTF-weighted high band
-  \(\mathcal H\). Planted contrast uses the stored 2-σ aperture / 3–5-σ
-  annulus on the untapered image. Bland \(R_H<10^{-5}\) is high-band
-  ill-conditioned and cannot overturn the feature-rich stop decision.
-
-## Numerical conventions (Q2)
-
-- **E2b.** Same quadratic, positivity, and \(|f|\le f_c\) support as E2a, plus
-  a Charbonnier isotropic total-variation prior. The TV weight \(\mu\) is
-  frozen on development seeds 1001–1003, both regimes, feature-rich
-  `E2b(S_100)`, as the smallest value whose median \(E_H\) is within 2% of
-  the scan minimum. Frozen value: `E2B_TV = 0` (TV does not improve \(E_H\)
-  enough to pay for an extra prior). A1o does not receive this prior.
-- **E2\*.** \(\mathrm{E2b}\) unless the matching oracle gap
-  \(E_H(\mathrm{A1o}(\mathcal S_{10}))-E_H(\mathrm{E2}(\mathcal S_{100}))\)
-  for E2b is less than half the E2a gap, in which case \(\mathrm{E2}^*=\mathrm{E2a}\)
-  and the result is labelled prior-limited. Gate-1 stop logic still uses E2a.
-- **D / D-tail.** Snapshot MFBD on the first \(M\in\{15,35,60\}\) QR-Noll
-  modes of the obstructed pupil, continuing from 15 to 35 to 60. Object step
-  uses E2\* assumptions. Observations stay unregistered: known Gate-1
-  translations initialise (and freeze) tip/tilt in the pupil basis so the
-  model PSF carries the shift. Higher-order modes are fitted by L-BFGS-B.
-  Finite-exposure averaging is not modelled.
-- **Initialisations.** Both put known translations into tip/tilt. `zero`
-  starts the object from all frames; `subset` starts it from \(\mathcal S_{10}\).
-  The subset start also supplies seeded nonzero higher-order phase coefficients
-  (0.1 rad RMS over the full initial mode grid). This avoids testing only the
-  symmetric zero-phase stationary point. Seeds and calibrated tilt are fixed
-  independently of assessment pixels and evaluation truth.
-  The reported D is the better of the two by held-out residual if present,
-  otherwise by training residual. Truth \(E_H\) is not used to pick an init.
-- **Selection and assessment.** Development runs preassign approximately 80%
-  training, 10% initialization selection and 10% assessment frames, with at least
-  one frame in each partition. Subset initialization ranks training frames only.
-  After initialization selection, the assessment frames receive a phase-only fit
-  against the frozen training object. Their residual cannot select the model or
-  update its object. This is a phase-profiled diagnostic, not an unfitted
-  predictive likelihood; disjoint frames can still be temporally correlated.
-  Synthetic-truth closure remains a separate metric on the selected all-frame D.
-- **Closure.** \(C=(E_H(\mathrm{A1o})-E_H(D))/(E_H(\mathrm{A1o})-E_H(\mathrm{E2}^*))\).
-  Target: median \(C\ge 0.40\) on the feature-rich crop at \(D/r_0=4\)
-  (strong G1, moderate seeing). Crops are never shrunk to fit more modes.
-
-W15 local hardening: `stack` and the GUI accept AVI 1.0 with a single uncompressed
-BI_RGB RGB24 or identity grayscale palette8 video stream. The native decoder is
-included in the application; no installed FFmpeg is required. Compressed/YUV,
-OpenDML, audio, dropped-frame and Bayer AVI are explicitly unsupported. Row
-padding, orientation and BGR storage are decoded exactly. AVI code values have
-unknown transfer curves; nominal header cadence is reported but is not used as
-measured timing. Set cadence explicitly for geometry only when justified.
-
-AVI indexing uses a temporary disk file (8 bytes/frame). Raw batches are capped
-at 64 MiB, with one frame as the minimum working set; reconstruction arrays,
-calibration, geometry poses and exports still require additional RAM. SER uses
-bounded file reads and detects input disappearance/replacement/truncation.
-GUI worker payloads use a private bounded disk spool so killing a worker cannot
-leave a partial large pickle in the GUI pipe. Normal close removes the spool;
-a parent crash can leave `planetrecon-events-*` in the system temporary directory.
-Checkpoint write failures preserve the prior checkpoint and clean temporary
-files. Image checkpoints remain inspectable/exportable results; exact CPU
-translation accumulator resume uses separate state files as described below.
-Scoped Linux RAM limits and CPU geometry resume are implemented; see the current status matrix.
-
-W02 science repairs: frozen tip/tilt includes one/two-mode fits; phase optimizers
-report status, gradient norm, actual iterations and objective traces. Blind TV
-and oracle reference choices are frozen inputs, independent of evaluation truth.
-Selection scores and the separate post-selection assessment are labelled by role.
-Assessment inherits incomplete training/phase-fit status. Nonfinite starts are rejected,
-closure requires a positive well-conditioned gap, and a family cannot pass without
-its declared complete seed/regime set and valid converged crop results. JSON
-preserves booleans/nulls. New Q2 runs write only to the chosen experiment directory;
-archived R9 tables remain immutable. Full development-family qualification is
-still required; these repairs do not authorize Q3.
-
-The subsequent convergence continuation fixes the PSF normalization derivative,
-checks stationarity at the final object/phase pair and adds deterministic phase
-start diversity. All 12 bounded development cases pass after refinement, and all
-60 full-grid physical discretization controls pass. Full-resolution Gate-1/Q2
-acceptance remains separate. See the measured evidence and limits in
-[`results/r10-convergence-summary/DECISION.md`](results/r10-convergence-summary/DECISION.md).
-
-Full-resolution continuation now includes certified 500-frame inputs for all
-development and evaluation seeds, complete development reconstruction/budget
-comparisons, and per-pixel noise-weight and crop-boundary diagnostics. The
-experimental quadratic candidate has independent real-matrix and primal/dual
-error-bound controls; it is not the production MFBD solver. Stable images alone
-do not satisfy the remaining strict convergence checks. Per-pixel weighting
-worsened the tested reconstructions under the current crop-forward model.
-See [`results/r10-full-grid-summary/DECISION.md`](results/r10-full-grid-summary/DECISION.md)
-for the measured results and the remaining acceptance steps.
-The proposed sequence for all remaining scientific, application and release work
-is in [`docs/development-plan.md`](docs/development-plan.md).
-
-The bounded W03 audit and decision are in
-[`results/r10-development-audit/DECISION.md`](results/r10-development-audit/DECISION.md).
-All 12 reduced development cases remain incomplete. Reproduce with
-`python3 -m planetrecon.science_audit --out NEW_DIRECTORY`; this does not run
-or authorize Q3 and does not overwrite historical results.
-
-W16 real-capture assessment is available via
-`python3 -m planetrecon.benchmark --path CAPTURE.ser --out NEW_DIRECTORY --id CAPTURE_ID`.
-It records a protocol before processing, full input SHA256, throughput, preview
-latency, peak RSS, split-half consistency and raw CFA residuals. Local reports are
-in `results/real-data`; private captures/results are not redistributed. Geometry,
-independent camera/night coverage and GPU qualification remain separate requirements.
-
-W15 resume and crash recovery: use `stack --device cpu --state-checkpoint state.npz`
-to save exact translation accumulators after every batch, then
-`stack --device cpu --resume state.npz --state-checkpoint state.npz` with the same
-capture and settings to continue. Add the usual `--path` and `--out` arguments.
-This includes raw-CFA RGB and rejected-frame counts. Full input SHA256, calibration
-identities, configuration and operator version must match. An image `--checkpoint`
-is a separate format and must use a different path. Disk-write failure preserves
-the previous state; CPU results are bit-for-bit identical to uninterrupted runs.
-Geometry and CUDA continuation are described below. Owned workers also exit
-after hard parent death; Linux job startup reclaims abandoned spools after all
-owner/worker leases have closed.
-
-The project-local environment now supports the RTX 5070 independently of distro
-Torch. Recreate it with `python3 tools/setup_venv.py --gpu` (Linux Python 3.13),
-then use `.venv/bin/python` or `source .venv/bin/activate`. Version locks are in
-`requirements/venv-linux.lock` and `requirements/gpu-cu132.lock`. Torch
-2.13.0+cu132 includes `sm_120`; it passed actual CUDA FFT and float64 baseline
-parity tests on this machine with NVIDIA driver 595.91.07.
-
-The CUDA baseline accelerates registration, mono/RGB/CFA backprojection and the
-matched demosaic comparison. CPU float64 sums remain authoritative. A CUDA
-operation failure, including actual allocator exhaustion, continues on CPU with
-prior sums retained and a visible warning. Surface/combined CUDA geometry is described above; advanced MFBD
-and Q3 remain unqualified. Run GPU tests explicitly with
-`PLANETRECON_TEST_GPU=1 .venv/bin/python -m pytest tests/test_gpu.py --run-hardware`.
-The restricted agent sandbox hides GPU device access; real-device checks were
-run with host access. No driver change was needed.
-
-The initial five 512-frame uniform samples produced equal CPU/CUDA outputs
-and 2.10–4.32× speedups under concurrent host load; that historical comparison
-included the now-superseded mono interpretation of IR642. Reports are in `results/gpu` and
-`results/real-data`. These are scoped local diagnostics. **IR642 and L3 Mars are
-both OSC RGGB**; IR642 is pseudo-monochrome, not a mono detector. The earlier IR642
-mono interpretation is superseded by `results/real-data/ir642-interpretation-correction.json`.
-Use the header colour mode for these files. The corrected IR642 sample uses
-454/512 frames, with exactly equal CPU/CUDA images, coverage and validity.
-
-Standalone Linux candidates are built from the venv:
-
-- CPU: `out/native-release-cpu/dist/planetrecon/planetrecon`
-- CUDA: `out/native-release-gpu/dist/planetrecon-gpu/planetrecon-gpu`
-
-Run either executable without arguments to open the GUI, or use its CLI commands.
-Copy the whole corresponding bundle directory. Python, Qt and required numerical /
-image components are included; the GPU bundle also includes Torch/CUDA user-space
-libraries and requires a compatible NVIDIA driver. See `packaging/README.md` for
-reproducible builds, smoke tests, notices, file SBOMs and checksum verification.
-These are local unsigned candidates. Windows/macOS runtime testing is excluded
-from this process by request. Their native build requirements are committed in
-`.github/workflows/release.yml`: pushing a version tag builds all five native
-targets and publishes only after asset verification. Manual workflow runs build
-artifacts without publishing. No project license or signing identity was invented.
-
-On Linux, each event spool has independent owner/worker file leases in a private
-per-user temporary directory. Starting a job reclaims abandoned payloads only
-after all leases have closed, including after a hard crash. Live jobs and
-unrecognised directories are retained. Other platforms retain owner-close cleanup.
-
-Translation checkpoints also support `--device gpu` and `--device auto`: use
-`--state-checkpoint state.npz`, then `--resume state.npz` with the same capture
-and configuration. CPU remains the authoritative accumulator store; GPU failures
-retain prior sums. Resume records prior backend transitions and warnings. Legacy
-CPU states remain readable. Geometry continuation is described below.
-
-`stack --device gpu --cuda-memory-mib 512` caps the PyTorch CUDA caching allocator
-on device 0 before the live probe. The GUI provides the same control in MiB.
-The cap excludes CUDA driver/context and external library allocations; it is not
-a total VRAM or RAM working-set bound. Unsupported limit enforcement uses CPU,
-and allocator OOM retains prior sums and continues on CPU. The prior process
-allocator setting is restored after success, cancellation or failure; an existing
-stricter setting is never relaxed. Provenance records requested/effective bytes,
-enforcement and peak reserved bytes. Use a dedicated process for library calls
-that coexist with other Torch workloads. This allocator cap applies to translation processing only.
-
-Geometry also supports `--state-checkpoint` and `--resume`, including Saturn's
-separate globe/ring coverage. Resume rechecks fitted geometry and timing along
-with the capture/calibration/configuration identities, then continues after the
-last committed batch. Field, surface, combined and Saturn mono/RGB/Bayer tests
-match uninterrupted CPU arrays bit for bit. CUDA surface/combined continuation
-matches within float64 rounding: parallel scatter addition can change the order
-of additions. Cancellation before geometry preparation
-leaves the prior checkpoint intact.
-
-The GUI's optional **Checkpoint file** writes accumulator state after each batch
-(translation stacks: at most once a minute, when cancelled and at the end, since with
-Fourier weighting the state holds two full-frame sums per rank bin).
-Select **Resume this checkpoint** to continue it with the same capture/settings;
-this works for CPU/CUDA translation, CPU geometry and CUDA surface/combined motion. An incompatible state is
-reported without replacing the last received image. Input inspection ignores
-checkpoint settings. Input hashing and pose verification are cancellable.
-
-On Linux, `--device cpu --cpu-memory-mib 2048` sets a conservative process memory
-ceiling through `RLIMIT_AS`, including mapped libraries. The GUI exposes the same
-option for its owned CPU worker. Allocations beyond the ceiling fail; an
-impossibly small cap is rejected before processing. The previous process limit is
-restored on exit, and provenance records the effective ceiling and process peak
-RSS. This does not cap the GUI parent or other processes. GPU processing uses the
-separate CUDA allocator budget because its virtual mappings do not fit this policy.
-
-The frozen CPU binary streamed a generated 2 GiB SER (4,096 frames) under a
-512 MiB Linux address-space cap, with 141 MiB peak RSS. Reproduce with
-`tools/qualify_large_capture.py --executable PATH --out NEW_DIRECTORY` from the
-venv. This checks large-input mechanics using a flat fixture, not image quality.
-Current bundle hashes and local acceptance results are in
-`results/releases/native-local-2026-09-07.json`; earlier reports remain historical.
-
-
-Each GUI Stack snapshots the current controls, including typed integer edits,
-calibration paths and checkpoint options. The run-device line shows the requested
-device separately from the actual backend and reports CPU fallback reasons.
-After a restart, the retained image is labelled **Previous result** until the new
-job produces an image; its old backend does not describe the new run. Restart the
-venv-launched GUI after updating source to load these UI changes.
-
-
-Bayer processing produces a full-resolution RGB colour result for live updates,
-final snapshots and exports. After registering raw CFA samples, missing channels
-copy the nearest directly supported channel sample within one pixel (including
-diagonals). Measured values are preserved. Completion stays inside the observed
-footprint and respects Saturn's globe, ring and shadow region boundaries; regions
-without nearby colour support remain invalid. Output coverage for a completed
-channel is its source sample's weight, not a new independent observation. The
-`cfa_direct_R/G/B` coverage layers preserve the original weights, and
-`rgb_completion` provenance records the method and number of filled channels.
-Accumulator checkpoints retain raw sums. New results display directly; older
-sparse Bayer snapshots still use nearest-neighbour display sampling before
-preview reduction. Reprocess older captures to obtain complete RGB exports.
-
-
-Automatic display white and **Fit levels** use
-`min(1.43 × brightest valid pixel, capture full-scale)`. The peak comes from the
-full-resolution result or inspected input frame, including pixels omitted by the
-preview. Capture full-scale is `(2^bit_depth − 1)` ADU, scaled by gain for electron
-output; floating data without a known detector range uses the peak rule alone.
-RGB channels share levels, and manual levels remain fixed across later updates.
-
-
-Translation registration suppresses detector-scale noise with a Gaussian 1.5-pixel
-spectral filter, retains signal amplitude, and fits the correlation peak to
-subpixel precision on CPU and CUDA. Only registration proxies are filtered; raw
-observations still feed CFA accumulation. This replaces phase-only integer
-alignment, which could lock to the Bayer/noise pattern in the Jupiter capture.
-It remains a global translation model, so local seeing distortions are not yet
-corrected. The noise sensitivity of phase-only correlation is also described in
-the [scikit-image registration documentation](https://scikit-image.org/docs/stable/api/skimage.registration.html).
-
-The full 3,749-frame Jupiter comparison against the supplied **unsharpened**
-16-bit conventional stack reduced interior relative RMS error from 0.663% to
-0.563% (15.1% reduction), with high-pass detail correlation increasing from
-0.917 to 0.959. These figures fit translation and per-channel brightness first;
-they measure agreement with one reference, not independent scientific accuracy.
-No sharpening is applied. Numeric evidence and limitations are recorded in
-`results/registration/jupiter-unsharpened-comparison.json`.
-
-To repeat a comparison without reducing the reference PNG to 8 bits:
-
-```bash
-.venv/bin/python tools/compare_stack_reference.py \
-  --reference reference.png --result stack.npz --out out/comparison
-```
-
-The output directory must be new. It contains metrics and full-precision arrays
-for plotting; supplied capture/reference pixels remain outside Git.
