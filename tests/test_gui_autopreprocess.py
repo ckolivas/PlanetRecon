@@ -82,8 +82,8 @@ def test_loading_capture_automatically_displays_cached_quality(monkeypatch, tmp_
     try:
         if entry == 'open':
             win.input_image = np.ones((12, 12))
-            monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileName',
-                                lambda *args: (str(capture), 'Captures'))
+            monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileNames',
+                                lambda *args: ([str(capture)], 'Captures'))
             win.open_btn.click()
         win.show()
         if entry == 'restored':

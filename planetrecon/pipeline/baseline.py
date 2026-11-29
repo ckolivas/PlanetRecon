@@ -227,6 +227,9 @@ def _stack_source(
         result.provenance['moons'] = ({'enabled': True, 'skipped': 'not available with planet rotation models'}
                                       if config.moon_stacking else {'enabled': False})
         return result
+    if hasattr(source, 'member_ranges'):
+        raise ValueError('A capture set is stacked with a motion model, which matches each capture to the '
+                         'reference capture; choose a motion model (Field with rate 0 for a still target).')
     budget_error = memory_report and memory_report['error']
     backend, report = select_backend('cpu' if budget_error else config.device, threads=config.threads)
     if budget_error:

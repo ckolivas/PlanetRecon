@@ -54,14 +54,14 @@ def test_unresolved_surface_tracking_refuses_before_preview_or_checkpoint(tmp_pa
     assert not events and checkpoint.read_bytes() == b'previous state'
 
 
-def test_later_tracking_failure_never_returns_a_completed_stack():
+def test_later_tracking_failure_rejects_and_reports_the_frame():
     frames = np.array([sphere(i) for i in range(5)])
     frames[1] = 1.  # Not one of the first/middle/last estimation frames.
     src = ArraySource(frames, bit_depth=32, timestamps=np.arange(5.))
-    events = []
-    with pytest.raises(ValueError, match='frame 2'):
-        stack_source(src, config(), on_event=lambda result, info: events.append(result))
-    assert all(result.incomplete for result in events)
+    result = stack_source(src, config())
+    assert not result.incomplete and result.n_used == 4 and result.n_rejected == 1
+    assert result.provenance['unresolved_tracking']['indices'] == [1]
+    assert any(w.startswith('unresolved_tracking: 1 frames') for w in result.warnings)
 
 
 def test_unresolved_saturn_ring_translation_cannot_supply_a_field_rate(monkeypatch):

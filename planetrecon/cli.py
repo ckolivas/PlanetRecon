@@ -142,7 +142,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     evd.add_argument("--results", type=Path, default=Path("results"))
 
-    st = sub.add_parser("stack", help="W07 baseline stack of a SER, AVI or observed HDF5 crop")
+    st = sub.add_parser("stack", help="W07 baseline stack of a SER, AVI, observed HDF5 crop or capture set")
     st.add_argument("--path", type=Path, required=True)
     st.add_argument("--out", type=Path, default=Path("out/stack"))
     st.add_argument("--export", choices=("png16", "tiff16", "tiff32", "tiff32_raw"), default=None,
@@ -238,6 +238,10 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--moon-vx", type=float, default=0.0)
     st.add_argument("--moon-vy", type=float, default=0.0)
 
+    cs = sub.add_parser('capture-set', help='write a capture set: several captures of one target stacked as one')
+    cs.add_argument('captures', type=Path, nargs='+', help='two or more SER/AVI captures of the same target')
+    cs.add_argument('--out', type=Path, default=None,
+                    help='set file (default: beside the first capture, named at the set midpoint)')
     pp = sub.add_parser('preprocess', help='independently measure quality/shape/geometry and cache the results')
     pp.add_argument('--path', type=Path, required=True)
     pp.add_argument('--cache', type=Path, help='cache output (default: capture filename plus .planetrecon-preprocess.npz)')
@@ -404,6 +408,15 @@ def main(argv: list[str] | None = None) -> int:
             print(f"warning: {warning}")
         print(f"backend={backend.name} precision={backend.precision}")
         return 0 if not (args.device == "gpu" and report.fallback) else 2
+    if args.cmd == 'capture-set':
+        from planetrecon.io.capture_set import CaptureSet, default_set_path, write_capture_set
+        try:
+            path = write_capture_set(args.out or default_set_path(args.captures), args.captures)
+            with CaptureSet(path) as captures:  # Validates the members as stacking will.
+                print(f'{path} · {len(captures.members)} captures · {captures.n_frames()} frames')
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.cmd == 'preprocess':
         from dataclasses import replace
         from planetrecon.io import open_source

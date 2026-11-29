@@ -429,6 +429,12 @@ record no longer matches is shown as loaded but not validated, and **Stack**
 (or SER export) validates it before use. Within the desktop session, Stack reuses
 a validation while the capture, interpretation, calibration and cache remain unchanged.
 
+Selecting several captures of one target in **Open capture** opens them as a
+**capture set** (`*.planetrecon-set`, also `python3 -m planetrecon capture-set`):
+their frames are derotated into one stack at the set's midpoint, after each capture's
+base orientation on the detector is matched to the reference capture. See
+[capture sets](docs/capture-sets.md).
+
 The **Run** button has been retired in favour of **Stack**, which enables cached
 screening and local alignment and honours the selected Geometry motion model.
 **Stack** validates the capture's preprocessing cache and automatically preprocesses

@@ -93,6 +93,9 @@ def calibration_for(source, config, calibration=None):
 
 def identity(source, config, calibration, should_cancel=None, on_progress=None, *,
              hash_method=HASH_METHOD, legacy_identity=None):
+    if hasattr(source, 'member_ranges'):
+        from planetrecon.pipeline.capture_set_cache import set_identity
+        return set_identity(source, config, calibration, should_cancel, on_progress)
     # Hash observed pixels, not just file timestamps or a few samples. This also
     # distinguishes crops/indexed sources backed by the very same capture file.
     pixels, legacy = pixel_hash(source, config, should_cancel, on_progress,
@@ -330,6 +333,11 @@ def load_cache(source, config, calibration=None, *, path=None, should_cancel=Non
     instead of scanning the capture's pixels. Processing workflows load the
     cache again with verification before using it.
     """
+    if hasattr(source, 'member_ranges'):
+        from planetrecon.pipeline.capture_set_cache import load_set_cache
+        return load_set_cache(source, config, calibration, path=path, should_cancel=should_cancel,
+                              on_progress=on_progress, validation=validation,
+                              force_full_validation=force_full_validation, verify=verify)
     previous = (validation.source_key, validation.cache_stamp, validation.digest) if validation else None
     if validation is not None:
         validation.clear()
@@ -423,6 +431,12 @@ def preprocess_source(source, config, *, calibration=None, cache_path=None,
     if validation is not None:
         validation.clear()
     apply_thread_limits(config.threads)
+    if hasattr(source, 'member_ranges'):
+        from planetrecon.pipeline.capture_set_cache import preprocess_set
+        with cpu_memory_limit(config.max_ram_bytes):
+            return preprocess_set(source, config, calibration=calibration, cache_path=cache_path,
+                                  should_cancel=should_cancel, on_progress=on_progress, on_device=on_device,
+                                  measure_geometry=measure_geometry)
     with cpu_memory_limit(config.max_ram_bytes):
         if source.n_frames() < 1 or min(source.frame_shape()[:2]) < 5:
             raise ValueError('preprocessing requires frames of at least 5 by 5 pixels')

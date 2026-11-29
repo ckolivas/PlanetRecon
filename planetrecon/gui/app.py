@@ -27,6 +27,10 @@ from planetrecon.reconstruction import ReconstructionConfig
 from planetrecon.runtime import apply_thread_limits, detected_thread_count
 
 
+# Capture sets (*.planetrecon-set) list several captures of one target, stacked as one.
+CAPTURE_FILTER = 'Captures (*.ser *.avi *.h5 *.hdf5 *.planetrecon-set)'
+
+
 def _draw_arrow(painter, points, colour, head, label):
     """An outlined polyline arrow from ``points[0]`` to its head at ``points[-1]``, labelled at the tail."""
     path = QPainterPath(points[0])
@@ -565,7 +569,7 @@ class MainWindow:
 
     def _choose_batch(self):
         names, _ = QFileDialog.getOpenFileNames(self.window, 'Choose batch captures', self._dialog_directory(),
-                                                'Captures (*.ser *.avi *.h5 *.hdf5)')
+                                                CAPTURE_FILTER)
         if not names:
             return
         self._remember_directory(Path(names[-1]).parent)
@@ -683,7 +687,10 @@ class MainWindow:
         self.batch_status.hide()
 
     def _choose(self):
-        name, _ = QFileDialog.getOpenFileName(self.window, 'Open capture', self._dialog_directory(), 'Captures (*.ser *.avi *.h5 *.hdf5)')
+        names, _ = QFileDialog.getOpenFileNames(
+            self.window, 'Open capture (several captures of one target stack as a set)', self._dialog_directory(),
+            CAPTURE_FILTER)
+        name = self.open_captures(names) if names else None
         if name:
             self._clear_batch()
             self.controls.clear_geometry_estimate()
@@ -702,6 +709,21 @@ class MainWindow:
             self._save_settings()
             self._draw()
             self._buttons()
+
+    def open_captures(self, names):
+        """The path to open for the chosen files: the capture itself, or a capture set of several."""
+        if len(names) == 1:
+            return names[0]
+        from planetrecon.io.capture_set import capture_set_for
+        try:
+            cfg = self.controls.configuration()
+            path = capture_set_for(names, bayer_override=cfg.bayer_override,
+                                   endian_override=cfg.endian_override, endian_convention=cfg.endian_convention)
+        except (OSError, ValueError, TypeError) as exc:
+            self.error.setText(f'Capture set: {exc}')
+            return None
+        self.status.setText(f'Opened {len(names)} captures as the capture set {path.name}.')
+        return str(path)
 
     def _capture_ready(self):
         """Load cached measurements and the preview without starting a stack."""

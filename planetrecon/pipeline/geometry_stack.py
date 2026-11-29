@@ -545,9 +545,15 @@ def stack_source_geometry(
         unscreened.accepted[chosen_reference] = False
         reference_plan = motion_reference_plan(source, config, unscreened)
         chosen_reference = reference_plan['anchor_index']
-    candidates = sorted({0, n // 2, n - 1, chosen_reference})
+    capture_set = hasattr(source, 'member_ranges')
+    if capture_set and config.geometry_mode == 'none':
+        raise ValueError('A capture set needs a motion model to match its captures.')
+    # A capture set estimates geometry within its reference capture, as that capture alone;
+    # the other captures are matched to it below.
+    lo, hi = (source.member_ranges()[int(source.member_of(chosen_reference))] if capture_set else (0, n))
+    candidates = sorted({lo, (lo + hi) // 2, hi - 1, chosen_reference})
     if selection is not None:
-        accepted_indices = np.flatnonzero(selection.accepted)
+        accepted_indices = np.flatnonzero(selection.accepted[lo:hi]) + lo
         candidates = sorted({int(accepted_indices[0]), int(accepted_indices[len(accepted_indices)//2]),
                              int(accepted_indices[-1]), chosen_reference})
     for index in candidates:
@@ -579,6 +585,9 @@ def stack_source_geometry(
                 break
     if not sample_planes:
         raise ValueError("no usable frames remain for geometry estimation")
+    orientation = None
+    # Frames whose drift no feature resolves are rejected and reported (see required_displacement).
+    unresolved = set()
     # Try all observed colours only when green cannot authorize the run. The
     # selected geometry proxy and per-frame tracking retry bind checkpoint identity.
     # Preflight emits no output and cannot mix differently registered sums.
@@ -592,6 +601,27 @@ def stack_source_geometry(
                 viewing_record=viewing_record,
             )
             diagnostics['motion_reference'] = reference_plan
+            if capture_set:
+                if orientation is None:
+                    from planetrecon.pipeline.capture_orientation import capture_orientations
+                    anchor = diagnostics['reference_index']
+                    extent = (model.rings.outer_radius_px * 1.05 + 4 if isinstance(model, SaturnSceneModel)
+                              else diagnostics['radius'] * 1.05 + 4)
+                    def orientation_plane(index):
+                        frame = usable_frame(source.read_raw(int(index)))
+                        return None if frame is None else _alignment_plane(frame, color)
+                    orientation = capture_orientations(
+                        source, selection if selection is not None else FrameSelection(
+                            np.ones(n, dtype=bool), np.ones((n, 4)), {}),
+                        poses, model, anchor, sample_planes[sample_idx.index(anchor)], orientation_plane,
+                        extent_px=extent, should_cancel=should_cancel, threads=config.threads)
+                    geo_warnings.extend(orientation['warnings'])
+                offsets = orientation['offsets_rad'][source.member_of(np.arange(n))]
+                poses = [replace(p, field_angle_rad=p.field_angle_rad + float(o)) if o else p
+                         for p, o in zip(poses, offsets)]
+                if np.any(offsets) and isinstance(model, OblateGlobeModel) and not model.apply_field:
+                    model.apply_field = True  # Surface derotation follows each capture's orientation.
+                diagnostics['capture_set'] = orientation['report']
             deposit_model = deposition_model(model)
             if deposit_model is not model:
                 diagnostics['limb_taper'] = {'mu': deposit_model.limb_taper_mu, 'applies_to': 'sample deposition',
@@ -615,8 +645,9 @@ def stack_source_geometry(
                 # Device camera-drift tracking; same decisions as surface_displacement.
                 from planetrecon.backends.torch_surface import TorchSurfaceTracker
                 surface_tracker = TorchSurfaceTracker(renderer.__self__, anchor_plane, anchor_pose)
+            turned = capture_set and bool(np.any(orientation['offsets_rad']))
             static_attitude = (diagnostics['surface_rate_rad_s'] == 0 or config.geometry_mode == 'field') and (
-                diagnostics['field_rate_rad_s'] == 0 or config.geometry_mode == 'surface')
+                diagnostics['field_rate_rad_s'] == 0 or config.geometry_mode == 'surface') and not turned
             # Whole-frame Saturn predictions have visibility holes during rotation.
             # Static layers can share generic translation tracking; rotating layers use
             # exposed rings below. Moon tracks retain absolute detector coordinates.
@@ -635,6 +666,24 @@ def stack_source_geometry(
                     from planetrecon.pipeline.ring_align import RingRegistration
                 ring_registration = RingRegistration(anchor_plane, anchor_pose.cx, anchor_pose.cy,
                     model.globe.equatorial_radius_px, model.rings.outer_radius_px)
+            member_rings = {}
+
+            def rings_for(index):
+                """Ring registration in this frame's capture orientation (stationary field)."""
+                if not turned:
+                    return ring_registration
+                member = int(source.member_of(index))
+                offset = float(orientation['offsets_rad'][member])
+                if not offset:
+                    return ring_registration
+                if member not in member_rings:
+                    # The anchor turned to the capture's orientation about the anchor centre.
+                    turned_anchor = render_observed(anchor_plane, FieldOnlyModel(),
+                        FramePose(0., offset, anchor_pose.cx, anchor_pose.cy),
+                        FramePose(0., 0., anchor_pose.cx, anchor_pose.cy))
+                    member_rings[member] = type(ring_registration)(turned_anchor, anchor_pose.cx, anchor_pose.cy,
+                        model.globe.equatorial_radius_px, model.rings.outer_radius_px)
+                return member_rings[member]
             track_surface = (isinstance(model, OblateGlobeModel)
                              and diagnostics['surface_rate_rad_s'] != 0)
             track_field = (config.geometry_mode == 'field' and not static_attitude
@@ -674,13 +723,15 @@ def stack_source_geometry(
             colour_rings = None
             if bayer and (track_surface or track_field or ring_registration is not None):
                 diagnostics['colour_tracking_retry'] = 'sampled and later unresolved green drift retry RGB luminance'
-            def required_displacement(index, plane, frame=None):
+            def required_displacement(index, plane, frame=None, *, tolerate=False):
+                """Drift of one frame. Unresolved: stops the run for estimation samples; otherwise
+                (``tolerate``) the frame is rejected and reported (tracking failures are not uncommon)."""
                 nonlocal colour_anchor, colour_rings
                 if index == anchor_index:
                     return 0., 0.
                 pose = poses[index]
                 if ring_registration is not None:
-                    displacement = (ring_registration.displacement(plane)
+                    displacement = (rings_for(index).displacement(plane)
                                     if diagnostics['field_rate_rad_s'] == 0 else
                                     ring_registration.displacement_at_pose(plane, pose, anchor_pose))
                     feature = 'exposed rings'
@@ -708,14 +759,17 @@ def stack_source_geometry(
                     colour_plane = _alignment_plane(demosaic(frame), 'RGB')
                     if colour_rings is not None:
                         displacement = (colour_rings.displacement(colour_plane)
-                            if diagnostics['field_rate_rad_s'] == 0 else
-                            colour_rings.displacement_at_pose(colour_plane, pose, anchor_pose))
+                            if diagnostics['field_rate_rad_s'] == 0 and pose.field_angle_rad == anchor_pose.field_angle_rad
+                            else colour_rings.displacement_at_pose(colour_plane, pose, anchor_pose))
                     elif track_field:
                         displacement = field_displacement(colour_anchor, colour_plane, pose, anchor_pose,
                                                           diagnostics['radius'])
                     else:
                         displacement = surface_displacement(colour_anchor, colour_plane, model, pose, anchor_pose,
                                                             **({'renderer':renderer} if renderer is not None else {}))
+                if displacement is None and tolerate:
+                    unresolved.add(int(index))
+                    return np.nan, np.nan
                 if displacement is None:
                     raise _UnresolvedMotion(f'Motion compensation cannot run: {feature} cannot constrain camera drift '
                         f'at frame {index+1}. Check the geometry and reference frame, or choose '
@@ -760,9 +814,17 @@ def stack_source_geometry(
             import torch
             chosen = planes[torch.as_tensor(todo, device=planes.device)]
             frame_poses = [poses[indices[k]] for k in todo]
-            if ring_registration is not None:
-                found = (ring_registration.displacements(chosen) if diagnostics['field_rate_rad_s'] == 0 else
-                         ring_registration.displacements_at_poses(chosen, frame_poses, anchor_pose))
+            if ring_registration is not None and diagnostics['field_rate_rad_s'] == 0:
+                # Frames of one capture share its orientation: one fixed reference per capture.
+                found = [None] * len(todo)
+                trackers = [rings_for(indices[k]) for k in todo]
+                for tracker in dict.fromkeys(trackers):
+                    which = [j for j, t in enumerate(trackers) if t is tracker]
+                    for j, displacement in zip(which, tracker.displacements(
+                            chosen[torch.as_tensor(which, device=chosen.device)])):
+                        found[j] = displacement
+            elif ring_registration is not None:
+                found = ring_registration.displacements_at_poses(chosen, frame_poses, anchor_pose)
             elif field_tracker is not None:
                 found = field_tracker.displacements(chosen, frame_poses)
             else:
@@ -770,7 +832,8 @@ def stack_source_geometry(
             for k, displacement in zip(todo, found):
                 # An unresolved green match retries RGB luminance or stops the run, frame by frame.
                 sampled_displacements[indices[k]] = (displacement if displacement is not None else
-                                                     required_displacement(indices[k], planes[k], frames[k]))
+                                                     required_displacement(indices[k], planes[k], frames[k],
+                                                                           tolerate=True))
         return [sampled_displacements.get(index, (0., 0.)) for index in indices]
 
     def observe(indices):
@@ -793,7 +856,7 @@ def stack_source_geometry(
                 pose = poses[index]
                 if ring_registration is not None or track_surface or track_field:
                     if index not in sampled_displacements:
-                        sampled_displacements[index] = required_displacement(index,plane,frame)
+                        sampled_displacements[index] = required_displacement(index,plane,frame,tolerate=True)
                     shift = sampled_displacements[index]
                 elif track_translation:
                     predicted = (anchor_plane if static_attitude or index == anchor_index else
@@ -827,9 +890,9 @@ def stack_source_geometry(
         # A low-noise derotated reference from many of the best selected frames;
         # the best screened frames when too few are selected to form one.
         from planetrecon.pipeline.ap_align import REFERENCE_FRAMES
-        chosen = np.flatnonzero(selection.accepted)
+        chosen = np.flatnonzero(selection.accepted[lo:hi]) + lo  # A capture set's reference capture.
         if len(chosen) < 4 and reference_selection is not None:
-            chosen = np.flatnonzero(reference_selection.accepted)
+            chosen = np.flatnonzero(reference_selection.accepted[lo:hi]) + lo
         ranked = chosen[np.argsort(-selection.measurements[chosen, 0], kind='stable')[:REFERENCE_FRAMES]]
         candidates = np.sort(ranked)
 
@@ -1153,14 +1216,14 @@ def stack_source_geometry(
             pose = poses[int(index)]
             if ring_registration is not None or track_surface or track_field:
                 dx, dy = (sampled_displacements[int(index)] if int(index) in sampled_displacements
-                          else required_displacement(int(index), plane, calibrated))
+                          else required_displacement(int(index), plane, calibrated, tolerate=True))
             elif track_translation:
                 # Predict the anchor before fitting camera translation, so
                 # registration does not absorb the selected field rotation.
                 predicted = (anchor_plane if static_attitude or int(index) == anchor_index else
                              render_observed(anchor_plane, model, pose, anchor_pose))
                 dx, dy = phase_correlation_shift(predicted, plane)
-            if ring_registration is not None or track_translation:
+            if ring_registration is not None or track_translation or track_surface or track_field:
                 if (not np.isfinite([dx, dy]).all() or abs(dx) > config.max_shift_px
                         or abs(dy) > config.max_shift_px):
                     n_rejected += 1
@@ -1319,6 +1382,9 @@ def stack_source_geometry(
             break
 
     cancelled = cancelled or bool(should_cancel is not None and should_cancel())
+    if unresolved:
+        warnings.append(f'unresolved_tracking: {len(unresolved)} frames whose camera drift could not be tracked '
+                        'were rejected')
     sync_sums()
     image = _normalise_stack(accum, weight)
     fourier_detail = None
@@ -1336,6 +1402,8 @@ def stack_source_geometry(
         "config": config.to_dict(),
         "calibration_mode": (calibration.mode if calibration else "approximate-noise"),
         "geometry": diagnostics,
+        "unresolved_tracking": {'frames': len(unresolved), 'indices': sorted(unresolved)[:1000],
+                                'policy': 'rejected and reported; only geometry estimation samples stop the run'},
         "layers": {
             "globe_coverage_mean": float(np.mean(globe_weight)),
             "ring_coverage_mean": float(np.mean(ring_weight)),

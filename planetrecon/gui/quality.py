@@ -295,18 +295,31 @@ class QualityCanvas(QWidget):
             colors = ('#9aabbc',)
         painter.save()
         painter.setClipRect(rect.adjusted(-2, -2, 2, 14))
-        for state, color in enumerate(colors):
-            member = states == state
-            measured = member & np.isfinite(scores)
-            lo, hi = np.full(columns, np.inf), np.full(columns, -np.inf)
-            np.minimum.at(lo, xbins[measured], scores[measured])
-            np.maximum.at(hi, xbins[measured], scores[measured])
-            painter.setPen(QPen(QColor(color), 1.5))
-            for col in np.flatnonzero(np.isfinite(lo)):
-                x = rect.left() + col * rect.width() / max(columns-1, 1)
-                y1, y2 = (rect.bottom() - value * rect.height() for value in (lo[col], hi[col]))
+        # Per column and class: the score range and how many frames it holds. Within a
+        # column the class with most frames is drawn last, so a few screened frames
+        # spread over the range (thousands of frames per column in a long set) cannot
+        # paint over it; they stay visible beyond it and in the mask lanes below.
+        lo = np.full((len(colors), columns), np.inf)
+        hi = np.full((len(colors), columns), -np.inf)
+        count = np.zeros((len(colors), columns))
+        for state in range(len(colors)):
+            measured = (states == state) & np.isfinite(scores)
+            np.minimum.at(lo[state], xbins[measured], scores[measured])
+            np.maximum.at(hi[state], xbins[measured], scores[measured])
+            np.add.at(count[state], xbins[measured], 1)
+        pens = [QPen(QColor(color), 1.5) for color in colors]
+        for col in np.flatnonzero(count.sum(0)):
+            x = rect.left() + col * rect.width() / max(columns-1, 1)
+            for state in np.argsort(count[:, col], kind='stable'):
+                if not count[state, col]:
+                    continue
+                painter.setPen(pens[state])
+                y1, y2 = (rect.bottom() - value * rect.height() for value in (lo[state, col], hi[state, col]))
                 painter.drawLine(QPointF(x, y1), QPointF(x, y2))
                 painter.drawPoint(QPointF(x, y1))
+        for state, color in enumerate(colors):
+            member = states == state
+            painter.setPen(QPen(QColor(color), 1.5))
             for col in np.unique(xbins[member]):
                 x = rect.left() + col * rect.width() / max(columns-1, 1)
                 # Separate lanes keep overlapping mask classes visible.

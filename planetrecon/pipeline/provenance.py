@@ -6,10 +6,26 @@ from pathlib import Path
 import numpy as np
 
 
+def _file_identity(path):
+    path = Path(path)
+    with path.open("rb") as stream:
+        stat = path.stat()
+        first = stream.read(65536)
+        stream.seek(max(0, stat.st_size - 65536))
+        last = stream.read(65536)
+    return {"method": "size-mtime-first-last-64KiB-sha256", "path": str(path),
+            "size_bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns,
+            "sample_sha256": hashlib.sha256(first + last).hexdigest(), "full_file_checksum": False}
+
+
 def capture_provenance(source, config, calibration):
     path = Path(source.metadata().path)
     identity = {"method": "unavailable", "reason": "source has no accessible backing file"}
-    if path.is_file():
+    if hasattr(source, 'members'):
+        # A capture set: the set file and each member capture.
+        identity = {"method": "capture set", "set": _file_identity(path),
+                    "members": [_file_identity(member) for member in source.backing_files()]}
+    elif path.is_file():
         # A bounded identity, explicitly not a full-file checksum for huge SERs.
         with path.open("rb") as stream:
             stat = path.stat()

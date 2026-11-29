@@ -138,8 +138,8 @@ def test_file_dialog_directory_survives_restart(monkeypatch, tmp_path):
     exports = tmp_path / 'exports'
     exports.mkdir()
     win = MainWindow(config=ReconstructionConfig(), settings_path=preferences)
-    monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileName',
-                        lambda *args: (str(capture), ''))
+    monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileNames',
+                        lambda *args: ([str(capture)], ''))
     win._choose()
     assert win._dialog_directory() == str(captures)
     monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getSaveFileName',
@@ -152,8 +152,8 @@ def test_file_dialog_directory_survives_restart(monkeypatch, tmp_path):
         seen = []
         def cancel(*args):
             seen.append(args[2])
-            return '', ''
-        monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileName', cancel)
+            return [], ''
+        monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileNames', cancel)
         restored._choose()
         assert seen == [str(exports)]
         assert restored.last_directory == str(exports)

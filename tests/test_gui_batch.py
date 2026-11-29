@@ -261,7 +261,7 @@ def test_opening_a_capture_clears_the_finished_queue(gui, tmp_path, monkeypatch)
     assert win.start_batch([first, second], output)
     pump(app, lambda: not win.batch_active and win.export_worker is None, timeout=30)
     assert [i.status for i in win.batch_items] == ['saved', 'saved'] and win.batch_status.isVisibleTo(win.window)
-    monkeypatch.setattr(QFileDialog, 'getOpenFileName', lambda *a, **k: (str(opened), ''))
+    monkeypatch.setattr(QFileDialog, 'getOpenFileNames', lambda *a, **k: ([str(opened)], ''))
     win._choose()
     assert not win.batch_items and win.batch_current is None
     assert not win.batch_status.isVisibleTo(win.window) and not win.batch_status.toPlainText()

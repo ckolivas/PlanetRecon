@@ -599,8 +599,10 @@ support, peak and ambiguity checks; failure in every colour still stops the run.
 The colour proxy is bilinear RGB luminance for estimation only; original CFA
 pixels enter accumulation directly and existing green/cached quality weights
 are retained. Reference-support and colour-retry policies bind checkpoint identity.
-Weak or ambiguous surface matches stop the run with the
-frame number and a description of the unresolved tracking. This requires resolvable shared texture and correct supplied
+Weak or ambiguous matches of the frames used to estimate geometry stop the run with
+the frame number and a description of the unresolved tracking. Other frames whose
+drift cannot be resolved (corrupt or cut frames) are rejected and reported as
+`unresolved_tracking` with their indices, however many there are (see docs/capture-sets.md). This requires resolvable shared texture and correct supplied
 geometry; it does not determine an unknown rotation rate. Zero-spin tracking
 keeps its existing whole-image matcher. The configured centre anchors the reference
 frame; `max_shift_px` rejects excessive tracking displacement. Saturn without

@@ -196,7 +196,7 @@ def _worker_run(
             selected = preprocess_source(source, config, should_cancel=cancel_event.is_set,
                 validation=cache_validation, on_device=preprocessing_backend,
                 measure_geometry=measure_geometry,
-                on_progress=lambda done, total: emit('progress', {'stage': 'Preprocessing: quality and shape',
+                on_progress=lambda done, total: emit('progress', {'stage': 'Preprocessing: ' + preprocessing_device.get('phase', 'quality and shape'),
                     'fraction': done/max(total, 1), 'backend': preprocessing_device['backend'],
                     'device_report': dict(preprocessing_device)}))
             selected, report = effective_selection(selected, cache_report(selected, default_cache_path(source)), config)

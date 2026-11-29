@@ -196,6 +196,10 @@ class ArraySource(FrameSource):
 def open_source(path: str | Path, **kwargs) -> FrameSource:
     path = Path(path)
     suffix = path.suffix.lower()
+    if suffix == ".planetrecon-set":
+        from planetrecon.io.capture_set import CaptureSet
+
+        return CaptureSet(path, **kwargs)
     if suffix == ".avi":
         from planetrecon.io.avi import AVISource
 

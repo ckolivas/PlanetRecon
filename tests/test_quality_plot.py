@@ -269,3 +269,27 @@ def test_toggling_transparency_compensation_reloads_the_cached_scores(gui, tmp_p
     win.path = tmp_path / 'capture.ser'
     win.controls.fields['transparency_compensation'].setChecked(False)
     assert calls == ['reload']
+
+
+def test_a_few_screened_frames_per_column_do_not_paint_over_the_accepted_range(gui):
+    """With thousands of frames per display column, the class holding most of a column's
+    frames is drawn on top: 10% screened frames spread over the range stay a minority."""
+    from PySide6.QtGui import QColor
+    app, win = gui
+    rng = np.random.default_rng(7)
+    n = 200000
+    scores = rng.uniform(20, 80, n)
+    accepted = rng.uniform(size=n) > .1
+    rejected = np.flatnonzero(~accepted).tolist()
+    selection = FrameSelection(accepted, np.column_stack([scores, np.ones((n, 3))]),
+        {'rejected_indices_by_reason': {'low_quality': [], 'width_outlier': rejected, 'height_outlier': [],
+                                        'clipped_target': [], 'no_target': [], 'invalid': [], 'saturated': []}},
+        digest='dense-plot')
+    win.controls.fields['stack_percent'].setValue(100)
+    win._set_preprocessing({**cache_report(selection), 'frame_quality': quality_plot_data(selection)})
+    plot = win.quality_plot
+    plot.canvas.resize(800, 300)
+    image = plot.canvas.grab().toImage()
+    green, red = QColor('#49c590').rgb(), QColor('#f07178').rgb()
+    pixels = [image.pixel(x, y) for x in range(60, 780, 3) for y in range(40, 240, 3)]
+    assert pixels.count(green) > 5 * pixels.count(red)

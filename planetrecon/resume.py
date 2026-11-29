@@ -26,13 +26,15 @@ MOON_ARRAYS=('moon_accum','moon_weight')
 def identity(source,config,calibration,should_cancel=None):
     path=Path(source.metadata().path)
     digest=hashlib.sha256()
-    with path.open('rb') as stream:
-        while True:
-            if should_cancel is not None and should_cancel():
-                raise InterruptedError('checkpoint input verification cancelled')
-            block=stream.read(1024*1024)
-            if not block:break
-            digest.update(block)
+    # A capture set binds its set file and every member capture, in set order.
+    for name in [path,*(source.backing_files() if hasattr(source,'backing_files') else ())]:
+        with Path(name).open('rb') as stream:
+            while True:
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError('checkpoint input verification cancelled')
+                block=stream.read(1024*1024)
+                if not block:break
+                digest.update(block)
     settings = config.to_dict()
     capture = capture_provenance(source,config,calibration)
     # Output brightness never changes raw sums; allow changing it on resume.
@@ -66,7 +68,8 @@ def identity(source,config,calibration,should_cancel=None):
 
 def validate_destination(path,source,config):
     path=Path(path)
-    for value in (source.metadata().path,config.bias_path,config.dark_path,config.flat_path):
+    members=[str(m) for m in source.backing_files()] if hasattr(source,'backing_files') else []
+    for value in (source.metadata().path,*members,config.bias_path,config.dark_path,config.flat_path):
         if value is None:continue
         other=Path(value)
         if path.resolve()==other.resolve() or (path.exists() and other.exists() and path.samefile(other)):
