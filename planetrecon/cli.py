@@ -189,6 +189,7 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument("--cuda-memory-mib", type=int, help="CUDA tensor allocator cap in MiB; excludes driver/library memory")
     st.add_argument("--cpu-memory-mib", type=int, help="Linux CPU process address-space cap in MiB, including mapped libraries")
     st.add_argument("--crop", choices=("feature", "bland"), default="feature")
+    st.add_argument("--region", default=None, help="stack only this detector window: x,y,width,height in pixels (even x,y for colour); its own preprocessing cache")
     st.add_argument("--bayer", "--color", default=None, help="raw colour override: mono or a Bayer pattern such as RGGB")
     for name in ("bias", "dark", "flat"):
         st.add_argument(f"--{name}", default=None, help=f"detector-shape {name} NPY table")
@@ -249,6 +250,7 @@ def main(argv: list[str] | None = None) -> int:
     pp.add_argument('--device', choices=['auto', 'cpu', 'gpu'], help='measurement backend (default: auto, or configured device)')
     pp.add_argument('--bayer', choices=['mono', 'RGGB', 'BGGR', 'GRBG', 'GBRG'])
     pp.add_argument('--cadence', type=float, help='seconds per frame when timestamps are absent')
+    pp.add_argument('--region', help='stack only this detector window: x,y,width,height in pixels (even x,y for colour); its own preprocessing cache')
 
     ex = sub.add_parser("export", help="export a saved result or full-resolution checkpoint")
     ex.add_argument("--path", type=Path, required=True)
@@ -431,8 +433,11 @@ def main(argv: list[str] | None = None) -> int:
             updates['bayer_override'] = args.bayer
         if args.cadence is not None:
             updates['cadence_s'] = args.cadence
+        if args.region is not None:
+            from planetrecon.io.region import parse_region
+            updates['region'] = parse_region(args.region)
         cfg = replace(cfg, **updates)
-        with open_source(args.path, bayer_override=cfg.bayer_override, crop=cfg.crop,
+        with open_source(args.path, bayer_override=cfg.bayer_override, crop=cfg.crop, region=cfg.region,
                          endian_override=cfg.endian_override, endian_convention=cfg.endian_convention,
                          recover_complete_frames=cfg.recover_complete_frames) as source:
             selected = preprocess_source(source, cfg, cache_path=args.cache)
@@ -450,6 +455,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error(f"{export_path} exists; use --overwrite to replace it")
         if args.checkpoint:
             args.checkpoint.parent.mkdir(parents=True, exist_ok=True)
+        from planetrecon.io.region import parse_region
+
         def _rad(deg):
             return None if deg is None else float(deg) * math.pi / 180.0
 
@@ -473,6 +480,7 @@ def main(argv: list[str] | None = None) -> int:
             max_vram_bytes=None if args.cuda_memory_mib is None else args.cuda_memory_mib * 1024**2,
             max_ram_bytes=None if args.cpu_memory_mib is None else args.cpu_memory_mib * 1024**2,
             crop=args.crop,
+            region=None if args.region is None else parse_region(args.region),
             bayer_override=args.bayer,
             bias_path=args.bias, dark_path=args.dark, flat_path=args.flat,
             gain_e_per_adu=args.gain, read_noise_e=args.read_noise, saturate_adu=args.saturate,
@@ -508,6 +516,7 @@ def main(argv: list[str] | None = None) -> int:
         with open_source(
             args.path,
             crop=args.crop,
+            region=cfg.region,
             bayer_override=args.bayer,
         ) as source:
             result = stack_source(source, cfg, on_event=(

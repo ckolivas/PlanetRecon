@@ -8,7 +8,7 @@ import threading
 import time
 
 import numpy as np
-from PySide6.QtCore import QPointF, Qt, QThread, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, QPointF, QRectF, Qt, QThread, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QHBoxLayout,
@@ -150,6 +150,23 @@ class SERExportWorker(QThread):
             self.outcome.emit(report, None)
         except Exception as exc:
             self.outcome.emit(None, exc)
+
+
+def _snap_region(x0, y0, x1, y1, width, height):
+    """A region (x, y, width, height) from a dragged box in detector pixels: even origin and size (the
+    colour filter pattern is kept), within the frame, at least the minimum size; None when the frame is
+    too small."""
+    from planetrecon.io.region import MIN_SIZE
+    width, height = int(width) // 2 * 2, int(height) // 2 * 2
+    if width < MIN_SIZE or height < MIN_SIZE:
+        return None
+    x = int(np.floor(x0 / 2)) * 2
+    y = int(np.floor(y0 / 2)) * 2
+    w = max(MIN_SIZE, int(np.ceil((x1 - x) / 2)) * 2)
+    h = max(MIN_SIZE, int(np.ceil((y1 - y) / 2)) * 2)
+    w, h = min(w, width), min(h, height)
+    x, y = min(max(x, 0), width - w), min(max(y, 0), height - h)
+    return x, y, w, h
 
 
 class MainWindow:
@@ -341,6 +358,11 @@ class MainWindow:
                                     'are found.')
         self.moons_check.toggled.connect(self._draw)
         toolbar.addWidget(self.moons_check)
+        self.whole_frame_btn = QPushButton('Whole frame')
+        self.whole_frame_btn.setToolTip('Stack the whole frame again. To stack part of it, drag a box on the '
+                                        'Input view: drag its inside to move it, its edges or corners to resize it.')
+        self.whole_frame_btn.clicked.connect(lambda: self._set_region(None))
+        toolbar.addWidget(self.whole_frame_btn)
         body.addLayout(toolbar)
         class ResultCanvas(QScrollArea):
             def resizeEvent(self, event):
@@ -352,6 +374,14 @@ class MainWindow:
         self.canvas.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.image_label = QLabel('Run a capture to build an image')
         self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.image_label.setMouseTracking(True)
+
+        class RegionMouse(QObject):
+            """Drag a stacking region on the Input view."""
+            def eventFilter(self, watched, event):
+                return owner._region_mouse(event)
+        self.region_mouse = RegionMouse(self.window)
+        self.image_label.installEventFilter(self.region_mouse)
         self.canvas.setWidget(self.image_label)
         body.addWidget(self.canvas, 1)
         levels = QHBoxLayout()
@@ -505,6 +535,11 @@ class MainWindow:
         self.ser_quality_check.toggled.connect(self._ser_export_buttons)
         self.ser_min_quality.textChanged.connect(self._ser_export_buttons)
         self._export_options()
+        # The region the displayed preprocessing belongs to; edits move it on commit.
+        self.applied_region = self._typed_region()
+        self.region_drag = None
+        self.region_grab = None
+        self.controls.fields['region'].editingFinished.connect(self._region_changed)
         self._buttons()
         if self.path is not None:
             self._capture_ready()
@@ -728,7 +763,8 @@ class MainWindow:
         self._clear_quality_preview()
         self.quality_plot.set_frame_count(0)
         self.controls.suggest_capture_planet(self.path)
-        cache = self.path.with_name(self.path.name + '.planetrecon-preprocess.npz')
+        from planetrecon.pipeline.preprocess_cache import cache_path_for
+        cache = cache_path_for(self.path, self.applied_region)
         self.preprocessing_info = (
             {'status': 'unverified', 'reason': 'Loading cached preprocessing.'}
             if cache.is_file() else
@@ -1358,7 +1394,8 @@ class MainWindow:
         else:
             scale = float(self.zoom.currentText().rstrip('%')) / 100
             pixmap = pixmap.scaled(max(1, int(q.width()*scale)), max(1, int(q.height()*scale)))
-        motion = ' '.join(filter(None, [self._paint_motion(pixmap, arr.shape), self._paint_moons(pixmap, arr)]))
+        motion = ' '.join(filter(None, [self._paint_motion(pixmap, arr.shape), self._paint_moons(pixmap, arr),
+                                        self._paint_region(pixmap, arr.shape)]))
         self.image_label.setPixmap(pixmap)
         self.image_label.resize(pixmap.size())
         valid = np.isfinite(arr)
@@ -1386,14 +1423,19 @@ class MainWindow:
             config = self.controls.configuration()
             stride = (self.input_stride if self.view.currentText() == 'Input' else
                       self.preview.spatial_stride if self.preview is not None else 1)
-            arrows, notes = predicted_motion(config, (shape[0] * stride, shape[1] * stride))
+            # Geometry is in the stacking region's pixels; the Input view shows the whole detector.
+            ox, oy, extent = 0, 0, (shape[0] * stride, shape[1] * stride)
+            if self.view.currentText() == 'Input' and self.applied_region is not None:
+                ox, oy, w, h = self.applied_region
+                extent = (h, w)
+            arrows, notes = predicted_motion(config, extent)
         except ValueError as exc:
             return f'Predicted motion unavailable: {exc}'
         sx, sy = pixmap.width() / shape[1], pixmap.height() / shape[0]
 
         def point(x, y):
             # Detector pixel centres onto the strided preview, then the pixmap.
-            return QPointF(((x - .5) / stride + .5) * sx, ((y - .5) / stride + .5) * sy)
+            return QPointF(((x + ox - .5) / stride + .5) * sx, ((y + oy - .5) / stride + .5) * sy)
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         head = max(8., .03 * min(pixmap.width(), pixmap.height()))
@@ -1404,6 +1446,199 @@ class MainWindow:
         described = ', '.join(f'{a.label} ({"amber" if a.kind == "surface" else "cyan"})' for a in arrows)
         return ' '.join(filter(None, [f'Predicted motion: {described}; check against the capture.'
                                       if arrows else '', *notes]))
+
+    # Stacking region -------------------------------------------------------------------------------
+
+    def _typed_region(self):
+        """The region in the control, or None (whole frame, or text that is not a region)."""
+        from planetrecon.io.region import parse_region
+        text = self.controls.fields['region'].text().strip()
+        try:
+            return parse_region(text) if text else None
+        except ValueError:
+            return None
+
+    def _detector_size(self):
+        """(width, height) of the whole detector the Input view shows, or None before a capture loads."""
+        meta = self.input_metadata or {}
+        whole = meta.get('extras', {}).get('stack_region', {}).get('value')
+        if whole:
+            return int(whole['detector_width']), int(whole['detector_height'])
+        if 'width' in meta and 'height' in meta:
+            return int(meta['width']), int(meta['height'])
+        return None
+
+    def _set_region(self, region):
+        from planetrecon.io.region import region_text
+        self.controls.fields['region'].setText(region_text(region))
+        self._region_changed()
+
+    def _region_changed(self):
+        """Apply the region in the control: entered positions follow its origin, and the capture's
+        preprocessing for that region (its own cache) is loaded."""
+        from planetrecon.io.region import parse_region, region_text
+        field = self.controls.fields['region']
+        text = field.text().strip()
+        try:
+            region = parse_region(text) if text else None
+            size = self._detector_size()
+            if region is not None and size is not None and (region[0] + region[2] > size[0]
+                                                            or region[1] + region[3] > size[1]):
+                raise ValueError(f'The stacking region extends beyond the {size[0]}×{size[1]} frame')
+        except ValueError as exc:
+            self.error.setText(str(exc))
+            return
+        field.setText(region_text(region))
+        old, self.applied_region = self.applied_region, region
+        if region == old:
+            self._draw()
+            return
+        self.error.clear()
+        # Automatic geometry belongs to the old region's preprocessing; entered positions move
+        # with the origin (region pixels are detector pixels less the origin).
+        self.controls.clear_geometry_estimate()
+        (ox, oy), (nx, ny) = (old[:2] if old else (0, 0)), (region[:2] if region else (0, 0))
+        self.controls.shift_positions(ox - nx, oy - ny)
+        self._save_settings()
+        if self.path is not None and self.job is None and self.run_stage is None and not self.batch_active:
+            self._capture_ready()
+        self._draw()
+
+    def _region_busy(self):
+        return self.job is not None or self.run_stage is not None or self.batch_active or self.closing
+
+    def _region_screen(self):
+        """(scale x, scale y) from detector pixels to the displayed Input pixmap, or None."""
+        pixmap = self.image_label.pixmap()
+        if (self.view.currentText() != 'Input' or self.input_image is None or pixmap is None
+                or pixmap.isNull() or self._detector_size() is None):
+            return None
+        shape = np.shape(self.input_image)
+        stride = max(1, self.input_stride)
+        return pixmap.width() / (shape[1] * stride), pixmap.height() / (shape[0] * stride)
+
+    def _paint_region(self, pixmap, shape):
+        if self.view.currentText() != 'Input' or self.input_image is None:
+            return ''
+        region = self.region_drag or self.applied_region
+        if region is None:
+            return 'Drag a box on the Input view to stack part of the frame.'
+        stride = max(1, self.input_stride)
+        sx, sy = pixmap.width() / (shape[1] * stride), pixmap.height() / (shape[0] * stride)
+        x, y, w, h = region
+        box = QRectF(x * sx, y * sy, w * sx, h * sy)
+        painter = QPainter(pixmap)
+        shade = QColor(0, 0, 0, 120)
+        full = QRectF(0, 0, pixmap.width(), pixmap.height())
+        for part in (QRectF(0, 0, full.width(), box.top()), QRectF(0, box.bottom(), full.width(), full.height() - box.bottom()),
+                     QRectF(0, box.top(), box.left(), box.height()),
+                     QRectF(box.right(), box.top(), full.width() - box.right(), box.height())):
+            if part.width() > 0 and part.height() > 0:
+                painter.fillRect(part, shade)
+        pen = QPen(QColor(255, 220, 0), 1.5, Qt.PenStyle.DashLine)
+        painter.setPen(pen)
+        painter.drawRect(box)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(255, 220, 0))
+        for cx in (box.left(), box.right()):
+            for cy in (box.top(), box.bottom()):
+                painter.drawRect(QRectF(cx - 3, cy - 3, 6, 6))
+        painter.end()
+        return f'Stacking region {w}×{h} at ({x}, {y}).'
+
+    REGION_GRAB_PX = 7  # Screen pixels within which an edge or corner is grabbed.
+
+    def _region_hit(self, pos, scale):
+        """What a press at ``pos`` grabs: ('move', None), ('edges', set of l/r/t/b) or ('new', None)."""
+        region = self.applied_region
+        if region is None:
+            return 'new', None
+        sx, sy = scale
+        x, y, w, h = region
+        left, right, top, bottom = x * sx, (x + w) * sx, y * sy, (y + h) * sy
+        grab = self.REGION_GRAB_PX
+        inside_x = left - grab <= pos.x() <= right + grab
+        inside_y = top - grab <= pos.y() <= bottom + grab
+        edges = set()
+        if inside_y and abs(pos.x() - left) <= grab:
+            edges.add('l')
+        elif inside_y and abs(pos.x() - right) <= grab:
+            edges.add('r')
+        if inside_x and abs(pos.y() - top) <= grab:
+            edges.add('t')
+        elif inside_x and abs(pos.y() - bottom) <= grab:
+            edges.add('b')
+        if edges:
+            return 'edges', edges
+        if left < pos.x() < right and top < pos.y() < bottom:
+            return 'move', None
+        return 'new', None
+
+    def _region_mouse(self, event):
+        """Press, drag and release on the Input view draw, move or resize the stacking region."""
+        kind = event.type()
+        if kind not in (QEvent.Type.MouseButtonPress, QEvent.Type.MouseMove, QEvent.Type.MouseButtonRelease):
+            return False
+        scale = self._region_screen()
+        if scale is None:
+            return False
+        pos = event.position()
+        width, height = self._detector_size()
+        sx, sy = scale
+        point = (min(max(pos.x() / sx, 0.), width), min(max(pos.y() / sy, 0.), height))
+        if kind == QEvent.Type.MouseButtonPress:
+            if event.button() != Qt.MouseButton.LeftButton or self._region_busy():
+                return False
+            mode, edges = self._region_hit(pos, scale)
+            self.region_grab = (mode, edges, point, self.applied_region)
+            return True
+        grab = getattr(self, 'region_grab', None)
+        if kind == QEvent.Type.MouseMove and grab is None:
+            mode, edges = self._region_hit(pos, scale)
+            cursor = (Qt.CursorShape.SizeAllCursor if mode == 'move' else
+                      Qt.CursorShape.CrossCursor if mode == 'new' else
+                      Qt.CursorShape.SizeFDiagCursor if edges in ({'l', 't'}, {'r', 'b'}) else
+                      Qt.CursorShape.SizeBDiagCursor if len(edges) == 2 else
+                      Qt.CursorShape.SizeHorCursor if edges & {'l', 'r'} else Qt.CursorShape.SizeVerCursor)
+            self.image_label.setCursor(cursor)
+            return False
+        if grab is None:
+            return False
+        mode, edges, start, original = grab
+        if mode == 'new':
+            x0, x1 = sorted((start[0], point[0]))
+            y0, y1 = sorted((start[1], point[1]))
+        elif mode == 'move':
+            x, y, w, h = original
+            dx = min(max(point[0] - start[0], -x), width - x - w)
+            dy = min(max(point[1] - start[1], -y), height - y - h)
+            x0, y0, x1, y1 = x + dx, y + dy, x + w + dx, y + h + dy
+        else:
+            x, y, w, h = original
+            x0, y0, x1, y1 = x, y, x + w, y + h
+            if 'l' in edges:
+                x0 = point[0]
+            if 'r' in edges:
+                x1 = point[0]
+            if 't' in edges:
+                y0 = point[1]
+            if 'b' in edges:
+                y1 = point[1]
+            x0, x1 = sorted((x0, x1))
+            y0, y1 = sorted((y0, y1))
+        region = _snap_region(x0, y0, x1, y1, width, height)
+        if kind == QEvent.Type.MouseMove:
+            self.region_drag = region
+            self._draw()
+            return True
+        self.region_grab = None
+        self.region_drag = None
+        if mode == 'new' and (region is None or max(x1 - x0, y1 - y0) < 4 / min(sx, sy)):
+            self._draw()  # A click, not a drag: keep the region.
+            return True
+        if region is not None:
+            self._set_region(region)
+        return True
 
     def _paint_moons(self, pixmap, arr):
         """Point to the moons the displayed stack found and stacked separately; returns a note."""

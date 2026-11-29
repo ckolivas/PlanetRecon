@@ -3,7 +3,11 @@
 Use the **Preprocess** button or the separate `preprocess` command whenever
 fresh measurements are needed. It measures quality, shape and geometry without
 reconstructing or replacing the displayed result. The measurements are cached
-beside the capture as `<capture filename>.planetrecon-preprocess.npz`.
+beside the capture as `<capture filename>.planetrecon-preprocess.npz`. With a
+stacking region (x, y, width, height) the frames measured are that window of the
+detector, and the cache is `<capture filename>.region-X-Y-WxH.planetrecon-preprocess.npz`:
+quality, shape and geometry describe the region (positions in its pixels), and each
+region's cache stands beside the whole frame's.
 
 Frame measurements use the configured CPU thread count, limited by the frames
 per batch and the number of input frames. There is no separate four-worker or

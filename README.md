@@ -466,6 +466,17 @@ following its own noise. Moons in the glow of the planet or rings keep the plane
 alignment. With a motion model (Field, Surface, Combined, Saturn) each frame is placed as
 the model places the sky, field turn and camera drift included; see `docs/moons.md`.
 
+**Stacking region** stacks only part of the detector. Drag a box on the **Input** view
+(the whole first frame); drag inside it to move it and its edges or corners to resize it.
+It snaps to even pixels, so a colour filter pattern is unchanged. **Whole frame** clears
+it; the region can also be typed in the Capture tab as x, y, width, height
+(`--region X,Y,W,H` for `preprocess` and `stack`). Preprocessing, geometry, moons and the
+stack then use the region alone and the result is its size. Each region has its own
+preprocessing cache (`<capture>.region-X-Y-WxH.planetrecon-preprocess.npz`), so the
+whole-frame cache stays valid. Positions such as the centre are in the region's pixels;
+entered positions move with the region's origin when it changes. Calibration tables stay
+whole-detector and are cut to the region. A capture set applies the region to every capture.
+
 A finished stack reports its **stack quality** under the result (and in the
 command-line output, beneath each capture in the batch queue, and the result
 provenance as `stack_quality`):

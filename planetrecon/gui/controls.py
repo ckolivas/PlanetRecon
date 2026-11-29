@@ -49,6 +49,11 @@ class ConfigControls(QTabWidget):
             self.fields['max_vram_bytes'].setText(str(config.max_vram_bytes / 1024**2))
         capture.addRow(QLabel('CPU cap includes mapped libraries; excludes this UI.\nCUDA cap excludes driver/library memory.\nSurface, combined and Saturn motion support CUDA float64.'))
         self._choice(capture, 'crop', 'HDF5 crop', ['feature', 'bland'])
+        from planetrecon.io.region import region_text
+        region = QLineEdit(region_text(config.region))
+        region.setPlaceholderText('Whole frame')
+        self.fields['region'] = region
+        capture.addRow('Stacking region (x, y, width, height)', region)
         self._choice(capture, 'bayer_override', 'Raw colour override', [None, 'mono', 'RGGB', 'GRBG', 'GBRG', 'BGGR'])
         self._choice(capture, 'endian_override', 'Byte order override', [None, 'little', 'big'])
         self._choice(capture, 'endian_convention', 'SER byte-order convention', ['ecosystem', 'spec'])
@@ -432,6 +437,9 @@ class ConfigControls(QTabWidget):
                 value = edit.isChecked()
             elif key.endswith('_path'):
                 value = edit.text().strip() or None
+            elif key == 'region':
+                from planetrecon.io.region import parse_region
+                value = parse_region(edit.text()) if edit.text().strip() else None
             else:
                 try:
                     value = float(edit.text()) if edit.text().strip() else None
@@ -529,6 +537,19 @@ class ConfigControls(QTabWidget):
             ('Pole direction flipped by 180°. ' if flipped else 'Pole flip undone. ')
             + 'This manual orientation applies to the next run '
             'until Preprocess or Use calculated values restores the calculated geometry.')
+
+    POSITION_KEYS = ('field_center_x', 'field_center_y', 'moon_x', 'moon_y')
+
+    def shift_positions(self, dx, dy):
+        """Move entered detector positions by (dx, dy) pixels, as a new stacking region's origin does."""
+        for key in self.POSITION_KEYS:
+            text = self.fields[key].text().strip()
+            try:
+                value = float(text)
+            except ValueError:
+                continue
+            value += dx if key.endswith('_x') else dy
+            self.fields[key].setText(repr(value))
 
     def clear_geometry_estimate(self):
         from planetrecon.reconstruction import ReconstructionConfig

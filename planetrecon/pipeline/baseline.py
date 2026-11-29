@@ -152,7 +152,8 @@ def _stack_source(
             "bias_path", "dark_path", "flat_path", "gain_e_per_adu", "read_noise_e", "saturate_adu")):
         if calibration is not None:
             raise ValueError("use either calibration settings or an explicit Calibration, not both")
-        calibration = load_calibration(config, source.frame_shape())
+        from planetrecon.pipeline.preprocess_cache import _calibration_shape
+        calibration = load_calibration(config, *_calibration_shape(source))
     if source.color_mode() not in ('mono', 'RGB', 'BGR', 'RGGB', 'GRBG', 'GBRG', 'BGGR'):
         raise ValueError(f'unsupported reconstruction color mode {source.color_mode()!r}')
     if source.metadata().units == 'e-' and calibration and calibration.gain_e_per_adu is not None:

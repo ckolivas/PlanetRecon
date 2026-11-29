@@ -76,9 +76,22 @@ class CacheValidation:
         self.digest = selection.digest
 
 
+def cache_path_for(path, region=None):
+    """The preprocessing cache beside a capture (or capture set) for a stacking region (None: whole frame)."""
+    from planetrecon.io.region import region_suffix
+    path = Path(path)
+    return path.with_name(path.name + region_suffix(region) + '.planetrecon-preprocess.npz')
+
+
 def default_cache_path(source):
     path = Path(source.metadata().path)
-    return path.with_name(path.name + '.planetrecon-preprocess.npz') if path.is_file() else None
+    return cache_path_for(path, getattr(source, 'region', None)) if path.is_file() else None
+
+
+def _calibration_shape(source):
+    """(detector shape the calibration tables match, window of it the source reads or None)."""
+    window = getattr(source, 'window', None)
+    return (tuple(source.full_shape()), window) if window is not None else (tuple(source.frame_shape()), None)
 
 
 def calibration_for(source, config, calibration=None):
@@ -87,7 +100,7 @@ def calibration_for(source, config, calibration=None):
     if configured:
         if calibration is not None:
             raise ValueError('use either calibration settings or an explicit Calibration, not both')
-        return load_calibration(config, source.frame_shape())
+        return load_calibration(config, *_calibration_shape(source))
     return calibration
 
 

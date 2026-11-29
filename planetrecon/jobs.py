@@ -152,9 +152,19 @@ def _worker_run(
             bayer_override=config.bayer_override,
             recover_complete_frames=config.recover_complete_frames,
             crop=config.crop,
+            region=config.region,
         )
+
+        def whole_frame_preview(index=0):
+            """The input preview shows the whole detector, where a stacking region is chosen."""
+            if config.region is None:
+                return input_frame_preview(source, index)
+            with open_source(source_path, endian_convention=config.endian_convention,
+                             endian_override=config.endian_override, bayer_override=config.bayer_override,
+                             recover_complete_frames=config.recover_complete_frames, crop=config.crop) as whole:
+                return input_frame_preview(whole, index)
         if preview_frame is not None:
-            emit('completed', input_frame_preview(source, preview_frame))
+            emit('completed', whole_frame_preview(preview_frame))
             return
         if auto_output_epoch and (inspect_only or preprocess_only):
             from dataclasses import replace
@@ -166,7 +176,7 @@ def _worker_run(
         if (snapshot_request is not None or inspect_only or preprocess_only) and not cancel_event.is_set():
             from planetrecon.geometry.pose import capture_timing
 
-            payload = {**input_frame_preview(source), 'source_metadata': source.metadata().as_dict(),
+            payload = {**whole_frame_preview(), 'source_metadata': source.metadata().as_dict(),
                        'capture_timing': capture_timing(source, cadence_s=config.cadence_s)}
             if inspect_only:
                 from planetrecon.pipeline.preprocess_cache import (load_cache, calibration_for, quality_plot_data,

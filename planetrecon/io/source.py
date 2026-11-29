@@ -193,23 +193,30 @@ class ArraySource(FrameSource):
         return None if self._timestamps is None else self._timestamps.copy()
 
 
-def open_source(path: str | Path, **kwargs) -> FrameSource:
+def open_source(path: str | Path, *, region=None, **kwargs) -> FrameSource:
+    """The capture at ``path``; ``region`` (x, y, width, height) reads only that detector window
+    (each member's, for a capture set)."""
     path = Path(path)
     suffix = path.suffix.lower()
     if suffix == ".planetrecon-set":
         from planetrecon.io.capture_set import CaptureSet
 
-        return CaptureSet(path, **kwargs)
+        return CaptureSet(path, region=region, **kwargs)
     if suffix == ".avi":
         from planetrecon.io.avi import AVISource
 
-        return AVISource(path, **kwargs)
-    if suffix == ".ser":
+        source = AVISource(path, **kwargs)
+    elif suffix == ".ser":
         from planetrecon.io.ser import SERSource
 
-        return SERSource(path, **kwargs)
-    if suffix in {".h5", ".hdf5"}:
+        source = SERSource(path, **kwargs)
+    elif suffix in {".h5", ".hdf5"}:
         from planetrecon.io.hdf5_source import HDF5ObservedSource
 
-        return HDF5ObservedSource(path, **kwargs)
-    raise ValueError(f"unsupported capture type: {path.suffix}")
+        source = HDF5ObservedSource(path, **kwargs)
+    else:
+        raise ValueError(f"unsupported capture type: {path.suffix}")
+    if region is None:
+        return source
+    from planetrecon.io.region import RegionSource
+    return RegionSource(source, region)

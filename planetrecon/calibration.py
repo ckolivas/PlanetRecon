@@ -23,8 +23,12 @@ class Calibration:
         return "calibrated"
 
 
-def load_calibration(config, shape: tuple[int, ...]) -> Calibration | None:
-    """Load detector-lattice NPY tables, without broadcasting or pickle objects."""
+def load_calibration(config, shape: tuple[int, ...], window=None) -> Calibration | None:
+    """Load detector-lattice NPY tables, without broadcasting or pickle objects.
+
+    Tables match the whole detector ``shape``; ``window`` (row and column slices) keeps
+    the part a stacking region reads.
+    """
     values = {name: getattr(config, name) for name in ("gain_e_per_adu", "read_noise_e", "saturate_adu")}
     for name in ("bias", "dark", "flat"):
         path = getattr(config, name + "_path")
@@ -39,7 +43,7 @@ def load_calibration(config, shape: tuple[int, ...]) -> Calibration | None:
             raise ValueError(f"{name} must be finite and match the raw detector frame shape {shape}")
         if name == "flat" and np.any(array <= 0):
             raise ValueError("flat values must be positive")
-        values[name] = np.asarray(array, dtype=np.float64)
+        values[name] = np.asarray(array if window is None else array[window], dtype=np.float64)
     return Calibration(**values) if any(v is not None for v in values.values()) else None
 
 

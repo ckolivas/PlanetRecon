@@ -94,6 +94,7 @@ def default_set_path(members, **options) -> Path:
     from planetrecon.io.source import open_source
     members = [Path(m) for m in members]
     spans = []
+    options = {k: v for k, v in options.items() if k != 'region'}
     for member in members:
         with open_source(member, **options) as source:
             ticks = source.timestamps()
@@ -137,6 +138,8 @@ class CaptureSet(FrameSource):
     def __init__(self, path, **options):
         from planetrecon.io.source import open_source
         self.path = Path(path)
+        # A stacking region applies to every member capture.
+        self.region = options.get('region')
         members = read_capture_set(self.path)
         if len(members) < 2:
             raise ValueError('a capture set needs at least two captures')
@@ -181,6 +184,10 @@ class CaptureSet(FrameSource):
         counts = np.array([s.n_frames() for s in self.members], dtype=np.int64)
         self.starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
         self._n = int(counts.sum())
+        if self.region is not None:
+            self.region = self.members[0].region
+            self.window = self.members[0].window
+            self.full_shape = self.members[0].full_shape
 
     # Member bookkeeping ------------------------------------------------------------------------
 
@@ -217,6 +224,8 @@ class CaptureSet(FrameSource):
                             'enter one to correct their mid-exposure times')
         extras['capture_timing'] = FieldValue(capture_timing(self), 'measured',
                                               'First-to-last frame-start span of the whole set, gaps included.')
+        if 'stack_region' in first.extras:
+            extras['stack_region'] = first.extras['stack_region']
         extras['capture_set'] = FieldValue([
             {'path': str(m.metadata().path), 'first_frame': int(s), 'n_frames': int(m.n_frames())}
             for s, m in zip(self.starts, self.members)], 'user', 'Member captures in time order.')

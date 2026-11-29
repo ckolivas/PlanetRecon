@@ -46,6 +46,8 @@ class ReconstructionConfig:
     reference_index: int = 0
     motion_reference: str = "midpoint"
     crop: str = "feature"
+    # Detector window stacked (x, y, width, height in pixels); None stacks the whole frame.
+    region: tuple[int, int, int, int] | None = None
     baseline_operator_version: str = C.BASELINE_OPERATOR_VERSION
     geometry_operator_version: str = C.GEOMETRY_OPERATOR_VERSION
     geometry_mode: GeometryMode = "none"
@@ -219,6 +221,9 @@ class ReconstructionConfig:
             raise ValueError("unknown endian convention")
         if self.crop not in ("feature", "bland"):
             raise ValueError("unknown crop")
+        if self.region is not None:
+            from planetrecon.io.region import parse_region
+            object.__setattr__(self, 'region', parse_region(self.region))
         if self.geometry_mode not in ("none", "field", "surface", "combined", "saturn"):
             raise ValueError("unknown geometry_mode")
         from planetrecon.geometry.rotation import PRESETS, preset_label
