@@ -290,7 +290,13 @@ def cache_report(selection, path=None, config=None, source=None):
     method = estimate.get('method', '')
     if method.startswith('projected spherical texture motion'):
         from planetrecon.geometry.discovery import MOTION_METHOD
-        if method != MOTION_METHOD:
+        recorded = selection.summary['geometry_estimate']
+        saturn = recorded.get('saturn_geometry', {})
+        # Saturn's ring fit uses no surface motion and has its own version below. Without
+        # field_rate_fit, its field rate may be noise, which also moved its pole.
+        ring_fit = saturn.get('status') == 'estimated' and (
+            'field_rate_fit' in saturn or 'field_rate_rad_s' not in recorded['suggestions'])
+        if method != MOTION_METHOD and not ring_fit:
             estimate = {'suggestions': {}, 'applicable': False,
                         'notes': ['Surface motion estimator changed; run Preprocess to refresh geometry. Quality/shape exclusions remain valid.']}
     if 'saturn_geometry' in estimate:

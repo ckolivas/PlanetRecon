@@ -306,3 +306,27 @@ def test_estimates_from_the_translation_fit_are_refreshed():
                                               'suggestions': {'pole_pa_rad': .9}}
     estimate = cache_report(selection, config=config)['geometry_estimate']
     assert estimate['applicable'] is False and 'estimator changed' in estimate['notes'][0]
+
+
+@pytest.mark.parametrize('status, version_step, rate, tested, kept', [
+    ('estimated', 0, 0., True, True), ('estimated', 0, None, False, True),
+    ('estimated', 0, 2e-5, False, False), ('unresolved', 0, None, False, False),
+    ('estimated', -1, 0., True, False)])
+def test_saturn_ring_fit_outlives_the_surface_motion_estimator(status, version_step, rate, tested, kept):
+    from planetrecon.geometry.saturn_fit import SATURN_FIT_VERSION
+    from planetrecon.pipeline.preprocess_cache import GEOMETRY_KEYS, cache_report
+    from planetrecon.pipeline.preprocess import screen_source
+    config = ReconstructionConfig(geometry_mode='saturn', rotation_planet='saturn')
+    selection = screen_source(oblate_capture(), config)
+    selection.summary['geometry_analysis_config'] = {key: getattr(config, key) for key in GEOMETRY_KEYS}
+    suggestions = {'equatorial_radius_px': 92., 'ring_outer_radius_px': 206., 'pole_pa_rad': -.06}
+    if rate is not None:
+        suggestions['field_rate_rad_s'] = rate
+    saturn = {'status': status, 'estimator_version': SATURN_FIT_VERSION + version_step}
+    if tested:
+        saturn['field_rate_fit'] = {}
+    selection.summary['geometry_estimate'] = {'method': 'projected spherical texture motion v2',
+                                              'saturn_geometry': saturn, 'suggestions': suggestions}
+    estimate = cache_report(selection, config=config)['geometry_estimate']
+    assert estimate.get('applicable', True) is kept
+    assert estimate['suggestions'] == (suggestions if kept else {})

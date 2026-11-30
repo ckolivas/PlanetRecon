@@ -539,7 +539,9 @@ the preset or explicit rate. Otherwise the configured pole keeps its branch and
 the surface-rate suggestion carries the sign. Changing only the spin sense later
 (reversing the preset or the rate's sign) flips the cached pole by 180° and the
 rate's sign without preprocessing again. Caches from an older estimator version
-ask for Preprocess to run again.
+ask for Preprocess to run again. Saturn estimates from the ring and globe limb
+fit do not use surface motion, so they stay valid when only that estimator
+changes, except those whose field rate was never tested for significance.
 
 A stable mildly oval silhouette supplies an initial pole-axis hypothesis when
 surface motion is unresolved; this assumes its major axis is equatorial and
