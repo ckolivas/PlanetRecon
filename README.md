@@ -606,3 +606,32 @@ python3 packaging/smoke_export.py dist/planetrecon/planetrecon
 
 The smoke checks all six mono/RGB encodings; it does not qualify clean-system,
 Windows or macOS releases.
+
+### WinJUPOS measurements
+
+**WinJUPOS .ims with stack** also saves WinJUPOS image measurements beside each
+stacked image, as `<image name>.ims` (version 14). An existing `.ims` is never
+replaced; a number is added instead. The centre and equatorial radius are measured
+on the stack itself, as is Saturn's ring axis; the Geometry pole angle chooses
+Saturn's north end. Other planets use that pole angle directly. The save message
+says so if it is 0 and was not measured, or differs from preprocessing's axis. The time is the
+output epoch with a motion model, otherwise the capture midpoint, from the capture's
+UTC timestamps or else the time in its name. If the disc cannot be measured, the
+image is still saved and the reason is shown.
+
+**Save .ims from preprocessing…** needs no stack: it saves the cached geometry at
+the capture midpoint. Its centre is in whole-frame capture pixels and its image path
+is the capture, so do not use it for a stacked image, which is centred differently.
+
+Seeing moves a limb-darkened edge inwards, so the radius can be slightly small (about
+1.1 px on a synthetic 70 px disc blurred by 2.5 px). It has not been checked against
+an independent measurement of a real planet, so check the outline in WinJUPOS.
+
+Both need a planet preset. Names like `date-time-observer-info` supply the observer
+and image info. The optional site is longitude, latitude (east and north positive);
+blank writes 0, 0. Linux paths are written as Wine's `Z:` drive. The colour channel
+is always Color, and the central meridians are left to WinJUPOS. The format is
+unpublished: the encoder reproduces 312 WinJUPOS-written derotation files (Saturn,
+Jupiter, Mars and Venus) byte for byte, except for a blank text field. Mercury's
+number comes from another WinJUPOS file; the Uranus and Neptune numbers are inferred
+and unchecked.

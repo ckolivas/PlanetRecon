@@ -118,20 +118,32 @@ def create_app(argv=None):
 class ExportWorker(QThread):
     outcome = Signal(object, object)
 
-    def __init__(self, result, path, config, overwrite):
+    def __init__(self, result, path, config, overwrite, ims=None):
         super().__init__()
         self.result, self.path, self.config, self.overwrite = result, path, config, overwrite
+        self.ims = ims  # (capture, site text) to save WinJUPOS measurements too.
+        self.ims_status = self.ims_error = ''
         self.cancel_event = threading.Event()
 
     def run(self):
         try:
             report = export_result(self.result, self.path, self.config, overwrite=self.overwrite,
                                    should_cancel=self.cancel_event.is_set)
+            if self.ims is not None:
+                self._save_ims(report.path)
             self.outcome.emit(report, None)
         except Exception as exc:
             self.outcome.emit(None, exc)
         finally:
             self.result = None
+
+    def _save_ims(self, image):
+        from planetrecon.winjupos import save_stack_ims
+        try:
+            path, note = save_stack_ims(self.result, image, *self.ims)
+            self.ims_status = f'WinJUPOS measurements: {path}' + (f' ({note})' if note else '')
+        except Exception as exc:  # The image is already saved: report this separately.
+            self.ims_status = self.ims_error = f'WinJUPOS measurements not saved: {exc}'
 
 
 def stack_quality_text(result):
@@ -454,6 +466,15 @@ class MainWindow:
                        self.cancel_save_btn):
             save_row.addWidget(widget)
         body.addLayout(save_row)
+        ims_row = QHBoxLayout()
+        self.save_ims = QCheckBox('WinJUPOS .ims with stack')
+        self.ims_site = QLineEdit()
+        self.ims_site.setPlaceholderText('Site: longitude, latitude (optional)')
+        self.cached_ims_btn = QPushButton('Save .ims from preprocessing…')
+        self.cached_ims_btn.clicked.connect(self._save_cached_ims)
+        for widget in (self.save_ims, self.ims_site, self.cached_ims_btn):
+            ims_row.addWidget(widget)
+        body.addLayout(ims_row)
         self.save_status = QLabel('Stack asks where to save the image, then saves it when complete. TIFF32 uses reversible levels and a colour profile matching the preview; tiff32_raw keeps original units. Blank black/white boxes use the display levels fitted to the completed stack.')
         self.save_status.setWordWrap(True)
         body.addWidget(self.save_status)
@@ -495,6 +516,9 @@ class MainWindow:
             self.save_white: 'Intensity mapped to 1 in TIFF32 or 65535 in integer PNG/TIFF. Leave blank to use display white. Ignored for TIFF32_raw.',
             self.save_gamma: 'Optional display gamma for integer export. Leave blank for linear output. Ignored for float TIFF.',
             self.save_coverage: 'Also write a debug companion TIFF (image.<id>.coverage.tif) holding validity, accumulation coverage and layer coverage planes.',
+            self.save_ims: 'Stack and Batch also save WinJUPOS image measurements (image name.ims) beside each image: centre, radius and time, and Saturn’s rotation, measured on the stack itself. Other planets use the Geometry pole angle; for Saturn it chooses which end is north. An existing .ims is never replaced. Needs a planet preset and a measurable limb.',
+            self.ims_site: 'Observing site written to .ims files: longitude, latitude in degrees, east and north positive. Blank writes 0, 0.',
+            self.cached_ims_btn: 'Save WinJUPOS image measurements from this capture’s cached preprocessing, without stacking. They describe the capture’s own frames at its midpoint (whole-frame pixels), not a stacked image, which is centred differently.',
             self.cancel_save_btn: 'Request cancellation of the active export. Cancellation can wait for the current encoding operation to finish.',
         }
         for widget, tip in tips.items():
@@ -537,6 +561,10 @@ class MainWindow:
                         getattr(self, key).setText(value)
                 if isinstance(saved.get('save_coverage'), bool):
                     self.save_coverage.setChecked(saved['save_coverage'])
+                if isinstance(saved.get('save_ims'), bool):
+                    self.save_ims.setChecked(saved['save_ims'])
+                if isinstance(saved.get('ims_site'), str):
+                    self.ims_site.setText(saved['ims_site'])
             except (KeyError, TypeError, ValueError) as exc:
                 settings_error = f'Could not fully restore settings: {exc}'
         if self.path is not None:
@@ -549,7 +577,7 @@ class MainWindow:
         self.settings_timer.timeout.connect(self._save_settings)
         for edit in (*self.controls.fields.values(), self.encoding, self.zoom, self.channel,
                      self.save_black, self.save_white, self.save_gamma, self.save_coverage,
-                     self.ser_quality_check, self.ser_min_quality, self.validate_cache,
+                     self.save_ims, self.ims_site, self.ser_quality_check, self.ser_min_quality, self.validate_cache,
                      self.quality_plot.absolute_control, self.quality_plot.log_control):
             widget_change_signal(edit).connect(lambda *_: self.settings_timer.start())
         self.ser_quality_check.toggled.connect(self._ser_export_buttons)
@@ -585,7 +613,8 @@ class MainWindow:
                 encoding=self.encoding.currentText(), zoom=self.zoom.currentText(),
                 channel=self.channel.currentText(), save_black=self.save_black.text(),
                 save_white=self.save_white.text(), save_gamma=self.save_gamma.text(),
-                save_coverage=self.save_coverage.isChecked()))
+                save_coverage=self.save_coverage.isChecked(),
+                save_ims=self.save_ims.isChecked(), ims_site=self.ims_site.text()))
         except (OSError, ValueError) as exc:
             self.error.setText(f'Could not save settings: {exc}')
 
@@ -613,7 +642,8 @@ class MainWindow:
         self._region_buttons()
         # The chosen destination and its extension belong to these settings.
         export_fixed = self.batch_active or self.batch_saving or self.stack_output is not None
-        for edit in (self.encoding, self.save_black, self.save_white, self.save_gamma, self.save_coverage):
+        for edit in (self.encoding, self.save_black, self.save_white, self.save_gamma, self.save_coverage,
+                     self.save_ims, self.ims_site):
             edit.setEnabled(not export_fixed)
         if not export_fixed:
             self._export_options()
@@ -637,6 +667,7 @@ class MainWindow:
             self._stacking_controls()  # Batch stacks each capture exactly as Stack does.
             self.controls.configuration()  # Validate typed settings before accepting the queue.
             self._export_config()
+            self._check_ims_site()
             items = make_queue(paths, directory, self.encoding.currentText())
         except (ValueError, TypeError, OSError) as exc:
             self.error.setText(str(exc))
@@ -1157,6 +1188,8 @@ class MainWindow:
                 self.ser_export_count.setText(str(exc))
         else:
             self.ser_export_count.setText('')
+        self.cached_ims_btn.setEnabled(idle and self.path is not None
+                                       and self.preprocessing_info.get('status') == 'ready')
         self.ser_quality_check.setEnabled(idle)
         self.ser_min_quality.setEnabled(idle and self.ser_quality_check.isChecked())
         self.export_ser_btn.setEnabled(bool(ready and idle and count))
@@ -1851,9 +1884,40 @@ class MainWindow:
         return self._mapped_export(self.black.value() if black is None else black,
                                    self.white.value() if white is None else white)
 
+    def _check_ims_site(self):
+        if self.save_ims.isChecked():
+            from planetrecon.winjupos import parse_site
+            parse_site(self.ims_site.text())
+
+    def _save_cached_ims(self):
+        if not self.cached_ims_btn.isEnabled():
+            return
+        from planetrecon.winjupos import cached_ims, write_ims
+
+        def check(path):
+            if path.suffix.lower() != '.ims':
+                raise ValueError('use the suffix .ims')
+        try:
+            data, note = cached_ims(self.path, self.preprocessing_info.get('geometry_estimate', {}),
+                                    self.controls.configuration(), self.ims_site.text())
+            chosen = confirm_save_path(
+                self.window, 'Save WinJUPOS measurements',
+                Path(self._dialog_directory()) / (self.path.stem + '.ims'),
+                'WinJUPOS measurements (*.ims)', '.ims', 'Replace measurements?',
+                remember_directory=self._remember_directory, check=check)
+            if chosen is None:
+                return
+            path, overwrite = chosen
+            write_ims(path, data, overwrite=overwrite)
+        except (ValueError, TypeError, OSError) as exc:
+            self.save_status.setText(f'WinJUPOS measurements not saved: {exc}')
+        else:
+            self.save_status.setText(f'Saved WinJUPOS measurements: {path}' + (f' ({note})' if note else ''))
+
     def _check_export_settings(self):
         """Raise ValueError for typed settings no stack could be saved with. A blank level
         takes the completed stack's, not known yet, so it cannot conflict here."""
+        self._check_ims_site()
         if self.encoding.currentText() != 'tiff32_raw':
             black, white = self._export_levels()
             if black is None:
@@ -1900,7 +1964,8 @@ class MainWindow:
     def save_result(self, path, config=ExportConfig(), *, overwrite=False):
         if self.last_result is None or self.export_worker is not None or self.closing:
             return False
-        self.export_worker = ExportWorker(self.last_result, Path(path), config, overwrite)
+        ims = (self.path, self.ims_site.text()) if self.save_ims.isChecked() and self.path else None
+        self.export_worker = ExportWorker(self.last_result, Path(path), config, overwrite, ims)
         self.export_worker.outcome.connect(self._save_outcome)
         self.export_worker.finished.connect(self._save_finished)
         self.save_status.setText(f"Saving {'intermediate' if self.last_result.incomplete else 'final'} "
@@ -1968,8 +2033,9 @@ class MainWindow:
         if self.batch_saving and self.batch_current is not None:
             self.batch_current.status = ('cancelled' if isinstance(error, ExportCancelled) else
                                          'failed' if error is not None else 'saved')
-            self.batch_current.detail = (str(error) if error is not None else
-                                         f'recovered from a GPU fault ({self.gpu_retry})' if self.gpu_retry else '')
+            self.batch_current.detail = str(error) if error is not None else ' · '.join(filter(None, (
+                f'recovered from a GPU fault ({self.gpu_retry})' if self.gpu_retry else '',
+                self.export_worker.ims_error)))
             self._batch_display()
         if error is not None:
             self.save_status.setText('Save cancelled.' if isinstance(error, ExportCancelled) else f'Save failed: {error}')
@@ -1979,7 +2045,8 @@ class MainWindow:
             counts = report.metadata['counts']
             self.save_status.setText(f"Saved {report.path} · {counts['clipped_pixels']} clipped pixels · "
                 f"{counts['invalid_pixels']} invalid pixels · {'incomplete' if report.metadata['result']['incomplete'] else 'final'}\n"
-                f"Metadata: {report.sidecar}")
+                f"Metadata: {report.sidecar}"
+                + (f'\n{self.export_worker.ims_status}' if self.export_worker.ims_status else ''))
 
     def _save_finished(self):
         worker = self.export_worker
