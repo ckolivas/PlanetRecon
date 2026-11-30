@@ -35,16 +35,16 @@ def main(executable):
         rgb=np.stack([mono,mono//2,mono//3],axis=-1)
         raw_avi(root/'rgb.avi',np.stack([rgb]*3))
         subprocess.run([executable,'--threads','2','stack','--path',str(root/'rgb.avi'),
-            '--out',str(root/'avi'),'--device','cpu'],env=env,check=True,timeout=60)
+            '--out',str(root/'avi'),'--device','cpu','--no-frame-preselection'],env=env,check=True,timeout=60)
         result=load_snapshot(root/'avi/stack.npz')
         np.testing.assert_allclose(result.image,rgb,atol=1e-10)
         assert result.units=='decoded-code-value'
         source=write_ser(root/'scene.ser',np.stack([mono]*3))
         for mode in ('combined','saturn'):
             args=[executable,'--threads','2','stack','--path',str(source),'--out',str(root/mode),
-                '--device','cpu','--geometry',mode,'--cadence','1','--field-rate-deg-s','0',
+                '--device','cpu','--no-frame-preselection','--geometry',mode,'--cadence','1','--field-rate-deg-s','0',
                 '--surface-rate-deg-s','0','--radius','15','--center-x','47.5','--center-y','31.5',
-                '--sub-obs-lat-deg','30','--export','tiff32']
+                '--sub-obs-lat-deg','30','--export','tiff32','--coverage-tif']
             if mode=='saturn':args+=['--ring-inner','22','--ring-outer','35']
             subprocess.run(args,env=env,check=True,timeout=60)
             result=load_snapshot(root/mode/'stack.npz')
