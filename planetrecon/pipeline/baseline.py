@@ -276,7 +276,7 @@ def _stack_source(
 
     from planetrecon.pipeline.ap_align import within_shift
     from planetrecon.pipeline.centring import VERSION as CENTRING_VERSION, Centring, spread
-    centring = Centring(not config.surface_target)
+    centring = Centring(config.centre_target, config.surface_target)
 
     def usable_frame(raw):
         """The calibrated frame, or None when it has non-finite samples or too many saturated ones."""

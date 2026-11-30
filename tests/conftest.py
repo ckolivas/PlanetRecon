@@ -47,7 +47,7 @@ def _keep_reference_grid(monkeypatch):
     import planetrecon.pipeline.centring as centring
 
     class ReferenceGrid(centring.Centring):
-        def __init__(self, enabled=True):
+        def __init__(self, enabled=True, surface=False):
             super().__init__(False)
     monkeypatch.setattr(centring, 'Centring', ReferenceGrid)
 

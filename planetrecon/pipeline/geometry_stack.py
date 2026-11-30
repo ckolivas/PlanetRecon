@@ -810,7 +810,7 @@ def _stack_source_geometry(
             if not bayer or colour_retry:
                 raise
     from planetrecon.pipeline.centring import VERSION as CENTRING_VERSION, Centring, spread
-    centring = Centring(not config.surface_target)
+    centring = Centring(config.centre_target, config.surface_target)
     local_template = local_support = local_render = None
     local_selection = None
     # Device registration planes when surface or ring drift is tracked on CUDA.

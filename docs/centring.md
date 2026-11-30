@@ -1,9 +1,16 @@
 # Centring
 
-Every stack puts its target's centre of brightness (centre of gravity) at the centre of
+**Centre the target** (`--centre-target`, `ReconstructionConfig(centre_target=True)`;
+on by default) puts every stack's centre of brightness (centre of gravity) at the centre of
 the frame, or of the stacking region. Frames register to one reference frame, and that
 frame's seeing and tracking used to decide where the target lay, so stacks of one target
-differed by pixels. There is nothing to set.
+differed by pixels.
+
+Turn it off (`--no-centre-target`) for captures framed off centre on purpose, such as a
+planet to one side of its moons. The stack then stays on the uncentred grid (the reference
+frame's, or the motion model's output pose), and no pilot stack is made. Stacks of one
+target can again differ in position by pixels. A checkpoint resumes only with the setting
+it was made with; centred checkpoints from before the option still resume.
 
 ## What is measured
 

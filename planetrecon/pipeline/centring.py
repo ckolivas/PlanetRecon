@@ -1,4 +1,4 @@
-"""Put the target's centre of brightness (centre of gravity) at the centre of every stack.
+"""Put the target's centre of brightness (centre of gravity) at the centre of the stack (``centre_target``).
 
 Frames register to one reference frame, and that frame's seeing and tracking decide where
 the target lies, so stacks of one target would differ in position by pixels. The output grid
@@ -101,11 +101,12 @@ class Centring:
     frame lies on the uncentred grid, a placed template already on the first centred one.
     """
 
-    def __init__(self, enabled=True):
-        self.enabled = bool(enabled)
+    def __init__(self, enabled=True, surface=False):
+        self.enabled = bool(enabled) and not surface
         self.measured = False
         self.offset = self.step = (0., 0.)
-        self.reason = None if self.enabled else 'the surface fills the frame'
+        self.reason = (None if self.enabled else 'the surface fills the frame' if surface else
+                       'centring is turned off')
 
     def place(self, image, origin=(0., 0.), valid=None):
         """Measure ``image``; returns the (x, y) pull that puts it on the output grid.
@@ -180,7 +181,7 @@ class Centring:
             (x, 'left' if x > 0 else 'right'), (y, 'top' if y > 0 else 'bottom')) if abs(v) >= .5]
         return ('centring_moved_far: the target was far from the frame centre, so the stack leaves out '
                 + ' and '.join(lost) + ' of the frame (a moon there is not in the result) '
-                'and has no data along the opposite edges')
+                'and has no data along the opposite edges; turn off Centre the target to keep its position')
 
     def state(self):
         """Checkpoint state: a resumed stack must keep exactly its grid."""

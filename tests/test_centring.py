@@ -1,10 +1,11 @@
-"""Every stack puts its target's centre of brightness at the centre of the frame."""
+"""Unless turned off, every stack puts its target's centre of brightness at the centre of the frame."""
 from dataclasses import replace
 
 import numpy as np
 import pytest
 from scipy.ndimage import gaussian_filter, shift as ndshift
 
+from planetrecon import resume
 from planetrecon.io.ser import SERSource, write_ser
 from planetrecon.io.source import ArraySource
 from planetrecon.pipeline.baseline import stack_source
@@ -280,6 +281,31 @@ def test_surface_targets_are_left_alone():
     assert not detail['centred'] and detail['offset_px'] == [0., 0.] and 'fills the frame' in detail['reason']
     np.testing.assert_allclose(result.image, frames[0], atol=1e-9)
     assert not any('centring' in warning for warning in result.warnings)
+
+
+@pytest.mark.parametrize('name', ['global', 'alignment points', 'field', 'field alignment points'])
+def test_turned_off_keeps_an_offset_target_in_place(tmp_path, name):
+    checkpoint, path = tmp_path / 'state.npz', capture(tmp_path, position=(50., 84.), jitter=1.)
+    on = STACKS[name]
+    if on.geometry_mode == 'field':
+        on = replace(on, field_center_x=84.5)
+    off = replace(on, centre_target=False)
+    assert ReconstructionConfig.from_dict(off.to_dict()) == off
+    centred, kept = stack(path, on), stack(path, off)
+    detail = kept.provenance['centring']
+    assert not detail['centred'] and detail['offset_px'] == [0., 0.] and detail['reason'] == 'centring is turned off'
+    assert not any('centring' in warning for warning in kept.warnings)
+    np.testing.assert_allclose(off_centre(kept), centred.provenance['centring']['offset_px'], atol=.3)
+    stops = []
+    partial = stack(path, off, state_checkpoint=checkpoint, should_cancel=lambda: bool(stops),
+                    on_event=lambda result, info: stops.append(1) if result.stage == 'baseline' else None)
+    assert partial.incomplete and 0 < partial.n_used < kept.n_used
+    with pytest.raises(ValueError, match='identity/configuration mismatch'):
+        stack(path, on, resume_from=checkpoint)
+    np.testing.assert_array_equal(stack(path, off, resume_from=checkpoint).image, kept.image)
+    with SERSource(path) as source:  # Checkpoints from before the option still resume.
+        bound = resume.identity(source, on, None)
+        assert 'centre_target' not in bound['config'] and 'centre_target' not in bound['capture']['config']
 
 
 @pytest.mark.parametrize('points', [False, True])

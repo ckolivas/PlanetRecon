@@ -46,6 +46,10 @@ def identity(source,config,calibration,should_cancel=None):
     if not config.transparency_compensation:
         settings.pop('transparency_compensation')
         capture['config'].pop('transparency_compensation')
+    # A checkpoint records its grid, so this binds only jobs that turn centring off.
+    if config.centre_target or config.surface_target:
+        settings.pop('centre_target')
+        capture['config'].pop('centre_target')
     # Fourier weighting settings only bind jobs that use it.
     if not config.fourier_active:
         for key in ('fourier_weighting', 'fourier_power'):

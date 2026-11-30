@@ -58,6 +58,9 @@ def main(argv: list[str] | None = None) -> int:
                     help='register and stack moons clear of the planet\'s glow on their own positions, which follow '
                          'their seeing tilt and orbital drift (default); --no-moon-stacking leaves them registered '
                          'with the planet')
+    st.add_argument('--centre-target', action=argparse.BooleanOptionalAction, default=True,
+                    help='put the target\'s centre of brightness at the centre of the frame or stacking region '
+                         '(default); --no-centre-target keeps the target where the capture has it')
     st.add_argument('--normalise-brightness', action=argparse.BooleanOptionalAction, default=False,
                     help='apply one output gain so the stack peak reaches the requested full-scale percentage')
     st.add_argument('--normalise-percent', type=int, default=70,
@@ -277,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
             frame_preselection=not args.no_frame_preselection,
             transparency_compensation=args.transparency_compensation,
             moon_stacking=args.moon_stacking,
+            centre_target=args.centre_target,
             normalise_brightness=args.normalise_brightness,
             normalise_percent=args.normalise_percent,
             stack_percent=args.stack_percent,

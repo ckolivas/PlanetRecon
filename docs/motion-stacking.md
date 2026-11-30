@@ -34,7 +34,7 @@ averages up to 3000 of the best selected frames, motion-aligned into the
 anchor's geometry (the best screened frames when fewer than four are
 selected). Those reference observations do not add extra contributions to the
 output stack. The output itself is centred on the target's centre of brightness,
-wherever the anchor had it (`docs/centring.md`).
+wherever the anchor had it, unless **Centre the target** is off (`docs/centring.md`).
 
 **Best frames across capture** restores the previous automatic anchor policy.
 A nonzero manual reference frame overrides the automatic anchor and centres
