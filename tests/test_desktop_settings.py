@@ -2,7 +2,6 @@
 import os
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -162,35 +161,4 @@ def test_file_dialog_directory_survives_restart(monkeypatch, tmp_path):
         assert restored._dialog_directory() == str(Path.cwd())
     finally:
         restored.window.close()
-        app.processEvents()
-
-
-@pytest.mark.parametrize('encoding,extension', [
-    ('tiff32', '.tif'), ('tiff32_raw', '.tif'), ('tiff16', '.tif'), ('png16', '.png')])
-def test_save_suggests_result_capture_name(monkeypatch, tmp_path, encoding, extension):
-    app = create_app([])
-    win = MainWindow(tmp_path / 'new-capture.ser', ReconstructionConfig())
-    win.last_result = SimpleNamespace(
-        provenance={'source': {'path': str(tmp_path / 'Jupiter.capture.ser')}}, incomplete=False)
-    win.encoding.setCurrentText(encoding)
-    seen = []
-    saved = []
-    def choose(*args, **kwargs):
-        seen.append(args[2])
-        return str(tmp_path / 'chosen-output'), ''
-    monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getSaveFileName', choose)
-    monkeypatch.setattr(win, 'save_result', lambda path, cfg, **kwargs: saved.append(path))
-    try:
-        win._choose_save()
-        # Batch's name: '-planetrecon' and, when available, quality and the output epoch's time.
-        assert seen == [str(tmp_path / ('Jupiter.capture-planetrecon' + extension))]
-        assert saved == [tmp_path / ('chosen-output' + extension)]
-        win.last_result.provenance = {
-            'source': {'path': str(tmp_path / '2026-10-22-1116_6-CK-IR850-Sat.ser')},
-            'stack_quality': {'frames_stacked': 8931, 'quality': {'weighted_mean': 3.21}, 'estimated_snr': 640.2},
-            'output_epoch': {'offset_from_midpoint_s': -120., 'utc': '2026-10-22T11:14:38.3'}}
-        win._choose_save()
-        assert seen[-1] == str(tmp_path / ('2026-10-22-1114_6-CK-IR850-Sat-planetrecon-n8931-q3.21-snr640' + extension))
-    finally:
-        win.window.close()
         app.processEvents()

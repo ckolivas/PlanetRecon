@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
     QPushButton, QScrollArea, QSplitter, QTabWidget, QVBoxLayout, QWidget,
 )
 
-from planetrecon.export import ExportCancelled, ExportConfig, export_result
+from planetrecon.export import ExportCancelled, ExportConfig, check_destination, export_result
 from planetrecon.ser_export import SERExportReport, export_filtered_ser, export_frame_mask
 from planetrecon.gui.common import (
     PREPROCESSING_KEYS, compute_display_levels, confirm_save_path, dialog_directory,
@@ -236,6 +236,11 @@ class MainWindow:
         self.batch_items = []
         self.batch_current = None
         self.batch_saving = False
+        # Where the running stack will be saved: (path, overwrite, add its result name).
+        self.stack_output = None
+        self.stack_received = False  # last_result belongs to the running stack, not an earlier one.
+        self.stack_saving = False
+        self.failed_save = None
         owner = self
 
         class OwnedWindow(QMainWindow):
@@ -262,7 +267,7 @@ class MainWindow:
         self.preprocess_btn = QPushButton('Preprocess')
         self.preprocess_btn.setToolTip('Measure quality, shape and geometry independently, then save a reusable cache beside the capture. Replaces only this capture’s preprocessing cache; does not reconstruct an image.')
         self.stack_btn = QPushButton('Stack')
-        self.stack_btn.setToolTip('Stack using the selected Geometry motion model, alignment points and quality selection. Enables cached screening and local alignment; automatically preprocesses when needed. Choose Motion model None for ordinary stacking.')
+        self.stack_btn.setToolTip('Choose where to save the image, then stack; the completed stack is saved there in the format selected below the image. Keep the suggested name and the frames, quality and SNR are added to it, as in Batch; any other name is used as it is. Uses the selected Geometry motion model, alignment points and quality selection. Enables cached screening and local alignment; automatically preprocesses when needed. Choose Motion model None for ordinary stacking.')
         self.batch_btn = QPushButton('Batch…')
         self.batch_btn.setToolTip('Select multiple captures and an output folder, then stack each one as Stack does, with the current settings and export options. Each capture gets its own preprocessing and automatic geometry. Manual overrides apply to every file. Output names include the frames stacked, weighted quality and estimated SNR. Starts fresh stacks; existing output files are preserved.')
         self.cancel_btn = QPushButton('Cancel processing')
@@ -439,15 +444,13 @@ class MainWindow:
         self.save_gamma = QLineEdit()
         self.save_gamma.setPlaceholderText('Display gamma (optional)')
         self.save_coverage = QCheckBox('Coverage TIFF')
-        self.save_btn = QPushButton('Save result…')
-        self.save_btn.clicked.connect(self._choose_save)
         self.cancel_save_btn = QPushButton('Cancel save')
         self.cancel_save_btn.clicked.connect(self._cancel_save)
         for widget in (self.encoding, self.save_black, self.save_white, self.save_gamma, self.save_coverage,
-                       self.save_btn, self.cancel_save_btn):
+                       self.cancel_save_btn):
             save_row.addWidget(widget)
         body.addLayout(save_row)
-        self.save_status = QLabel('TIFF32 uses reversible levels and a colour profile matching the preview; tiff32_raw keeps original units. Blank black/white boxes use display levels.')
+        self.save_status = QLabel('Stack asks where to save the image, then saves it when complete. TIFF32 uses reversible levels and a colour profile matching the preview; tiff32_raw keeps original units. Blank black/white boxes use the display levels fitted to the completed stack.')
         self.save_status.setWordWrap(True)
         body.addWidget(self.save_status)
         self.encoding.currentIndexChanged.connect(self._export_options)
@@ -488,7 +491,6 @@ class MainWindow:
             self.save_white: 'Intensity mapped to 1 in TIFF32 or 65535 in integer PNG/TIFF. Leave blank to use display white. Ignored for TIFF32_raw.',
             self.save_gamma: 'Optional display gamma for integer export. Leave blank for linear output. Ignored for float TIFF.',
             self.save_coverage: 'Also write a debug companion TIFF (image.<id>.coverage.tif) holding validity, accumulation coverage and layer coverage planes.',
-            self.save_btn: 'Save the latest full-resolution result in the selected format, with provenance and coverage companions. Partial results are labelled incomplete.',
             self.cancel_save_btn: 'Request cancellation of the active export. Cancellation can wait for the current encoding operation to finish.',
         }
         for widget, tip in tips.items():
@@ -591,23 +593,23 @@ class MainWindow:
 
     def _buttons(self):
         processing = self.job is not None or self.run_stage is not None or self.batch_active or self.batch_saving
-        busy = processing or isinstance(self.export_worker, SERExportWorker)
+        busy = processing or self.export_worker is not None
         self.quality_plot.set_browsing_enabled(not busy and not self.closing)
         self.open_btn.setEnabled(not busy and not self.closing)
-        self.batch_btn.setEnabled(not busy and self.export_worker is None and not self.closing)
+        self.batch_btn.setEnabled(not busy and not self.closing)
         self.preprocess_btn.setEnabled(not busy and self.path is not None and not self.closing)
         self.stack_btn.setEnabled(not busy and self.path is not None and not self.closing)
         self.controls.setEnabled(not busy and not self.closing)
         for control in (self.checkpoint_path, self.checkpoint_btn, self.resume_check, self.validate_cache):
             control.setEnabled(not busy and not self.closing)
         self.cancel_btn.setEnabled(processing and self.cancel_started is None)
-        self.save_btn.setEnabled(self.last_result is not None and self.export_worker is None and not self.closing
-                                 and not self.batch_active)
         self.cancel_save_btn.setEnabled(self.export_worker is not None)
         self._ser_export_buttons()
+        # The chosen destination and its extension belong to these settings.
+        export_fixed = self.batch_active or self.batch_saving or self.stack_output is not None
         for edit in (self.encoding, self.save_black, self.save_white, self.save_gamma, self.save_coverage):
-            edit.setEnabled(not self.batch_active and not self.batch_saving)
-        if not self.batch_active and not self.batch_saving:
+            edit.setEnabled(not export_fixed)
+        if not export_fixed:
             self._export_options()
 
     def _choose_batch(self):
@@ -682,6 +684,22 @@ class MainWindow:
         item.status = 'processing'
         self._batch_display()
         self._run()
+
+    def _processing_done(self, kind):
+        """A Stack or batch run ended: save its completed image. Partial stacks are never saved."""
+        if self.batch_active:
+            self._batch_processing_done(kind)
+        elif (self.stack_output is not None and not self.closing and kind == 'completed'
+                and self.stack_received and not self.last_result.incomplete):
+            output, self.stack_output = self.stack_output, None
+            self._save_stack(*output)
+        else:
+            self._drop_stack_output()
+
+    def _drop_stack_output(self):
+        if self.stack_output is not None:
+            self.stack_output = None
+            self.save_status.setText('Nothing was saved: the stack did not complete.')
 
     def _batch_processing_done(self, kind):
         if not self.batch_active or self.batch_current is None:
@@ -834,9 +852,30 @@ class MainWindow:
             self._remember_directory(Path(name).parent)
 
     def _stack(self):
-        if self.job is not None or self.run_stage is not None or self.path is None or self.closing:
+        """Choose where to save the image, then stack and save it there."""
+        if (self.job is not None or self.run_stage is not None or self.export_worker is not None
+                or self.path is None or self.closing):
             return
         self._stacking_controls()
+        try:  # Refuse bad settings before asking, not after a long stack.
+            self.controls.configuration()
+            self._check_export_settings()
+        except (ValueError, TypeError) as exc:
+            self.error.setText(str(exc))
+            return
+        suggested = Path(self._dialog_directory()) / (self.path.stem + '-planetrecon' + self._export_extension())
+        chosen = self._choose_output('Save stacked image as', suggested)
+        if chosen is None:
+            self.status.setText('Stack not started: no output file was chosen.')
+            return
+        path, overwrite = chosen
+        # The suggested name gains what only the finished stack knows, as Batch's do. A name
+        # the user chose, or a file they agreed to replace, is written exactly.
+        named = path.name == suggested.name and not overwrite
+        self.stack_output = (path, overwrite, named)
+        self.stack_received = False
+        self.save_status.setText(f'The completed stack will be saved to {path}' + (
+            ', with its frames, quality and SNR added to the name.' if named else '.'))
         self._run()
 
     def _stacking_controls(self):
@@ -859,7 +898,7 @@ class MainWindow:
         stage = self.run_stage
         if kind != 'completed' or stage == 'stack' or self.closing:
             self.run_stage = None
-            self._batch_processing_done(kind)
+            self._processing_done(kind)
             self._buttons()
             return
         if stage == 'inspect':
@@ -870,7 +909,7 @@ class MainWindow:
             except (ValueError, TypeError) as exc:
                 self.error.setText(str(exc))
                 self.run_stage = None
-                self._batch_processing_done('error')
+                self._processing_done('error')
                 self._buttons()
                 return
             needs_geometry = geometry and (
@@ -927,7 +966,7 @@ class MainWindow:
         except (ValueError, TypeError, OSError) as exc:
             self.error.setText(str(exc))
             self.run_stage = None
-            self._batch_processing_done('error')
+            self._processing_done('error')
             self._buttons()
             return
         self.config = cfg
@@ -959,6 +998,7 @@ class MainWindow:
         if self.batch_saving:
             self._cancel_save()
         self.run_stage = None
+        self._drop_stack_output()
         if self.job is not None and self.cancel_started is None:
             self.cancel_started = time.monotonic()
             self.job.cancel_event.set()
@@ -1192,6 +1232,7 @@ class MainWindow:
         for arr in (result.image, result.coverage, result.validity, *result.layer_coverage.values()):
             arr.flags.writeable = False
         self.last_result = result
+        self.stack_received = True
         self.preview = display_result_preview(result)
         if self.auto_levels:
             self.auto_levels = False
@@ -1281,14 +1322,14 @@ class MainWindow:
                     self.status.setText('Frame quality ready. Choose settings, then Stack.')
                 else:
                     self._accept_result(event.payload)
-                    self.status.setText('Processing complete; scientific result is ready to save.')
+                    self.status.setText('Processing complete.')
                 self.progress.setRange(0, 100)
                 self.progress.setValue(100)
             elif kind == 'error' and self._retry_after_gpu_fault(event.payload.get('message', '')):
                 retry = True
             elif kind == 'error':
                 self.error.setText('Processing failed: ' + event.payload.get('message', 'unknown error'))
-                self.status.setText('Last received result remains inspectable and saveable.')
+                self.status.setText('Last received result remains inspectable.')
             else:
                 self.status.setText('Processing cancelled. Last received result remains available.')
         except Exception as exc:
@@ -1320,6 +1361,7 @@ class MainWindow:
     def _finish_job(self, *, continue_run=False):
         if not continue_run:
             self.run_stage = None
+            self._drop_stack_output()
         self.timer.stop()
         if self.job is not None:
             self.job.close()
@@ -1763,38 +1805,69 @@ class MainWindow:
             except ValueError:
                 raise ValueError(f'{name} {text!r} is not a number') from None
 
-    def _export_config(self):
+    def _export_levels(self):
+        """The typed export black and white; None where the box is blank."""
+        return (self._parse_save_number(self.save_black.text(), 'Export black'),
+                self._parse_save_number(self.save_white.text(), 'Export white'))
+
+    def _mapped_export(self, black, white):
         encoding = self.encoding.currentText()
-        if encoding == 'tiff32_raw':
-            return ExportConfig('tiff32_raw', coverage=self.save_coverage.isChecked())
-        return ExportConfig(encoding,
-            self._parse_save_number(self.save_black.text(), 'Export black', self.black.value()),
-            self._parse_save_number(self.save_white.text(), 'Export white', self.white.value()),
+        return ExportConfig(encoding, black, white,
             self._parse_save_number(self.save_gamma.text(), 'Display gamma') if encoding != 'tiff32' else None,
             self.save_coverage.isChecked())
 
-    def _choose_save(self):
-        if self.last_result is None or self.export_worker is not None:
-            return
-        try:
-            cfg = self._export_config()
-        except ValueError as exc:
-            self.save_status.setText(f'Save settings: {exc}')
-            return
-        extension = '.png' if cfg.encoding == 'png16' else '.tif'
-        source = self.last_result.provenance.get('source', {}).get('path') or self.path
-        # Batch's name: WinJUPOS time at the output epoch, '-planetrecon' and the quality tag.
-        from planetrecon.gui.batch import result_output
-        suggested = result_output(Path(self._dialog_directory()) / (
-            (Path(source).stem + '-planetrecon' if source else 'result') + extension), self.last_result.provenance)
-        chosen = confirm_save_path(
-            self.window, 'Save scientific result', suggested,
-            'PNG (*.png)' if extension == '.png' else 'TIFF (*.tif *.tiff)',
+    def _export_config(self):
+        if self.encoding.currentText() == 'tiff32_raw':
+            return ExportConfig('tiff32_raw', coverage=self.save_coverage.isChecked())
+        black, white = self._export_levels()
+        return self._mapped_export(self.black.value() if black is None else black,
+                                   self.white.value() if white is None else white)
+
+    def _check_export_settings(self):
+        """Raise ValueError for typed settings no stack could be saved with. A blank level
+        takes the completed stack's, not known yet, so it cannot conflict here."""
+        if self.encoding.currentText() != 'tiff32_raw':
+            black, white = self._export_levels()
+            if black is None:
+                black = 0. if white is None else white - max(1., abs(white))
+            self._mapped_export(black, black + max(1., abs(black)) if white is None else white)
+
+    def _export_extension(self):
+        return '.png' if self.encoding.currentText() == 'png16' else '.tif'
+
+    def _choose_output(self, title, suggested):
+        """Ask for a writable image destination, again after a refusal; (path, overwrite) or None."""
+        extension, encoding = self._export_extension(), self.encoding.currentText()
+        return confirm_save_path(
+            self.window, title, suggested, 'PNG (*.png)' if extension == '.png' else 'TIFF (*.tif *.tiff)',
             extension, 'Replace image?', remember_directory=self._remember_directory,
-        )
-        if chosen is not None:
-            dest, overwrite = chosen
-            self.save_result(dest, cfg, overwrite=overwrite)
+            check=lambda path: check_destination(path, encoding), ask_again=True)
+
+    def _save_stack(self, path, overwrite, named=False):
+        """Save the completed stack; blank export levels are fitted to it, as for Batch."""
+        self.view.setCurrentText('Result')
+        self._fit_levels()
+        try:
+            config = self._export_config()
+        except ValueError as exc:
+            # One typed level can lie beyond the stack's other, fitted one. Save it regardless.
+            config = self._mapped_export(self.black.value(), self.white.value())
+            self.error.setText(f'Export levels: {exc}. Saved with the display levels instead.')
+        if named:
+            from planetrecon.gui.batch import result_output
+            path = result_output(path, self.last_result.provenance)
+        self.stack_saving = True
+        self.stack_saving = self.save_result(path, config, overwrite=overwrite)
+
+    def _save_elsewhere(self, path):
+        """The completed stack is only in memory: ask for another destination after a failed save."""
+        if self.last_result is None or self.closing:
+            return
+        chosen = self._choose_output('Save failed: choose where to save the stacked image', path)
+        if chosen is None:
+            self.save_status.setText(self.save_status.text() + '\nThe stack was not saved.')
+        else:
+            self._save_stack(*chosen)
 
     def save_result(self, path, config=ExportConfig(), *, overwrite=False):
         if self.last_result is None or self.export_worker is not None or self.closing:
@@ -1872,6 +1945,8 @@ class MainWindow:
             self._batch_display()
         if error is not None:
             self.save_status.setText('Save cancelled.' if isinstance(error, ExportCancelled) else f'Save failed: {error}')
+            if self.stack_saving and not isinstance(error, ExportCancelled):
+                self.failed_save = self.export_worker.path
         else:
             counts = report.metadata['counts']
             self.save_status.setText(f"Saved {report.path} · {counts['clipped_pixels']} clipped pixels · "
@@ -1885,12 +1960,15 @@ class MainWindow:
             worker.deleteLater()
             self.export_worker = None
         was_batch = self.batch_saving
-        self.batch_saving = False
+        self.batch_saving = self.stack_saving = False
+        failed, self.failed_save = self.failed_save, None
         self._buttons()
         if self.closing:
             self.window.close()
         elif was_batch and self.batch_active:
             self._next_batch()
+        elif failed is not None:
+            QTimer.singleShot(0, lambda: self._save_elsewhere(failed))
 
     def _shutdown(self, *_args):
         self._stop_frame_preview()

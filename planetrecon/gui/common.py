@@ -80,32 +80,42 @@ def dialog_directory(last_directory, path):
 
 
 def confirm_save_path(parent, title, suggested, file_filter, default_suffix, replace_title,
-                      *, remember_directory=None):
+                      *, remember_directory=None, check=None, ask_again=False):
     """Prompt for a save destination, apply default suffix, and confirm overwrite.
 
+    ``check(path)`` raises ValueError or OSError for an unusable destination, which is
+    reported and asked for again. With ``ask_again``, so is one whose replacement is declined.
     Returns ``(Path, overwrite)`` or ``None`` if cancelled.
     """
-    chosen, _ = QFileDialog.getSaveFileName(
-        parent, title, str(suggested), file_filter,
-        options=QFileDialog.Option.DontConfirmOverwrite,
-    )
-    if not chosen:
-        return None
-    dest = Path(chosen)
-    if not dest.suffix:
-        dest = dest.with_suffix(default_suffix)
-    if remember_directory is not None:
-        remember_directory(dest.parent)
-    overwrite = False
-    if dest.exists() or dest.is_symlink():
-        overwrite = QMessageBox.question(
+    while True:
+        chosen, _ = QFileDialog.getSaveFileName(
+            parent, title, str(suggested), file_filter,
+            options=QFileDialog.Option.DontConfirmOverwrite,
+        )
+        if not chosen:
+            return None
+        dest = Path(chosen)
+        if not dest.suffix:
+            dest = dest.with_suffix(default_suffix)
+        if check is not None:
+            try:
+                check(dest)
+            except (ValueError, OSError) as exc:
+                QMessageBox.warning(parent, title, f'Cannot save there: {exc}')
+                continue
+        if remember_directory is not None:
+            remember_directory(dest.parent)
+        if not (dest.exists() or dest.is_symlink()):
+            return dest, False
+        if QMessageBox.question(
             parent, replace_title, f'Replace {dest}?',
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
-        ) == QMessageBox.StandardButton.Yes
-        if not overwrite:
+        ) == QMessageBox.StandardButton.Yes:
+            return dest, True
+        if not ask_again:
             return None
-    return dest, overwrite
+        suggested = dest
 
 
 def compute_display_levels(image, meta, input_max=None):

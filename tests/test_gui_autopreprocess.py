@@ -170,12 +170,12 @@ def test_opening_another_capture_blanks_the_previous_result(gui, tmp_path, monke
         win.path = first
     win._run()
     pump(app, lambda: win.job is None and win.run_stage is None, timeout=20)
-    assert win.last_result is not None and win.save_btn.isEnabled()
+    assert win.last_result is not None
     monkeypatch.setattr(QFileDialog, 'getOpenFileNames', lambda *a, **k: ([str(other)], ''))
     win._choose()
     pump(app, lambda: win.job is None and win.run_stage is None, timeout=20)
     assert win.last_result is None and win.preview is None
-    assert win.result_label.text() == 'No scientific result yet' and not win.save_btn.isEnabled()
+    assert win.result_label.text() == 'No scientific result yet'
     for mode in ('Result', 'Validity', 'Coverage'):
         win.view.setCurrentText(mode)
         assert win._view_data() == (None, None)

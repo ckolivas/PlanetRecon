@@ -140,6 +140,7 @@ def test_desktop_load_then_stack_passes_validation_between_processes(gui, tmp_pa
     assert not any('Validating cached preprocessing' in stage for stage in stages)
     assert win.cache_validation['digest']
     stages.clear()
+    monkeypatch.setattr(win, '_choose_output', lambda *a: (tmp_path / 'stacked.tif', False))
     win._stack()
     pump(app, lambda: win.job is None, timeout=30)
     assert not win.error.text()
@@ -233,6 +234,7 @@ def test_desktop_open_does_not_validate_until_stack(gui, tmp_path, monkeypatch):
     assert win.preprocessing_info['status'] == 'ready' and win.preprocessing_info['verified'] is False
     assert 'frame_quality' in win.preprocessing_info
     assert not (win.cache_validation or {}).get('digest')
+    monkeypatch.setattr(win, '_choose_output', lambda *a: (tmp_path / 'stacked.tif', False))
     win._stack()
     pump(app, lambda: win.job is None, timeout=30)
     assert not win.error.text()
@@ -277,6 +279,7 @@ def test_desktop_stack_skips_validation_when_unticked(gui, tmp_path, monkeypatch
     monkeypatch.setattr(module, 'start_stack_job',
                         lambda *a, **k: (starts.append(k.get('verify_cache', True)), start(*a, **k))[1])
     win.validate_cache.setChecked(False)
+    monkeypatch.setattr(win, '_choose_output', lambda *a: (tmp_path / 'stacked.tif', False))
     win._stack()
     pump(app, lambda: win.job is None and win.run_stage is None, timeout=30)
     assert not win.error.text() and win.last_result is not None and win.last_result.n_used > 0

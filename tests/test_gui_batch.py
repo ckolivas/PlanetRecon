@@ -269,6 +269,7 @@ def test_opening_a_capture_clears_the_finished_queue(gui, tmp_path, monkeypatch)
     started = []
     start = module.start_stack_job
     monkeypatch.setattr(module, 'start_stack_job', lambda path, *a, **k: (started.append(path), start(path, *a, **k))[1])
+    monkeypatch.setattr(win, '_choose_output', lambda *a: (tmp_path / 'stacked.tif', False))
     win._stack()
     pump(app, lambda: win.job is None and win.run_stage is None and win.export_worker is None, timeout=30)
     assert started and set(started) == {opened}

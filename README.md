@@ -356,6 +356,17 @@ Motion runs also refresh geometry estimates when needed; unresolved required
 geometry still prevents stacking. **Preprocess** remains available separately.
 Checkpoint resumes retain their exact settings and do not rebuild caches.
 
+**Stack** first asks where to save the image, then saves the completed stack there
+by itself, so a long stack can run unattended. Cancelling the prompt starts nothing.
+Keep the suggested name (`<capture stem>-planetrecon`) and the finished stack's
+frames, quality, SNR and output time are added to it as for **Batch…** below, with a
+numeric suffix rather than replacing a file. Any other name is used exactly. Choosing
+an existing file asks before replacing it; declining asks for another location, and an
+agreed file is kept until the completed image takes its place. Unusable destinations
+and export settings are refused before stacking. If the save itself fails (a full disk,
+or a file created there meanwhile), another location is asked for. A stack that is
+cancelled or fails is not saved; use an accumulator checkpoint to continue one later.
+
 **Compensate variable transparency** (default off; `--transparency-compensation`)
 is for captures through passing cloud or haze. By default a frame dimmed by cloud
 scores lower, as its signal-to-noise ratio is lower. With the option, frame
@@ -419,8 +430,8 @@ files and distinguish duplicate names. A WinJUPOS time in the capture name
 (`YYYY-MM-DD-HHMM_T`, the capture midpoint as FireCapture writes it) moves to the
 output epoch when a motion model's epoch is away from the midpoint: the SER's
 UTC at that epoch, truncated to tenths of a minute (or the named time shifted by
-the offset without SER UTC). **Save result…** suggests the same name for a
-single stack.
+the offset without SER UTC). **Stack** names its image the same way when its
+suggested name is kept.
 
 If a GPU fault stops a job — for example `CUDA error: the launch timed out`, raised
 when the display driver's watchdog (about 7 s on a GPU that also drives the
@@ -461,14 +472,16 @@ missing colour support. Coverage is accumulation weight, not calibrated uncertai
 The display stretch is fitted once at the first result and stays fixed until
 **Fit levels** or manual changes. Display operations never modify result arrays.
 
-**Save result** exports the last received full-resolution snapshot through W13,
-including while processing continues. Linear, normalized TIFF32 is the default,
-using export black/white boxes or current display levels. TIFF32_raw preserves
+**Stack** saves its completed full-resolution result through W13, in the format and
+with the options below the image, which are fixed once its destination is chosen.
+Linear, normalized TIFF32 is the default, using the export black/white boxes, or the
+display levels fitted to the completed stack where a box is blank (both, if a level
+typed alone lies beyond the fitted other one). TIFF32_raw preserves
 original camera units. Integer output requires fixed black/white levels; optional gamma explicitly selects a display
 rendering. Existing images require confirmation. Saving runs on a separate encoder
-thread, retains its chosen result as newer snapshots arrive, and reports actual
-clipped/invalid pixel counts. An error or cancellation preserves the last usable
-image, its source identity and save controls. Stale job identities/sequences are
+thread and reports actual clipped/invalid pixel counts; another run can start when it
+ends. An error or cancellation preserves the last usable image on screen and its
+source identity. Stale job identities/sequences are
 ignored. Cancel processing is nonblocking and terminates only the owned worker
 if cooperative cancellation does not finish within the grace period.
 

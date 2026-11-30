@@ -171,7 +171,7 @@ def test_gui_real_source_inspection_calibration_and_completion(gui, tmp_path):
     pump(app, lambda: win.job is None)
     assert not win.last_result.incomplete and win.last_result.n_used == 4
     np.testing.assert_allclose(win.last_result.image, frame*2)
-    assert win.last_result.units == 'e-' and win.save_btn.isEnabled()
+    assert win.last_result.units == 'e-'
     assert win.progress.value() == 100
     assert not win.last_result.image.flags.writeable
 
@@ -210,7 +210,7 @@ def test_worker_failures_preserve_last_result_and_allow_rerun(gui, tmp_path):
     win.path = tmp_path/'missing.ser'
     win._run()
     pump(app, lambda: win.job is None)
-    assert win.last_result.image[0,0,0] == 2 and win.save_btn.isEnabled()
+    assert win.last_result.image[0,0,0] == 2
     assert 'Processing failed' in win.error.text() and 'original.ser' in win.result_label.text()
     win.path = write_ser(tmp_path/'good.ser', np.full((2,8,12), 20, np.uint16))
     win._run()
@@ -258,19 +258,14 @@ def test_save_retains_full_intermediate_snapshot_during_updates(gui, tmp_path, m
     assert win.last_result.image[0,0,0] == 8
 
 
-def test_save_failure_overwrite_decline_and_retry(gui, tmp_path, monkeypatch):
+def test_save_never_overwrites_without_consent(gui, tmp_path):
     app, win = gui
-    from PySide6.QtWidgets import QFileDialog, QMessageBox
     win._accept_result(result_payload(result()))
     path = tmp_path/'exists.tif'
     path.write_bytes(b'old image')
-    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **kw: (str(path), 'TIFF'))
-    monkeypatch.setattr(QMessageBox, 'question', lambda *a, **kw: QMessageBox.StandardButton.No)
-    win._choose_save()
-    assert win.export_worker is None and path.read_bytes() == b'old image'
     assert win.save_result(path)
     pump(app, lambda: win.export_worker is None)
-    assert 'Save failed' in win.save_status.text() and win.save_btn.isEnabled()
+    assert 'Save failed' in win.save_status.text()
     assert path.read_bytes() == b'old image'
     assert win.save_result(path, overwrite=True)
     pump(app, lambda: win.export_worker is None)
@@ -587,36 +582,24 @@ def test_cancel_auto_then_gpu_then_cpu_in_same_gui(gui, tmp_path):
         assert f'using {backend.upper()}' in win.run_device.text()
 
 
-def test_save_dialog_reads_changed_encoding_and_mapping_each_time(gui, tmp_path, monkeypatch):
-    from PySide6.QtWidgets import QFileDialog
+def test_export_settings_follow_encoding_and_mapping(gui):
     _, win = gui
-    win._accept_result(result_payload(result()))
-    saved = []
-    monkeypatch.setattr(QFileDialog, 'getSaveFileName', lambda *a, **kw: (str(tmp_path/'output'), ''))
-    monkeypatch.setattr(win, 'save_result', lambda path, cfg, **kw: saved.append((path,cfg)))
     for encoding, black, white, gamma in [('png16','2','200','2.2'), ('tiff16','4','400','1.2')]:
         win.encoding.setCurrentText(encoding)
         win.save_black.setText(black);win.save_white.setText(white);win.save_gamma.setText(gamma)
-        win._choose_save()
-        assert saved[-1][1] == ExportConfig(encoding,float(black),float(white),float(gamma))
-    win.encoding.setCurrentText('tiff32');win._choose_save()
-    assert saved[-1][1] == ExportConfig('tiff32', 4., 400.)
+        assert win._export_config() == ExportConfig(encoding,float(black),float(white),float(gamma))
+        assert win._export_extension() == ('.png' if encoding == 'png16' else '.tif')
+    win.encoding.setCurrentText('tiff32')
+    assert win._export_config() == ExportConfig('tiff32', 4., 400.)
     assert win.save_black.isEnabled() and win.save_white.isEnabled() and not win.save_gamma.isEnabled()
-    win.encoding.setCurrentText('tiff32_raw');win._choose_save()
-    assert saved[-1][1] == ExportConfig('tiff32_raw')
+    win.encoding.setCurrentText('tiff32_raw')
+    assert win._export_config() == ExportConfig('tiff32_raw')
     assert not win.save_black.isEnabled() and not win.save_white.isEnabled() and not win.save_gamma.isEnabled()
-    assert saved[0][0].suffix == '.png' and saved[-1][0].suffix == '.tif'
-    saved.clear()
     win.black.setValue(10); win.white.setValue(50)
     win.save_black.clear(); win.save_white.clear(); win.save_gamma.clear()
     for encoding in ('tiff32', 'tiff16', 'png16'):
         win.encoding.setCurrentText(encoding)
-        win._choose_save()
-        assert saved[-1][1] == ExportConfig(encoding, 10.0, 50.0)
-    win.save_black.setText('not-a-number')
-    win._choose_save()
-    assert 'not a number' in win.save_status.text()
-    assert saved[-1][1] == ExportConfig('png16', 10.0, 50.0)
+        assert win._export_config() == ExportConfig(encoding, 10.0, 50.0)
 
 
 def test_jupiter_sized_green_result_display_does_not_lose_bayer_support(gui):

@@ -292,6 +292,27 @@ def _publish(staged, destination, overwrite=False):
         os.link(staged, destination)
 
 
+def _check_suffix(path, encoding):
+    suffixes = (".png",) if encoding == "png16" else (".tif", ".tiff")
+    if path.suffix.lower() not in suffixes:
+        raise ValueError(f"{encoding} requires suffix {' or '.join(suffixes)}")
+
+
+def check_destination(path, encoding):
+    """Raise ValueError or OSError when an image cannot be written to ``path``.
+
+    Lets a caller refuse a destination before the work whose result it will hold.
+    """
+    path = Path(path)
+    _check_suffix(path, encoding)
+    if path.is_dir():
+        raise IsADirectoryError(f"{path} is a folder")
+    if not path.parent.is_dir():
+        raise NotADirectoryError(f"{path.parent} is not an existing folder")
+    if not os.access(path.parent, os.W_OK | os.X_OK):
+        raise PermissionError(f"{path.parent} is not writable")
+
+
 def export_result(result: ReconstructionResult, path: Path, config: ExportConfig = ExportConfig(),
                   *, overwrite: bool = False, should_cancel=None) -> ExportReport:
     """Write a detached result; overwrite=True means the caller obtained consent.
@@ -305,9 +326,7 @@ def export_result(result: ReconstructionResult, path: Path, config: ExportConfig
 
     check_cancel()
     path = Path(path)
-    suffixes = (".png",) if config.encoding == "png16" else (".tif", ".tiff")
-    if path.suffix.lower() not in suffixes:
-        raise ValueError(f"{config.encoding} requires suffix {' or '.join(suffixes)}")
+    _check_suffix(path, config.encoding)
     if not overwrite and os.path.lexists(path):
         raise FileExistsError(path)
     pixels, valid, coverage, layers, metadata = _prepare(result, config)

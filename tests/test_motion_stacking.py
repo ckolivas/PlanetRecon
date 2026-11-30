@@ -124,6 +124,7 @@ def test_stack_button_preserves_motion_with_alignment_points(monkeypatch, tmp_pa
     calls = []
     monkeypatch.setattr(window, '_run', lambda: calls.append(window.controls.configuration()))
     try:
+        monkeypatch.setattr(window, '_choose_output', lambda *a: (tmp_path / 'stacked.tif', False))
         window._stack()
         assert len(calls) == 1
         assert calls[0].geometry_mode == mode
