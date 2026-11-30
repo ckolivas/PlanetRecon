@@ -6,7 +6,7 @@ import pytest
 from scipy.ndimage import gaussian_filter, shift as ndshift
 
 from planetrecon.io.capture_set import write_capture_set
-from planetrecon.io.region import RegionSource, parse_region
+from planetrecon.io.region import RegionSource, offset_text, parse_region, parse_size, place_region
 from planetrecon.io.ser import SERSource, write_ser
 from planetrecon.io.source import open_source
 from planetrecon.pipeline.baseline import stack_source
@@ -201,9 +201,10 @@ def test_gui_box_is_drawn_moved_resized_and_cleared(tmp_path, monkeypatch):
 
         drag((4 * 41, 4 * 11), (4 * 103, 4 * 61))  # Detector (41, 11) to (103, 61): snapped even.
         assert win.applied_region == (40, 10, 64, 52)
-        assert win.controls.fields['region'].text() == '40, 10, 64, 52'
+        assert win.controls.fields['region'].text() == '64, 52'
+        assert win.controls.region_offset.text() == offset_text(REGION, (W, H))
         assert win.controls.configuration().region == (40, 10, 64, 52)
-        assert 'Stacking region 64×52 at (40, 10)' in win.histogram.text()
+        assert f'Stacking region 64×52, offset ({offset_text(REGION, (W, H))}) from the centre' in win.histogram.text()
         # A manual centre (in region pixels) moves with the region's origin.
         win.controls.fields['field_center_x'].setText('32.5')
         win.controls.fields['field_center_y'].setText('26.5')
@@ -230,3 +231,153 @@ def test_gui_box_is_drawn_moved_resized_and_cleared(tmp_path, monkeypatch):
     finally:
         win.window.close()
         app.processEvents()
+
+
+def test_sizes_are_centred_and_offsets_kept_on_other_frames():
+    assert parse_size('440, 268') == parse_size('440x268') == parse_size(' 440 268 ') == (440, 268)
+    assert parse_size('  ') is None
+    for bad in ('440', '1, 2, 440, 268', '8, 268', '-32, 32', '32.5, 32', 'a, b'):
+        with pytest.raises(ValueError):
+            parse_size(bad)
+    # Centred, to an even origin: the offset reports what rounding left.
+    assert place_region((440, 268), (640, 480)) == (100, 106, 440, 268)
+    assert offset_text((100, 106, 440, 268), (640, 480)) == '0, 0'
+    assert place_region((442, 271), (640, 480)) == (98, 104, 442, 271)
+    assert offset_text((98, 104, 442, 271), (640, 480)) == '-1, -0.5'
+    assert place_region((640, 480), (640, 480)) == (0, 0, 640, 480)
+    # A placed box is exact on its own frame, whatever its origin, and keeps its offset on another.
+    for place in ((111, 21), (111, 21, 640, 480)):
+        assert place_region((440, 268), (640, 480), place) == (111, 21, 440, 268)
+    place = (140, 66, 640, 480)
+    assert offset_text((*place[:2], 440, 268), (640, 480)) == '+40, -40'
+    wide = place_region((440, 268), (1280, 960), place)
+    assert wide == (460, 306, 440, 268) and offset_text(wide, (1280, 960)) == '+40, -40'
+    assert place_region((440, 268), (640, 960), place) == (140, 306, 440, 268)
+    # Held within a smaller frame, and refused where it cannot fit.
+    assert place_region((440, 268), (450, 271), place) == (10, 0, 440, 268)
+    with pytest.raises(ValueError, match='440×268 stacking region is larger than the 400×300 frame'):
+        place_region((440, 268), (400, 300))
+
+
+@pytest.fixture
+def region_window(tmp_path, monkeypatch):
+    pytest.importorskip('PySide6')
+    from PySide6.QtTest import QTest
+    from planetrecon.gui.app import MainWindow, create_app
+    from test_w14 import pump
+    app = create_app([])
+    windows = []
+
+    def window(**kwargs):
+        windows.append(MainWindow(settings_path=tmp_path / 'prefs.json', **kwargs))
+        return windows[-1]
+
+    def open_capture(win, path):
+        monkeypatch.setattr('planetrecon.gui.app.QFileDialog.getOpenFileNames', lambda *a: ([str(path)], ''))
+        win._choose()
+        pump(app, lambda: win.job is None, timeout=30)
+
+    def type_size(win, text):
+        edit = win.controls.fields['region']
+        edit.selectAll()
+        QTest.keyClicks(edit, text)
+        edit.editingFinished.emit()
+        pump(app, lambda: win.job is None, timeout=30)
+    yield window, open_capture, type_size
+    for win in windows:
+        win.window.close()
+    app.processEvents()
+
+
+def capture_of(tmp_path, name, width, height):
+    return write_ser(tmp_path / name, np.full((4, height, width), 100, np.uint16))
+
+
+def test_gui_typed_size_is_centred_and_a_dragged_one_keeps_its_offset(region_window, tmp_path):
+    window, open_capture, type_size = region_window
+    small, large = capture_of(tmp_path, 'small.ser', 160, 120), capture_of(tmp_path, 'large.ser', 320, 200)
+    tiny = capture_of(tmp_path, 'tiny.ser', 48, 40)
+    win = window(config=ReconstructionConfig(device='cpu', threads=2))
+    controls = win.controls
+    # Typed before any capture: centred on whichever one is opened.
+    type_size(win, '64, 52')
+    assert controls.configuration().region is None and win.applied_region is None
+    assert controls.region_offset.text() == 'Shown with a capture'
+    for path, expected in ((small, (48, 34, 64, 52)), (large, (128, 74, 64, 52)), (small, (48, 34, 64, 52))):
+        open_capture(win, path)
+        assert win.applied_region == controls.configuration().region == expected
+        assert controls.region_offset.text() == '0, 0'
+    # A dragged box reports its offset, kept on another frame size and exactly restored on its own.
+    win._set_region((20, 40, 64, 52))
+    assert controls.fields['region'].text() == '64, 52' and controls.region_offset.text() == '-28, +6'
+    controls.fields['region'].editingFinished.emit()  # Leaving the box untouched keeps its place.
+    assert win.applied_region == (20, 40, 64, 52)
+    open_capture(win, large)
+    assert win.applied_region == (100, 80, 64, 52) and controls.region_offset.text() == '-28, +6'
+    open_capture(win, small)
+    assert win.applied_region == (20, 40, 64, 52)
+    # Typing a size, even the same one, centres it again.
+    type_size(win, '64, 52')
+    assert win.applied_region == (48, 34, 64, 52) and controls.region_offset.text() == '0, 0'
+    # Bad sizes are refused and keep the applied region.
+    for bad in ('64', '10, 20, 64, 52', '200, 52'):
+        type_size(win, bad)
+        assert win.error.text() and win.applied_region == (48, 34, 64, 52)
+    type_size(win, '64, 52')
+    assert not win.error.text() and win.applied_region == (48, 34, 64, 52)
+    # A capture too small for the box is shown but not processed until the box is changed.
+    open_capture(win, tiny)
+    assert 'larger than the 48×40 frame' in win.error.text()
+    assert win.input_image is not None and win.applied_region is None
+    win._preprocess()
+    assert win.job is None and 'larger than the 48×40 frame' in win.error.text()
+    win.whole_frame_btn.click()
+    assert not win.error.text() and controls.configuration().region is None
+
+
+def test_gui_region_survives_restart_and_old_settings_keep_their_position(region_window, tmp_path):
+    import json
+    window, open_capture, type_size = region_window
+    path = capture_of(tmp_path, 'a.ser', 160, 120)
+    win = window(config=ReconstructionConfig(device='cpu', threads=2))
+    open_capture(win, path)
+    win._set_region((20, 40, 64, 52))
+    win.window.close()
+    prefs = tmp_path / 'prefs.json'
+    saved = json.loads(prefs.read_text())
+    assert saved['controls']['fields']['region'] == '64, 52'
+    assert saved['controls']['region_place'] == [20, 40, 160, 120]
+    win = window()
+    assert win.controls.fields['region'].text() == '64, 52'
+    open_capture(win, path)
+    assert win.applied_region == (20, 40, 64, 52) and win.controls.region_offset.text() == '-28, +6'
+    win.window.close()
+    # Earlier settings hold "x, y, width, height": the same window, so its cache still applies.
+    saved = json.loads(prefs.read_text())
+    saved['controls']['fields']['region'] = '21, 41, 64, 52'
+    del saved['controls']['region_place']
+    prefs.write_text(json.dumps(saved))
+    win = window()
+    assert win.controls.fields['region'].text() == '64, 52'
+    open_capture(win, path)
+    assert win.applied_region == (21, 41, 64, 52)
+    assert win.controls.region_place == (21, 41, 160, 120)
+    # An explicit configuration's region is placed exactly too.
+    from planetrecon.gui.controls import ConfigControls
+    controls = ConfigControls(ReconstructionConfig(region=(10, 12, 64, 52)))
+    assert controls.configuration().region == controls.place_region((160, 120)) == (10, 12, 64, 52)
+
+
+def test_batch_centres_the_size_on_each_capture(region_window, tmp_path):
+    from test_w14 import pump
+    from planetrecon.gui.app import create_app
+    window, open_capture, type_size = region_window
+    paths = [capture_of(tmp_path, 'small.ser', 160, 120), capture_of(tmp_path, 'large.ser', 320, 200)]
+    win = window(config=ReconstructionConfig(device='cpu', threads=2))
+    seen = []
+    win._processing_done, done = (lambda kind: (seen.append(win.applied_region), done(kind))), win._processing_done
+    win.controls.fields['region'].setText('64, 52')
+    (tmp_path / 'out').mkdir()
+    assert win.start_batch(paths, tmp_path / 'out')  # Blank captures fail; only the placement matters.
+    pump(create_app([]), lambda: not win.batch_active, timeout=30)
+    assert seen == [(48, 34, 64, 52), (128, 74, 64, 52)]

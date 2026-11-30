@@ -454,7 +454,7 @@ def test_new_runs_snapshot_every_processing_control(gui, tmp_path, monkeypatch):
         calls.append((path, cfg, options))
         return SimpleNamespace(snapshot_request=threading.Event(), close=lambda: None)
     monkeypatch.setattr(module, 'start_stack_job', start)
-    win.path = tmp_path/'input.ser'
+    win.path = write_ser(tmp_path/'input.ser', np.zeros((2, 48, 64), np.uint16))
     win.device.setCurrentText('auto')
     win._run()
     first = calls[-1][1]
@@ -466,7 +466,7 @@ def test_new_runs_snapshot_every_processing_control(gui, tmp_path, monkeypatch):
         stack_percent=25, frame_selection_mode='frame_count', reference_index=2, max_shift_px=9.5, cadence_s=.2, exposure_s=.1,
         ap_size=40, fourier_weighting=False, fourier_power=2.,  # This window stacks without alignment points.
         bias_path='bias.npy', dark_path='dark.npy', flat_path='flat.npy',
-        gain_e_per_adu=2.5, read_noise_e=3., saturate_adu=4000., geometry_mode='saturn', region=(8, 4, 48, 40),
+        gain_e_per_adu=2.5, read_noise_e=3., saturate_adu=4000., geometry_mode='saturn', region=(48, 40),
         reference_epoch_s=1., field_angle0_rad=5., field_rate_rad_s=2., surface_rate_rad_s=3.,
         rotation_planet='saturn', reverse_rotation=True,
         field_center_x=32., field_center_y=24., equatorial_radius_px=12., flattening=.1,
@@ -483,6 +483,9 @@ def test_new_runs_snapshot_every_processing_control(gui, tmp_path, monkeypatch):
         elif isinstance(edit, QSpinBox):
             edit.setKeyboardTracking(False)
             edit.lineEdit().setText(str(value))  # Uncommitted keyboard input.
+        elif key == 'region':
+            edit.setText('48, 40')
+            value = (8, 4, 48, 40)  # Centred on the 64×48 capture.
         else:edit.setText('' if value is None else str(value))
         if value is not None and key in win.controls.angular:value = np.radians(value)
         if value is not None and key in ('max_ram_bytes', 'max_vram_bytes'):value = int(value*1024**2)

@@ -59,11 +59,18 @@ class ConfigControls(QTabWidget):
         if config.max_vram_bytes is not None:
             self.fields['max_vram_bytes'].setText(str(config.max_vram_bytes / 1024**2))
         capture.addRow(QLabel('CPU cap includes mapped libraries; excludes this UI.\nCUDA cap excludes driver/library memory.\nSurface, combined and Saturn motion support CUDA float64.'))
-        from planetrecon.io.region import region_text
-        region = QLineEdit(region_text(config.region))
+        # Where the region lies (see place_region): None centres it. The frame it is placed on
+        # is the current capture's (width, height), None until one is read.
+        self.region_place = self.region_frame = None
+        region = QLineEdit()
         region.setPlaceholderText('Whole frame')
         self.fields['region'] = region
-        capture.addRow('Stacking region (x, y, width, height)', region)
+        capture.addRow('Stacking region (width, height)', region)
+        self.region_offset = QLabel()
+        capture.addRow('Offset from centre (x, y)', self.region_offset)
+        region.textEdited.connect(self._centre_region)
+        region.textChanged.connect(self.show_region_offset)
+        self.set_region(config.region)
         self._choice(capture, 'bayer_override', 'Raw colour override', [None, 'mono', 'RGGB', 'GRBG', 'GBRG', 'BGGR'])
         self._choice(capture, 'endian_override', 'Byte order override', [None, 'little', 'big'])
         self._choice(capture, 'endian_convention', 'SER byte-order convention', ['ecosystem', 'spec'])
@@ -363,6 +370,7 @@ class ConfigControls(QTabWidget):
         return dict(fields=read_widget_state(self.fields), geometry_auto=dict(self.geometry_auto),
                     geometry_manual=sorted(self.geometry_manual),
                     pole_flipped=self.pole_flipped,
+                    region_place=None if self.region_place is None else list(self.region_place),
                     planet_choice_manual=self.planet_choice_manual)
 
     def restore_settings(self, state):
@@ -375,6 +383,7 @@ class ConfigControls(QTabWidget):
         # it, the default is 100% and the weighting decides each frame's share.
         skip = ('stack_percent',) if 'fourier_weighting' not in state['fields'] else ()
         restore_widget_state(self.fields, state['fields'], skip=skip)
+        self._restore_region(state.get('region_place'))
         self._mode_changed()
         self._selection_mode_changed()
         self.fields['normalise_percent'].setEnabled(self.fields['normalise_brightness'].isChecked())
@@ -420,8 +429,7 @@ class ConfigControls(QTabWidget):
             elif key.endswith('_path'):
                 value = edit.text().strip() or None
             elif key == 'region':
-                from planetrecon.io.region import parse_region
-                value = parse_region(edit.text()) if edit.text().strip() else None
+                value = self.region()
             else:
                 try:
                     value = float(edit.text()) if edit.text().strip() else None
@@ -514,6 +522,63 @@ class ConfigControls(QTabWidget):
             ('Pole direction flipped by 180°. ' if flipped else 'Pole flip undone. ')
             + 'This manual orientation applies to the next run '
             'until Preprocess or Use calculated values restores the calculated geometry.')
+
+    def _centre_region(self, *_):
+        """A typed size is centred, wherever the region was dragged before."""
+        self.region_place = None
+
+    def set_region(self, region, frame=()):
+        """Set the region (x, y, width, height), or None, as chosen on ``frame`` (empty: unknown)."""
+        self.region_place = None if region is None else (*region[:2], *frame)
+        self.fields['region'].setText('' if region is None else f'{region[2]}, {region[3]}')
+        self.show_region_offset()
+
+    def region(self):
+        """The region (x, y, width, height); None for the whole frame, or a size to be centred
+        on a capture that is not known yet. ValueError for text that is not a size or a
+        region larger than the frame."""
+        from planetrecon.io.region import parse_size, place_region
+        size = parse_size(self.fields['region'].text())
+        if size is None:
+            return None
+        if self.region_frame is not None:
+            return place_region(size, self.region_frame, self.region_place)
+        return None if self.region_place is None else (*self.region_place[:2], *size)
+
+    def place_region(self, frame):
+        """Place the region on a capture's (width, height) ``frame``, None if unknown; returns it."""
+        self.region_frame = frame
+        region = self.region()
+        if region is not None:
+            if frame is not None and self.region_place is not None and len(self.region_place) == 2:
+                self.region_place = (*region[:2], *frame)
+            self.fields['region'].setText(f'{region[2]}, {region[3]}')
+        self.show_region_offset()
+        return region
+
+    def show_region_offset(self, *_):
+        from planetrecon.io.region import offset_text
+        try:
+            region = self.region()
+        except ValueError:
+            region = None
+        if region is not None and self.region_frame is not None:
+            self.region_offset.setText(offset_text(region, self.region_frame))
+        else:
+            self.region_offset.setText('Shown with a capture' if self.fields['region'].text().strip()
+                                       and self.region_frame is None else '')
+
+    def _restore_region(self, place):
+        """Adopt saved placement; settings from before it was separate hold "x, y, width, height"."""
+        from planetrecon.io.region import parse_region
+        self.region_place = None
+        if (isinstance(place, list) and len(place) in (2, 4)
+                and all(type(v) is int and v >= 0 for v in place)):
+            self.region_place = tuple(place)
+        try:
+            self.set_region(parse_region(self.fields['region'].text()))
+        except ValueError:  # A size, or blank.
+            self.show_region_offset()
 
     POSITION_KEYS = ('field_center_x', 'field_center_y', 'moon_x', 'moon_y')
 

@@ -552,7 +552,8 @@ class MainWindow:
         self.ser_min_quality.textChanged.connect(self._ser_export_buttons)
         self._export_options()
         # The region the displayed preprocessing belongs to; edits move it on commit.
-        self.applied_region = self._typed_region()
+        self.applied_region = None
+        self.region_placed = True  # False once the control's region could not be placed.
         self.region_drag = None
         self.region_grab = None
         self.controls.fields['region'].editingFinished.connect(self._region_changed)
@@ -802,14 +803,22 @@ class MainWindow:
         self.quality_plot.set_frame_count(0)
         self.controls.suggest_capture_planet(self.path)
         from planetrecon.pipeline.preprocess_cache import cache_path_for
-        cache = cache_path_for(self.path, self.applied_region)
+        try:
+            self._place_region()
+            cached = cache_path_for(self.path, self.applied_region).is_file()
+        except (OSError, ValueError, TypeError) as exc:
+            # Show the capture, so the region can be changed; processing refuses it until then.
+            self.applied_region = self.controls.region_frame = None
+            self.controls.show_region_offset()
+            self.error.setText(str(exc))
+            cached = False
         self.preprocessing_info = (
             {'status': 'unverified', 'reason': 'Loading cached preprocessing.'}
-            if cache.is_file() else
+            if cached else
             {'status': 'missing', 'reason': 'No preprocessing cache. Preprocessing starts when Stack is clicked, or when requested with Preprocess.'})
         self._refresh_preprocessing()
         # The first captured frame always replaces the previous capture's image.
-        if cache.is_file():
+        if cached:
             # Display only: processing workflows validate the cache when they use it.
             self.gpu_retry = None
             self._start(inspect_only=True, verify_cache=False)
@@ -858,9 +867,10 @@ class MainWindow:
             return
         self._stacking_controls()
         try:  # Refuse bad settings before asking, not after a long stack.
+            self._place_region()
             self.controls.configuration()
             self._check_export_settings()
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, OSError) as exc:
             self.error.setText(str(exc))
             return
         suggested = Path(self._dialog_directory()) / (self.path.stem + '-planetrecon' + self._export_extension())
@@ -931,6 +941,7 @@ class MainWindow:
         try:
             if not self.resume_check.isChecked():
                 self.controls.suggest_capture_planet(self.path)
+            self._place_region()
             cfg = self.controls.configuration()
             checkpoint_options = {}
             if not inspect_only and not preprocess_only:
@@ -1569,14 +1580,21 @@ class MainWindow:
 
     # Stacking region -------------------------------------------------------------------------------
 
-    def _typed_region(self):
-        """The region in the control, or None (whole frame, or text that is not a region)."""
-        from planetrecon.io.region import parse_region
-        text = self.controls.fields['region'].text().strip()
-        try:
-            return parse_region(text) if text else None
-        except ValueError:
-            return None
+    def _place_region(self):
+        """Place the region on this capture's frame, whose size it is centred on or offset within."""
+        self.region_placed = False
+        frame = None
+        if self.path is not None and self.controls.fields['region'].text().strip():
+            from planetrecon.io.source import open_source
+            self.controls.region_frame = None  # The last capture's frame must not refuse this one's.
+            cfg = self.controls.configuration()
+            with open_source(self.path, endian_convention=cfg.endian_convention,
+                             endian_override=cfg.endian_override, bayer_override=cfg.bayer_override,
+                             recover_complete_frames=cfg.recover_complete_frames) as source:
+                height, width = source.frame_shape()[:2]
+            frame = int(width), int(height)
+        self.applied_region = self.controls.place_region(frame)
+        self.region_placed = True
 
     def _detector_size(self):
         """(width, height) of the whole detector the Input view shows, or None before a capture loads."""
@@ -1589,28 +1607,20 @@ class MainWindow:
         return None
 
     def _set_region(self, region):
-        from planetrecon.io.region import region_text
-        self.controls.fields['region'].setText(region_text(region))
+        self.controls.set_region(region, self._detector_size() or ())
         self._region_changed()
 
     def _region_changed(self):
         """Apply the region in the control: entered positions follow its origin, and the capture's
         preprocessing for that region (its own cache) is loaded."""
-        from planetrecon.io.region import parse_region, region_text
-        field = self.controls.fields['region']
-        text = field.text().strip()
+        old, placed = self.applied_region, self.region_placed
         try:
-            region = parse_region(text) if text else None
-            size = self._detector_size()
-            if region is not None and size is not None and (region[0] + region[2] > size[0]
-                                                            or region[1] + region[3] > size[1]):
-                raise ValueError(f'The stacking region extends beyond the {size[0]}×{size[1]} frame')
-        except ValueError as exc:
+            self._place_region()
+        except (OSError, ValueError, TypeError) as exc:
             self.error.setText(str(exc))
             return
-        field.setText(region_text(region))
-        old, self.applied_region = self.applied_region, region
-        if region == old:
+        region = self.applied_region
+        if region == old and placed:
             self._draw()
             return
         self.error.clear()
@@ -1640,8 +1650,8 @@ class MainWindow:
     def _paint_region(self, get_painter, pixmap, shape):
         if self.view.currentText() != 'Input' or self.input_image is None:
             return ''
-        region = self.region_drag or self.applied_region
-        if region is None:
+        region, frame = self.region_drag or self.applied_region, self._detector_size()
+        if region is None or frame is None:
             return 'Drag a box on the Input view to stack part of the frame.'
         stride = max(1, self.input_stride)
         sx, sy = pixmap.width() / (shape[1] * stride), pixmap.height() / (shape[0] * stride)
@@ -1667,7 +1677,8 @@ class MainWindow:
             for cy in (box.top(), box.bottom()):
                 painter.drawRect(QRectF(cx - 3, cy - 3, 6, 6))
         painter.restore()
-        return f'Stacking region {w}×{h} at ({x}, {y}).'
+        from planetrecon.io.region import offset_text
+        return f'Stacking region {w}×{h}, offset ({offset_text(region, frame)}) from the centre.'
 
     REGION_GRAB_PX = 7  # Screen pixels within which an edge or corner is grabbed.
 

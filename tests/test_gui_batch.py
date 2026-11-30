@@ -284,7 +284,7 @@ def test_batch_stacks_the_chosen_region_of_every_capture(gui, tmp_path):
     output.mkdir()
     win.controls.fields['cadence_s'].setText('0.1')
     small_frames(win)
-    win.controls.fields['region'].setText('8, 6, 32, 34')
+    win.controls.fields['region'].setText('32, 34')  # Centred on each 48 px capture.
     assert win.start_batch(paths, output)
     pump(app, lambda: not win.batch_active and win.export_worker is None, timeout=30)
     assert [i.status for i in win.batch_items] == ['saved', 'saved']
@@ -295,4 +295,4 @@ def test_batch_stacks_the_chosen_region_of_every_capture(gui, tmp_path):
         assert metadata['result']['provenance']['config']['region'] == [8, 6, 32, 34]
         # Each capture's preprocessing for the region is its own cache beside it.
         assert item.source.with_name(f'{item.source.name}.region-8-6-32x34.planetrecon-preprocess.npz').is_file()
-    assert win.controls.fields['region'].text() == '8, 6, 32, 34'
+    assert win.controls.fields['region'].text() == '32, 34' and win.controls.region_offset.text() == '0, -1'

@@ -40,8 +40,48 @@ def parse_region(value):
     return x, y, w, h
 
 
-def region_text(region):
-    return '' if region is None else ', '.join(str(v) for v in region)
+def parse_size(text):
+    """(width, height) from "width, height" text, None when blank; ValueError otherwise."""
+    parts = text.translate(str.maketrans(',xX×', '    ')).split()
+    if not parts:
+        return None
+    try:
+        width, height = (int(p) for p in parts)
+    except ValueError:
+        raise ValueError('stacking region: enter width, height in whole pixels') from None
+    return parse_region((0, 0, width, height))[2:]
+
+
+def place_region(size, frame, place=None):
+    """The window (x, y, width, height) of ``size`` on a (width, height) ``frame``.
+
+    ``place`` is None to centre it, (x, y) for that origin, or (x, y, frame width, frame
+    height) for an origin chosen on that frame: kept there, and on another frame size the
+    window keeps its offset from the centre. Origins worked out here are even (the colour
+    filter pattern is kept) and the window is held within the frame.
+    """
+    if size[0] > frame[0] or size[1] > frame[1]:
+        raise ValueError(f'the {size[0]}×{size[1]} stacking region is larger than the {frame[0]}×{frame[1]} frame')
+    origin = []
+    for axis in (0, 1):
+        spare = frame[axis] - size[axis]
+        if place is None:
+            start = spare / 2
+        else:
+            start = place[axis]
+            if len(place) == 4 and place[2 + axis] != frame[axis]:
+                start += (frame[axis] - place[2 + axis]) / 2
+            elif start <= spare:
+                origin.append(start)
+                continue
+        origin.append(min(max(int(start // 2) * 2, 0), spare // 2 * 2))
+    return (*origin, *size)
+
+
+def offset_text(region, frame):
+    """The region's centre from the frame's centre as "x, y" pixels, right and down positive."""
+    return ', '.join(f'{v:+g}' if v else '0' for v in (
+        region[axis] + (region[2 + axis] - frame[axis]) / 2 for axis in (0, 1)))
 
 
 def region_suffix(region):
