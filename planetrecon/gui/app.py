@@ -382,6 +382,10 @@ class MainWindow:
                                         'Input view: drag its inside to move it, its edges or corners to resize it.')
         self.whole_frame_btn.clicked.connect(lambda: self._set_region(None))
         toolbar.addWidget(self.whole_frame_btn)
+        self.recentre_btn = QPushButton('Recentre')
+        self.recentre_btn.setToolTip('Move the stacking region back to the centre of the frame, keeping its size.')
+        self.recentre_btn.clicked.connect(self._recentre_region)
+        toolbar.addWidget(self.recentre_btn)
         body.addLayout(toolbar)
         class ResultCanvas(QScrollArea):
             def resizeEvent(self, event):
@@ -606,6 +610,7 @@ class MainWindow:
         self.cancel_btn.setEnabled(processing and self.cancel_started is None)
         self.cancel_save_btn.setEnabled(self.export_worker is not None)
         self._ser_export_buttons()
+        self._region_buttons()
         # The chosen destination and its extension belong to these settings.
         export_fixed = self.batch_active or self.batch_saving or self.stack_output is not None
         for edit in (self.encoding, self.save_black, self.save_white, self.save_gamma, self.save_coverage):
@@ -1595,6 +1600,7 @@ class MainWindow:
             frame = int(width), int(height)
         self.applied_region = self.controls.place_region(frame)
         self.region_placed = True
+        self._region_buttons()
 
     def _detector_size(self):
         """(width, height) of the whole detector the Input view shows, or None before a capture loads."""
@@ -1609,6 +1615,17 @@ class MainWindow:
     def _set_region(self, region):
         self.controls.set_region(region, self._detector_size() or ())
         self._region_changed()
+
+    def _recentre_region(self):
+        if self._region_busy():
+            return
+        self.controls.region_place = None
+        self._region_changed()
+        self._save_settings()  # The size, whose edits save the settings, is unchanged.
+
+    def _region_buttons(self):
+        """A region that was never placed is already centred."""
+        self.recentre_btn.setEnabled(self.controls.region_place is not None and not self._region_busy())
 
     def _region_changed(self):
         """Apply the region in the control: entered positions follow its origin, and the capture's

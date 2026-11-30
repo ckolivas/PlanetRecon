@@ -390,7 +390,7 @@ the model places the sky, field turn and camera drift included; see `docs/moons.
 **Stacking region** stacks only part of the detector. Drag a box on the **Input** view
 (the whole first frame); drag inside it to move it and its edges or corners to resize it.
 It snaps to even pixels, so a colour filter pattern is unchanged. **Whole frame** clears
-it. Typing its width, height in the Capture tab centres it on the frame, to the nearest
+it, and **Recentre** moves it back to the centre of the frame at the same size. Typing its width, height in the Capture tab centres it on the frame, to the nearest
 even pixel; typed before a capture is open, it is centred on the one opened, and Batch
 centres it on each capture. The Capture tab and the Input view report the offset of the
 box's centre from the frame's (x, y, right and down positive). A dragged box keeps that

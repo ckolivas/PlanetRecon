@@ -335,6 +335,44 @@ def test_gui_typed_size_is_centred_and_a_dragged_one_keeps_its_offset(region_win
     assert not win.error.text() and controls.configuration().region is None
 
 
+def test_gui_recentre_button_keeps_the_size(region_window, tmp_path):
+    import json
+    window, open_capture, type_size = region_window
+    win = window(config=ReconstructionConfig(device='cpu', threads=2))
+    controls, button = win.controls, win.recentre_btn
+    assert not button.isEnabled()  # Whole frame.
+    open_capture(win, capture_of(tmp_path, 'a.ser', 160, 120))
+    win._set_region((20, 40, 64, 52))
+    assert button.isEnabled() and controls.region_offset.text() == '-28, +6'
+    # An entered position stays on the same detector pixel.
+    controls.fields['field_center_x'].setText('30.0')
+    controls.geometry_manual.add('field_center_x')
+    button.click()
+    assert win.applied_region == controls.configuration().region == (48, 34, 64, 52)
+    assert controls.fields['region'].text() == '64, 52' and controls.region_offset.text() == '0, 0'
+    assert float(controls.fields['field_center_x'].text()) == pytest.approx(30 + 20 - 48)
+    assert not button.isEnabled()
+    assert json.loads((tmp_path / 'prefs.json').read_text())['controls']['region_place'] is None
+    # A box dragged to the exact centre becomes a centred one, and that is saved too.
+    win._set_region((48, 34, 64, 52))
+    assert button.isEnabled()
+    button.click()
+    assert win.applied_region == (48, 34, 64, 52) and not button.isEnabled()
+    assert json.loads((tmp_path / 'prefs.json').read_text())['controls']['region_place'] is None
+    # Like dragging, it waits for processing to finish.
+    win._set_region((20, 40, 64, 52))
+    win.run_stage = 'stack'
+    win._buttons()
+    assert not button.isEnabled()
+    win._recentre_region()
+    assert win.applied_region == (20, 40, 64, 52) and controls.region_place == (20, 40, 160, 120)
+    win.run_stage = None
+    win._buttons()
+    assert button.isEnabled()
+    win.whole_frame_btn.click()
+    assert not button.isEnabled()
+
+
 def test_gui_region_survives_restart_and_old_settings_keep_their_position(region_window, tmp_path):
     import json
     window, open_capture, type_size = region_window
