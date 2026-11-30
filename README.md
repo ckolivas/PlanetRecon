@@ -501,8 +501,9 @@ QT_QPA_PLATFORM=offscreen dist/planetrecon/planetrecon gui-smoke --out /tmp/plan
 ```
 
 Each invocation uses a fresh directory containing a tiny Bayer SER, float TIFF,
-metadata, a window screenshot and `smoke.json`. The test verifies raw-CFA validity
-and reversibly scaled float values. This local Linux smoke does not certify clean target
+metadata, a window screenshot and `smoke.json`. It cancels, restarts, resumes and saves a
+stack of a small disc, and verifies that every missing Bayer colour sample was completed
+and that the saved float values scale back to the result. This local Linux smoke does not certify clean target
 systems or Windows/macOS builds. W15 large-input/AVI work is the next independent
 application step; W02/W03 scientific qualification remains outstanding.
 

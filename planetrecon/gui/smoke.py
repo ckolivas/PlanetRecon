@@ -17,7 +17,10 @@ from planetrecon.reconstruction import ReconstructionConfig
 def run_smoke(directory: Path, device: str = "cpu") -> int:
     directory = Path(directory) / ('gui-' + uuid.uuid4().hex[:12])
     directory.mkdir(parents=True)
-    frame = (300 + np.arange(16*24).reshape(16,24)).astype(np.uint16)
+    # Screening keeps only frames showing a target: a textured disc on dark sky.
+    y, x = np.indices((48, 64))
+    disc = 1 / (1 + np.exp(np.hypot(x - 32, y - 24) - 14))
+    frame = (100 + disc*(2000 + 200*np.cos(x/2) + 200*np.sin(y/3))).astype(np.uint16)
     source = write_ser(directory/'fixture.ser', np.stack([frame]*4), color_id=COLOR_RGGB)
     app = create_app(['planetrecon-gui-smoke'])
     win = MainWindow(source, ReconstructionConfig(device=device, threads=2, batch_frames=1))
@@ -63,7 +66,11 @@ def run_smoke(directory: Path, device: str = "cpu") -> int:
                 if device == "gpu" and win.last_result.backend != "cuda":
                     raise RuntimeError("GPU smoke fell back instead of exercising CUDA")
                 assert win.last_result.n_used == 4 and not win.last_result.incomplete
-                assert win.last_result.image.shape == (16,24,3)
+                assert win.last_result.image.shape == (*frame.shape, 3)
+                # Unshifted Bayer frames sample one colour per pixel; the other two are completed.
+                filled = win.last_result.provenance['rgb_completion']['filled_channel_samples']
+                assert filled == 2*frame.size and win.last_result.validity.all()
+                outcome['filled_colour_samples'] = filled
                 phase = 'resume'
                 win.resume_check.setChecked(True)
                 win._run()
@@ -90,7 +97,7 @@ def run_smoke(directory: Path, device: str = "cpu") -> int:
                 expected = (win.last_result.image - mapping['black']) / (mapping['white'] - mapping['black'])
                 np.testing.assert_array_equal(actual[valid], expected[valid].astype(np.float32))
                 assert np.isnan(actual[~valid]).all()
-                outcome.update(n_used=4, shape=[16,24,3], encoding='tiff32', backend=win.last_result.backend,
+                outcome.update(n_used=4, shape=[*frame.shape, 3], encoding='tiff32', backend=win.last_result.backend,
                                invalid_samples=int((~valid).sum()))
                 finish()
         except Exception as exc:
