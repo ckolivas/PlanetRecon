@@ -793,12 +793,14 @@ class MoonStack:
 
 
 def setup(indices, read, correlate, reference, max_shift, times, t_out, *, real_time=True,
-          points=(), point_reach=0., progress=None, check_cancel=None, plan=None, known_shifts=None):
+          points=(), point_reach=0., progress=None, check_cancel=None, plan=None, known_shifts=None,
+          offset=(0., 0.)):
     """Find and calibrate moons from up to MOON_FRAMES of ``indices``, registered by translation.
 
     ``read(index)`` returns (measurement plane as a NumPy array, registration
     plane for ``correlate``). ``plan`` (optional) is told each pass's reading
-    order first, e.g. to read ahead. Returns (moons, summary).
+    order first, e.g. to read ahead. Shifts are limited to ``max_shift`` about ``offset``
+    (``centring.Centring.offset``). Returns (moons, summary).
     """
     cached = {} if known_shifts is None else {int(k): v for k, v in known_shifts.items()}
 
@@ -809,7 +811,8 @@ def setup(indices, read, correlate, reference, max_shift, times, t_out, *, real_
         else:
             s = correlate(reference, registration)
             cached[index] = s
-        if s is None or not np.all(np.isfinite(s)) or max(abs(float(v)) for v in s) > max_shift:
+        if s is None or not np.all(np.isfinite(s)) or max(
+                abs(float(v) - o) for v, o in zip(s, offset)) > max_shift:
             return plane, None
         return plane, Placement.of((float(s[0]), float(s[1])))
     return setup_placed(indices, place, times, t_out, real_time=real_time, points=points,

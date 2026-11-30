@@ -268,6 +268,7 @@ def test_saturn_setup_reports_all_missing_values_and_accepts_signed_zero():
     ReconstructionConfig().require_saturn_geometry()
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('opening', [.08, -.18, .4])
 @pytest.mark.parametrize('mode', ['mono', 'RGB', 'RGGB'])
 def test_identity_stack_preserves_overlap_brightness_and_globe_coverage(opening, mode):

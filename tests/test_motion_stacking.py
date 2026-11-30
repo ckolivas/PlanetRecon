@@ -42,6 +42,7 @@ def test_reference_without_timestamps_and_sparse_screening():
     assert plan['time_basis'] == 'frame index'
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('mode', ['field', 'surface', 'combined', 'saturn'])
 def test_stack_motion_reference_cutoff_and_resume(tmp_path, mode):
     from planetrecon.io.ser import SERSource

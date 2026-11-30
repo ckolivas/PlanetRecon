@@ -263,7 +263,8 @@ class TorchAlignmentPoints:
         return self.displacements(torch.as_tensor(frame, device=self.device)[None], [global_shift])[0]
 
 
-def device_template(reference, indices, read_plane, correlate, max_shift, *, should_cancel=None, progress=None):
+def device_template(reference, indices, read_plane, correlate, max_shift, *, should_cancel=None, progress=None,
+                    centring=None):
     """Device equivalent of ``local_align.build_template`` (planes may be tensors)."""
     ref = torch.tensor(np.asarray(reference, dtype=np.float64), device='cuda:0')
     h, w = ref.shape
@@ -285,7 +286,7 @@ def device_template(reference, indices, read_plane, correlate, max_shift, *, sho
         total.add_(sample(frame, yy + shift[1], xx + shift[0]))
         weight.add_(sample(ones, yy + shift[1], xx + shift[0]))
         used += 1
-    return _anchored_template(reference, ref, total, weight, used, correlate, max_shift)
+    return _anchored_template(reference, ref, total, weight, used, correlate, max_shift, centring)
 
 
 def pulled_sums(groups):
@@ -311,7 +312,7 @@ def pulled_sums(groups):
     return total, weight
 
 
-def device_template_groups(reference, groups, correlate, max_shift):
+def device_template_groups(reference, groups, correlate, max_shift, centring=None):
     """``device_template`` of (indices, planes, global shifts) groups aligned to ``reference``."""
     ref = torch.tensor(np.asarray(reference, dtype=np.float64), device='cuda:0')
     h, w = ref.shape
@@ -325,11 +326,11 @@ def device_template_groups(reference, groups, correlate, max_shift):
     total, weight = pulled_sums(fields())
     if total is None:
         total = weight = torch.zeros_like(ref)
-    return _anchored_template(reference, ref, total, weight, used[0], correlate, max_shift)
+    return _anchored_template(reference, ref, total, weight, used[0], correlate, max_shift, centring)
 
 
-def _anchored_template(reference, ref, total, weight, used, correlate, max_shift):
-    """The aligned mean re-centred on the reference frame's origin (as ``local_align.build_template``)."""
+def _anchored_template(reference, ref, total, weight, used, correlate, max_shift, centring=None):
+    """The aligned mean on the reference frame's origin or centred grid (as ``local_align.build_template``)."""
     h, w = ref.shape
     yy, xx = torch.meshgrid(torch.arange(h, device=ref.device, dtype=torch.float64),
                             torch.arange(w, device=ref.device, dtype=torch.float64), indexing='ij')
@@ -339,6 +340,9 @@ def _anchored_template(reference, ref, total, weight, used, correlate, max_shift
     origin = correlate(reference, template)
     if not np.isfinite(origin).all() or max(abs(v) for v in origin) > max_shift:
         raise ValueError('Local template origin is unreliable; use global alignment.')
+    if centring is not None:
+        origin = centring.place(template.cpu().numpy(), origin)
+        ref = torch.tensor(centring.moved(np.asarray(reference, dtype=np.float64)), device=ref.device)
     observed = (weight > 0).to(torch.float64)
     anchored = sample(template * observed, yy + origin[1], xx + origin[0])
     support = sample(observed, yy + origin[1], xx + origin[0])

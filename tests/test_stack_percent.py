@@ -43,6 +43,7 @@ def test_invalid_percentage_rejected(value):
         config(stack_percent=value)
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_best_percent_reduces_seeing_blur_without_sharpening_and_reuses_cache(tmp_path):
     path, truth = capture(tmp_path)
     with SERSource(path) as source:

@@ -116,6 +116,7 @@ def test_globe_render_adjoint_via_composed_warp():
     assert warp_adjoint_error(model, src, ref, (36, 36), rng) < 1e-11
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_zero_motion_matches_mean_stack():
     frames = np.stack([_spot(20, 22) + 0.2 * _spot(30, 12, sy=5, sx=3) for _ in range(4)])
     src = ArraySource(frames, color_mode="mono", bit_depth=32, timestamps=np.arange(4, dtype=float))
@@ -136,6 +137,7 @@ def test_zero_motion_matches_mean_stack():
     assert err < 1e-6
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_field_only_recovers_common_view():
     h = w = 48
     truth = _spot(18, 30, h, w) + 0.5 * _spot(32, 16, h, w, sy=4, sx=2.5)

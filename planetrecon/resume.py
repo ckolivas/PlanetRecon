@@ -7,6 +7,7 @@ import tempfile
 
 import numpy as np
 
+from planetrecon.pipeline.centring import valid_state
 from planetrecon.pipeline.provenance import capture_provenance
 
 SCHEMA='planetrecon-baseline-state-2'
@@ -79,6 +80,7 @@ def save(path,identity,state,*,geometry=False,should_cancel=None):
         'arrays':[name for name in names+MOON_ARRAYS if state.get(name) is not None]
                  +([FRAME_QUALITY] if state.get(FRAME_QUALITY) is not None else []),
         'moons':state.get('moons'),
+        'centring':state.get('centring'),
         'execution_history':state.get('execution_history',['cpu']),
         'warnings':state.get('warnings',[])}
     if should_cancel is not None and should_cancel():
@@ -131,6 +133,9 @@ def load(path,expected,shape,n_frames,bayer,*,geometry=False,bins=0):
                                     or not np.isfinite(arr).all() or ('weight' in name and (arr<0).any())):
                 raise ValueError(f'invalid state checkpoint array {name}')
             state[name]=arr
+    if not valid_state(meta.get('centring')):
+        raise ValueError('invalid state checkpoint centring')
+    state['centring']=meta.get('centring')
     for key in ('n_used','n_rejected','next_index'):
         value=meta.get(key)
         if type(value) is not int or not 0<=value<=n_frames:

@@ -43,6 +43,32 @@ def float64_registration(request, monkeypatch):
     monkeypatch.setattr(precision, 'GLOBE_MAP', torch.float64)
 
 
+def _keep_reference_grid(monkeypatch):
+    import planetrecon.pipeline.centring as centring
+
+    class ReferenceGrid(centring.Centring):
+        def __init__(self, enabled=True):
+            super().__init__(False)
+    monkeypatch.setattr(centring, 'Centring', ReferenceGrid)
+
+
+@pytest.fixture
+def reference_grid(monkeypatch):
+    """Stacks keep the reference frame's own grid, for comparison with a truth at known pixels.
+
+    Production stacks are centred on their target (pipeline.centring, tests/test_centring.py).
+    """
+    _keep_reference_grid(monkeypatch)
+
+
+@pytest.fixture(scope='module')
+def module_reference_grid():
+    """``reference_grid`` for a whole module, including its module-scoped fixtures."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        _keep_reference_grid(monkeypatch)
+        yield
+
+
 # Known failures, skipped by default (``--run-known-failures`` runs them). Keyed by
 # test id; a parametrised id covers only that case, a bare function name every case.
 _GEOMETRY = ('geometry modes are deferred (only none geometry is in use); automatic field-rate and '

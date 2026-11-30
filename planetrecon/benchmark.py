@@ -68,6 +68,8 @@ def raw_residual(source,result,indices,config):
     ref=source.read_raw(result.provenance['reference_index'])
     refplane=_alignment_plane(ref,color)
     labels=cfa_labels(*ref.shape[:2],color) if is_bayer(color) else None
+    # Stack pixel p shows reference-frame position p + offset.
+    ox,oy=result.provenance.get('centring',{}).get('offset_px',(0.,0.))
     error=energy=0.
     count=frames=0
     for index in indices:
@@ -75,7 +77,7 @@ def raw_residual(source,result,indices,config):
         dx,dy=phase_correlation_shift(refplane,_alignment_plane(raw,color))
         if abs(dx)>config.max_shift_px or abs(dy)>config.max_shift_px:
             continue
-        offsets=(dy,dx,0) if result.image.ndim==3 else (dy,dx)
+        offsets=(dy+oy,dx+ox,0) if result.image.ndim==3 else (dy+oy,dx+ox)
         pred=shift(result.image,offsets,order=1,prefilter=False,mode='grid-constant')
         valid=shift(result.validity.astype(float),offsets,order=1,prefilter=False,mode='grid-constant') > 1-1e-9
         if labels is not None:

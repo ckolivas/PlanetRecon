@@ -152,6 +152,7 @@ def field_seeing_capture(tmp_path, n=8, colour='mono'):
     return path, cfg
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_field_alignment_points_correct_seeing_against_derotated_truth(tmp_path):
     from planetrecon.io.ser import SERSource
     from planetrecon.pipeline.baseline import stack_source

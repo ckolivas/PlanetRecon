@@ -10,6 +10,9 @@ from planetrecon.pipeline.baseline import stack_source
 from planetrecon.pipeline.preprocess_cache import preprocess_source
 from planetrecon.reconstruction import ReconstructionConfig
 
+# Moons are compared with the scene at its own pixels; tests/test_centring.py centres them.
+pytestmark = pytest.mark.usefixtures('module_reference_grid')
+
 H, W = 110, 280
 N = 240
 BRIGHT = (30., 150.)
@@ -57,7 +60,7 @@ def capture(tmp_path, *, tilt=1.5, faint=12., seed=3, kind='mono', hot=None):
 
 
 @pytest.fixture(scope='module')
-def stacks(tmp_path_factory):
+def stacks(tmp_path_factory, module_reference_grid):
     path = capture(tmp_path_factory.mktemp('moons'))
     with SERSource(path) as source:
         preprocess_source(source, config())

@@ -13,6 +13,7 @@ from planetrecon.pipeline.ring_align import RingRegistration
 from test_ring_registration import config, fixed_rings, source  # noqa: F401 (fixture)
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('colour', ['mono', 'RGGB', 'GRBG', 'GBRG', 'BGGR'])
 @pytest.mark.parametrize('rate', [-.03, .03, 1e-9])
 def test_field_and_spin_drift_preserves_stationary_stack(colour, rate):

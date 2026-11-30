@@ -8,6 +8,7 @@ import time
 from typing import Callable
 from dataclasses import replace
 from functools import partial
+from itertools import islice
 
 import numpy as np
 
@@ -248,6 +249,7 @@ def _stack_source(
         raise ValueError("stack requires frames of at least 5 by 5 pixels")
     if config.reference_index >= n:
         raise ValueError("reference_index is outside the capture")
+    bit_depth = meta.bit_depth
     units = "e-" if calibration and calibration.gain_e_per_adu is not None else meta.units
     bayer = is_bayer(color)
     demosaic = PreparedBilinearDemosaic((h, w), color) if bayer else None
@@ -272,6 +274,21 @@ def _stack_source(
     bin_accum = np.zeros((n_bins,) + accum.shape) if n_bins else None
     bin_weight = np.zeros((n_bins,) + weight.shape) if n_bins else None
 
+    from planetrecon.pipeline.ap_align import within_shift
+    from planetrecon.pipeline.centring import VERSION as CENTRING_VERSION, Centring, spread
+    centring = Centring(not config.surface_target)
+
+    def usable_frame(raw):
+        """The calibrated frame, or None when it has non-finite samples or too many saturated ones."""
+        if (raw.dtype.kind not in 'ui' and not np.all(np.isfinite(raw))) or (
+                config.reject_saturated and _saturated(raw, bit_depth)):
+            return None
+        calibrated, cal_info = apply_calibration(raw, calibration)
+        if ((calibration is not None or raw.dtype.kind not in 'ui') and not np.all(np.isfinite(calibrated))) or (
+                config.reject_saturated and cal_info["saturated"]):
+            return None
+        return calibrated
+
     reference = None
     reference_index = None
     chosen_reference = (config.reference_index if config.reference_index else
@@ -286,6 +303,7 @@ def _stack_source(
         reference_index = chosen_reference
     n_used = 0
     n_rejected = 0
+    cancelled = False
     # Quality of each accumulated frame (NaN otherwise) for the stack summary;
     # None after resuming a checkpoint that predates the record.
     frame_quality = np.full(n, np.nan)
@@ -295,9 +313,7 @@ def _stack_source(
         warnings.extend(meta.extras["warnings"].value)
     if report.fallback:
         warnings.append(report.reason)
-    bit_depth = meta.bit_depth
     seq = 0
-    cancelled = False
 
     snapshot_provenance = capture_provenance(source, config, calibration)
     snapshot_provenance["preprocessing_cache"] = cache_status
@@ -324,8 +340,11 @@ def _stack_source(
         if config.moon_stacking and not config.surface_target:
             from planetrecon.pipeline.moons import VERSION as MOON_VERSION
             state_identity['moon_stacking_version'] = MOON_VERSION
+        if centring.enabled:
+            state_identity['centring_version'] = CENTRING_VERSION
     if resume_from is not None:
         restored = resume.load(resume_from, state_identity, accum.shape, n, bayer, bins=n_bins)
+        centring.restore(restored['centring'])
         bin_accum, bin_weight = restored['bin_accum'], restored['bin_weight']
         accum, weight = restored["accum"], restored["weight"]
         reference, reference_index = restored["reference"], restored["reference_index"]
@@ -380,6 +399,21 @@ def _stack_source(
 
     prepare_reference()
 
+    def stop_requested():
+        return should_cancel is not None and bool(should_cancel())
+
+    if reference is None:
+        # Without screening, the first valid frame is the fixed reference.
+        for index in range(next_index, n):
+            if stop_requested():
+                cancelled = True
+                break
+            calibrated = usable_frame(reader.read_raw(index))
+            if calibrated is not None:
+                reference, reference_index = alignment_plane(calibrated, color), index
+                prepare_reference()
+                break
+
     local_matcher = None
     local_selection = None
     if config.local_alignment:
@@ -429,13 +463,14 @@ def _stack_source(
                 reference = refined_reference(reference, candidates, read_plane, backend.phase_correlation,
                                               config.max_shift_px, size=config.ap_size,
                                               use_cuda=backend.name == 'cuda', should_cancel=should_cancel,
-                                              progress=setup_progress, plan=reader.expect, groups=frame_groups())
+                                              progress=setup_progress, plan=reader.expect, groups=frame_groups(),
+                                              centring=centring)
             except RuntimeError as exc:
                 cpu_fallback(exc)
                 reference = refined_reference(reference, candidates, read_plane, backend.phase_correlation,
                                               config.max_shift_px, size=config.ap_size,
                                               should_cancel=should_cancel, progress=setup_progress,
-                                              plan=reader.expect)
+                                              plan=reader.expect, centring=centring)
             prepare_reference()
         detail = snapshot_provenance['local_alignment']
         local_matcher = AlignmentPoints(reference, size=config.ap_size, should_cancel=should_cancel)
@@ -445,11 +480,12 @@ def _stack_source(
                 if groups is not None:
                     local_matcher.calibrate_groups(groups.aligned(
                         reference, calibration_indices(np.flatnonzero(selection.accepted)), config.max_shift_px,
-                        message='cancelled during alignment point registration'))
+                        offset=centring.offset, message='cancelled during alignment point registration'))
                     return
                 local_matcher.calibrate(calibration_samples(np.flatnonzero(selection.accepted), read_plane,
                                                             backend.phase_correlation, reference,
-                                                            config.max_shift_px, plan=reader.expect))
+                                                            config.max_shift_px, plan=reader.expect,
+                                                            offset=centring.offset))
             local_matcher.use_cuda = backend.name == 'cuda'
             try:
                 calibrate()
@@ -460,7 +496,9 @@ def _stack_source(
                 calibrate()
         detail.update(local_matcher.provenance, template_frames=len(candidates),
                       template='best selected frames averaged after global alignment, then again after '
-                               'alignment-point registration to that mean; origin anchored to the best frame')
+                               'alignment-point registration to that mean; '
+                               + ('target centred on the frame' if centring.reason is None else
+                                  'origin anchored to the best frame'))
         if not local_matcher.layers:
             warnings.append('No bright, textured region fits an alignment point; using global alignment.')
         screened = np.flatnonzero(reference_selection.accepted)
@@ -535,68 +573,6 @@ def _stack_source(
     moon_stack = None
     moon_state = None  # Checkpointed moon definitions; None when moons were not looked for.
     pending_moons = {}
-    if not config.moon_stacking:
-        snapshot_provenance['moons'] = {'enabled': False}
-    elif config.surface_target:
-        # Craters and peaks are compact bright sources too; there is no planet beside the moons.
-        snapshot_provenance['moons'] = {'enabled': True, 'skipped': 'the surface fills the frame'}
-    elif selection is None or reference is None:
-        snapshot_provenance['moons'] = {'enabled': True, 'skipped': 'needs preprocessing to choose a reference'}
-    else:
-        from planetrecon.pipeline import moons as moon_module
-        times, real_time = moon_module.frame_times(source)
-        t_out = .5 * (times[0] + times[-1])
-        channels = 3 if rgb else 1
-        if restored is not None and restored.get('moons') is not None:
-            moon_stack = moon_module.MoonStack(
-                [moon_module.Moon.from_dict(m) for m in restored['moons']['moons']], (h, w), channels, times,
-                t_out, bayer=color if bayer else None, accum=restored['moon_accum'], weight=restored['moon_weight'],
-                counts=restored['moons'].get('counts'))
-            moon_summary = restored['moons'].get('summary', {})
-        else:
-            def read_moon_plane(index):
-                raw = reader.read_raw(index)
-                if backend.name == 'cuda' and (colour_registration or not bayer):
-                    # The device registration plane is the stack's alignment plane here.
-                    image = raw if calibration is None else apply_calibration(raw, calibration)[0]
-                    registration = backend.registration_plane(image, color)
-                    return registration.double().cpu().numpy(), registration
-                calibrated, _ = apply_calibration(raw, calibration)
-                plane = np.asarray(alignment_plane(calibrated, color), dtype=np.float64)
-                return plane, plane
-
-            def find_moons():
-                points = local_matcher.centres if local_matcher is not None and local_matcher.layers else ()
-                return moon_module.setup(
-                    np.flatnonzero(local_selection.global_mask if local_selection is not None
-                                   else selection.accepted), read_moon_plane, backend.phase_correlation, reference,
-                    config.max_shift_px, times, t_out, real_time=real_time, points=points,
-                    point_reach=.75 * config.ap_size, progress=setup_progress,
-                    check_cancel=check_cancel, plan=reader.expect,
-                    known_shifts=local_selection.shifts if local_selection is not None else None)
-
-            def check_cancel():
-                if should_cancel is not None and should_cancel():
-                    raise InterruptedError('stack cancelled while finding moons')
-            try:
-                found, moon_summary = find_moons()
-            except RuntimeError as exc:
-                cpu_fallback(exc)
-                found, moon_summary = find_moons()
-            moon_stack = moon_module.MoonStack(found, (h, w), channels, times, t_out,
-                                               bayer=color if bayer else None)
-        moon_state = {**moon_stack.state(), 'summary': moon_summary}
-        if not moon_stack.moons:
-            moon_stack = None
-        snapshot_provenance['moons'] = {
-            'enabled': True, 'version': moon_module.VERSION, 'method': moon_module.METHOD,
-            'time_unit': 's' if real_time else 'frame', **moon_summary,
-            'stacked': len(moon_stack.moons) if moon_stack is not None else 0,
-            # Output positions (pixel indices, y then x) known before stacking, so progress
-            # previews can point to the moons too.
-            'positions_px': [] if moon_stack is None else [
-                {'output_position_px': [round(m.y, 3), round(m.x, 3)],
-                 'planet_registered_fwhm_px': m.detail.get('planet_registered_fwhm_px')} for m in moon_stack.moons]}
 
     def moon_contributions(index, calibrated, plane, global_shift, score):
         if moon_stack is None:
@@ -695,8 +671,7 @@ def _stack_source(
             sub = planes if len(missing) == len(kept) else planes[torch.as_tensor(missing, device=planes.device)]
             for k, found in zip(missing, backend.phase_correlations(reference, sub)):
                 kept[k][2] = found
-        good = [k for k, (_, _, shift) in enumerate(kept) if np.all(np.isfinite(shift))
-                and abs(shift[0]) <= config.max_shift_px and abs(shift[1]) <= config.max_shift_px]
+        good = [k for k, (_, _, shift) in enumerate(kept) if within_shift(shift, config.max_shift_px, centring.registration_offset)]
         if not good:
             return set(), None
         if len(good) < len(kept):
@@ -718,7 +693,7 @@ def _stack_source(
             parts.append(ncc.reshape(-1).to(torch.float64))
         plan = None
         if moon_stack is not None:
-            plan = moon_stack.plan([(index, shift) for (index, _, _), shift in zip(kept, shifts)], (h, w))
+            plan = moon_stack.plan([(index, centring.pulled(shift)) for (index, _, _), shift in zip(kept, shifts)], (h, w))
             parts.append(moon_stack.device_windows(
                 planes, plan, upload=lambda a: device_sums.stage.upload(('moons', device_sums.groups % 2), a)))
         sizes = [len(part) for part in parts]
@@ -736,7 +711,7 @@ def _stack_source(
             select = torch.as_tensor(rows, device='cuda:0')
             images = images[select]
             ncc_host = ncc_host[rows] if points else None
-        fields = matcher.solve(ncc_host, [shifts[k] for k in rows])
+        fields = centring.pulled(matcher.solve(ncc_host, [shifts[k] for k in rows]))
         if device_sums.kernels is not None:
             from planetrecon.detector import BAYER_PATTERNS
             labels = ([["RGB".index(c) for c in row] for row in BAYER_PATTERNS[color]] if bayer else None)
@@ -794,16 +769,11 @@ def _stack_source(
         return host[0], [(b, host[j + 1]) for j, b in enumerate(order)]
 
     def process_frame(item):
-        nonlocal reference, reference_index
         index, raw = item
         if selection is not None and not selection.accepted[index]:
             return None
-        if (raw.dtype.kind not in 'ui' and not np.all(np.isfinite(raw))) or (
-                config.reject_saturated and _saturated(raw, bit_depth)):
-            return None
-        calibrated, cal_info = apply_calibration(raw, calibration)
-        if ((calibration is not None or raw.dtype.kind not in 'ui') and not np.all(np.isfinite(calibrated))) or (
-                config.reject_saturated and cal_info["saturated"]):
+        calibrated = usable_frame(raw)
+        if calibrated is None:
             return None
         if colour_registration and backend.name != 'cuda':
             plane = _alignment_plane(demosaic(calibrated), 'RGB')
@@ -816,26 +786,23 @@ def _stack_source(
                 plane = alignment_plane(calibrated, color)
         else:
             plane = alignment_plane(calibrated, color)
-        if reference is None:
-            reference = plane
-            reference_index = int(index)
-            prepare_reference()
-            shift = (0.0, 0.0)
-        elif local_selection is not None and int(index) in local_selection.shifts:
+        if local_selection is not None and int(index) in local_selection.shifts:
             shift = local_selection.shifts[int(index)]
+        elif int(index) == reference_index and local_matcher is None:
+            shift = (0., 0.)  # The reference frame itself.
         else:
             try:
                 shift = backend.phase_correlation(reference, plane)
             except RuntimeError as exc:
                 cpu_fallback(exc)
                 shift = backend.phase_correlation(reference, plane)
-        if not np.all(np.isfinite(shift)) or abs(shift[0]) > config.max_shift_px or abs(shift[1]) > config.max_shift_px:
+        if not within_shift(shift, config.max_shift_px, centring.registration_offset):
             return None
         score = max(selection.measurements[index, 0] if selection is not None else laplacian_score(plane), 1e-12)
         if not np.isfinite(score):
             return None
         pending_quality[int(index)] = score
-        moon_contributions(index, calibrated, plane, shift, score)
+        moon_contributions(index, calibrated, plane, centring.pulled(shift), score)
         if local_matcher is not None:
             if local_matcher.use_cuda != (backend.name == 'cuda'):
                 local_matcher.use_cuda = backend.name == 'cuda'
@@ -849,6 +816,7 @@ def _stack_source(
                 cpu_fallback(exc)
                 local_matcher.use_cuda = False
                 shift = local_matcher.displacement(plane, shift)
+        shift = centring.pulled(shift)
         projected = None
         if backend.name == 'cuda':
             try:
@@ -858,7 +826,7 @@ def _stack_source(
                 if hasattr(shift, 'detach'):
                     local_matcher.release_cuda()
                     local_matcher.use_cuda = False
-                    shift = local_matcher.displacement(plane, global_shift)
+                    shift = centring.pulled(local_matcher.displacement(plane, global_shift))
         if projected is None and local_matcher is not None:
             projected = cpu_backproject(calibrated, shift, color)
         if projected is not None:
@@ -897,6 +865,140 @@ def _stack_source(
         _add_products(terms, config.threads)
 
     from planetrecon.pipeline.cpu_pool import CPUFramePool
+
+    def pilot_stack():
+        """(accum, weight) of a spread sample of frames, contributed as the stack's are; None when cancelled."""
+        indices = spread(np.arange(n) if selection is None else np.flatnonzero(selection.accepted))
+        frames = ((int(index), reader.read_raw(int(index))) for index in indices)
+        pilot_accum, pilot_weight = np.zeros_like(accum), np.zeros_like(weight)
+
+        def progress(before, done):
+            if before // 25 != done // 25:
+                setup_progress('Measuring the target centre', done, len(indices))
+        if device_sums is not None and backend.name == 'cuda':
+            reader.expect(indices)
+            try:
+                for start in range(0, len(indices), group_frames):
+                    if stop_requested():
+                        return None
+                    _, payload = device_group(list(islice(frames, group_frames)))
+                    pairs = [] if payload is None else [pair for pair in payload[2] if pair[1] == device_sums.main]
+                    if pairs:
+                        device_sums.add(payload[0], payload[1], pairs)
+                    progress(start, min(start + group_frames, len(indices)))
+                device_sums.flush_main(pilot_accum, pilot_weight)
+                return pilot_accum, pilot_weight
+            except RuntimeError as exc:
+                device_sums.discard()  # Pilot sums must not reach the stack's in the fallback.
+                local_matcher.release_cuda()
+                local_matcher.use_cuda = False
+                cpu_fallback(exc)
+                pilot_accum, pilot_weight = np.zeros_like(accum), np.zeros_like(weight)
+                frames = ((int(index), reader.read_raw(int(index))) for index in indices)
+            finally:
+                device_sums.discard()
+        reader.expect(indices)
+        with CPUFramePool(config, shape, len(indices), enabled=backend.name == 'cpu',
+                          should_cancel=should_cancel) as pool:
+            if local_matcher is not None and pool.workers > 1:
+                local_matcher.should_cancel = pool.stop.is_set
+            try:
+                for done, projected in enumerate(pool.map(process_frame, frames), 1):
+                    if projected is not None:
+                        score, add, wt = projected[:3]
+                        _add_products([(pilot_accum, score, add), (pilot_weight, score, wt)], config.threads)
+                    progress(done - 1, done)
+            except InterruptedError:
+                if not pool.cancelled():
+                    raise
+            finally:
+                if local_matcher is not None:
+                    local_matcher.should_cancel = should_cancel
+            return None if pool.cancelled() else (pilot_accum, pilot_weight)
+
+    if resume_from is None or restored['centring'] is None:
+        if centring.needs_pilot and reference is not None and not cancelled:
+            accepted_fits = None if local_matcher is None else len(local_matcher.accepted)
+            sums = pilot_stack()
+            # The pilot leaves no trace but the grid.
+            pending_quality.clear()
+            if accepted_fits is not None:
+                del local_matcher.accepted[accepted_fits:]
+            if sums is None:
+                cancelled = True
+            else:
+                centring.settle(_normalise_stack(*sums), sums[1])
+    snapshot_provenance['centring'] = centring.report()
+    centring_warning = centring.warning((h, w))
+    if centring_warning and centring_warning not in warnings:
+        warnings = [*warnings, centring_warning]
+
+    if cancelled or not config.moon_stacking:
+        snapshot_provenance['moons'] = {'enabled': False}
+    elif config.surface_target:
+        # Craters and peaks are compact bright sources too; there is no planet beside the moons.
+        snapshot_provenance['moons'] = {'enabled': True, 'skipped': 'the surface fills the frame'}
+    elif selection is None or reference is None:
+        snapshot_provenance['moons'] = {'enabled': True, 'skipped': 'needs preprocessing to choose a reference'}
+    else:
+        from planetrecon.pipeline import moons as moon_module
+        times, real_time = moon_module.frame_times(source)
+        t_out = .5 * (times[0] + times[-1])
+        channels = 3 if rgb else 1
+        if restored is not None and restored.get('moons') is not None:
+            moon_stack = moon_module.MoonStack(
+                [moon_module.Moon.from_dict(m) for m in restored['moons']['moons']], (h, w), channels, times,
+                t_out, bayer=color if bayer else None, accum=restored['moon_accum'], weight=restored['moon_weight'],
+                counts=restored['moons'].get('counts'))
+            moon_summary = restored['moons'].get('summary', {})
+        else:
+            def read_moon_plane(index):
+                raw = reader.read_raw(index)
+                if backend.name == 'cuda' and (colour_registration or not bayer):
+                    # The device registration plane is the stack's alignment plane here.
+                    image = raw if calibration is None else apply_calibration(raw, calibration)[0]
+                    registration = backend.registration_plane(image, color)
+                    return registration.double().cpu().numpy(), registration
+                calibrated, _ = apply_calibration(raw, calibration)
+                plane = np.asarray(alignment_plane(calibrated, color), dtype=np.float64)
+                return plane, plane
+
+            def find_moons():
+                points = local_matcher.centres if local_matcher is not None and local_matcher.layers else ()
+                return moon_module.setup(
+                    np.flatnonzero(local_selection.global_mask if local_selection is not None
+                                   else selection.accepted), read_moon_plane,
+                    lambda image, plane: centring.pulled(backend.phase_correlation(image, plane)), reference,
+                    config.max_shift_px, times, t_out, real_time=real_time, points=points,
+                    point_reach=.75 * config.ap_size, progress=setup_progress,
+                    check_cancel=check_cancel, plan=reader.expect,
+                    known_shifts=({k: centring.pulled(v) for k, v in local_selection.shifts.items()}
+                                  if local_selection is not None else None),
+                    offset=centring.offset)
+
+            def check_cancel():
+                if should_cancel is not None and should_cancel():
+                    raise InterruptedError('stack cancelled while finding moons')
+            try:
+                found, moon_summary = find_moons()
+            except RuntimeError as exc:
+                cpu_fallback(exc)
+                found, moon_summary = find_moons()
+            moon_stack = moon_module.MoonStack(found, (h, w), channels, times, t_out,
+                                               bayer=color if bayer else None)
+        moon_state = {**moon_stack.state(), 'summary': moon_summary}
+        if not moon_stack.moons:
+            moon_stack = None
+        snapshot_provenance['moons'] = {
+            'enabled': True, 'version': moon_module.VERSION, 'method': moon_module.METHOD,
+            'time_unit': 's' if real_time else 'frame', **moon_summary,
+            'stacked': len(moon_stack.moons) if moon_stack is not None else 0,
+            # Output positions (pixel indices, y then x) known before stacking, so progress
+            # previews can point to the moons too.
+            'positions_px': [] if moon_stack is None else [
+                {'output_position_px': [round(m.y, 3), round(m.x, 3)],
+                 'planet_registered_fwhm_px': m.detail.get('planet_registered_fwhm_px')} for m in moon_stack.moons]}
+
     with CPUFramePool(config, shape, n-next_index, enabled=backend.name == 'cpu',
                       should_cancel=should_cancel) as pool:
         if backend.name == 'cpu':
@@ -910,20 +1012,6 @@ def _stack_source(
             local_matcher.should_cancel = pool.stop.is_set
         if config.frame_preselection:
             emit('cache_ready', incomplete=True)
-        def frame_results(items):
-            items = iter(items)
-            # Without screening, establish the first valid observation as the
-            # fixed reference on the owner before any worker can read it.
-            while reference is None:
-                if pool.cancelled():
-                    return
-                try:
-                    item = next(items)
-                except StopIteration:
-                    return
-                yield process_frame(item)
-            yield from pool.map(process_frame, items)
-
         # Selected frames in capture order, read ahead of the work; unselected frames are
         # skipped (counted as rejected from the gaps between indices).
         order = np.arange(next_index, n)
@@ -961,13 +1049,14 @@ def _stack_source(
                 "reference_index": reference_index, "n_used": n_used, "n_rejected": n_rejected,
                 "next_index": n_used + n_rejected, resume.FRAME_QUALITY: frame_quality,
                 "execution_history": report.execution_history, "warnings": warnings,
+                "centring": centring.state(),
                 "moons": moon_state if moon_stack is None else {**moon_state, **moon_stack.state()},
                 "moon_accum": None if moon_stack is None else moon_stack.accum,
                 "moon_weight": None if moon_stack is None else moon_stack.weight})
             last_checkpoint[0], dirty[0] = time.monotonic(), False
 
         for indices, batch in batches:
-            if pool.cancelled():
+            if cancelled or pool.cancelled():
                 cancelled = True
                 break
             dirty[0] = True
@@ -1000,7 +1089,7 @@ def _stack_source(
                         for index, _ in chunk:
                             record(index, int(index) in used)
                 else:
-                    for index, projected in zip(indices, frame_results(zip(indices, batch))):
+                    for index, projected in zip(indices, pool.map(process_frame, zip(indices, batch))):
                         if pool.cancelled():
                             cancelled = True
                             break
@@ -1075,6 +1164,7 @@ def _stack_source(
         warnings=warnings,
     )
     complete_bayer_rgb(result)
+    result.provenance['centring'] = centring.report(result.image, cov)
     emit(result.stage, incomplete=result.incomplete)
     return result
 

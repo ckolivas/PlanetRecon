@@ -84,6 +84,7 @@ def test_flat_globe_cannot_track_a_stretched_reference_limb(pattern, t):
         FramePose(t, 0., 64, 64), FramePose(0., 0., 64, 64)) is None
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('index', [1, 3])
 @pytest.mark.parametrize('pattern', ['RGGB', 'GRBG', 'GBRG', 'BGGR'])
 @pytest.mark.parametrize('field_rate', [0., .04])

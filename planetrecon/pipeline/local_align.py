@@ -220,8 +220,9 @@ class LocalRegistration:
         return costs
 
 
-def build_template(reference, indices, read_plane, correlate, max_shift, should_cancel=None):
-    """Average at most 64 aligned proxies; retain the best-frame origin."""
+def build_template(reference, indices, read_plane, correlate, max_shift, should_cancel=None, *, centring=None):
+    """Average aligned proxies on the best frame's origin, or on the grid ``centring`` (pipeline.centring)
+    measures on the average."""
     total = np.zeros_like(reference)
     weight = np.zeros_like(reference)
     ones = np.ones_like(reference)
@@ -242,14 +243,19 @@ def build_template(reference, indices, read_plane, correlate, max_shift, should_
     origin = correlate(reference, template)
     if not np.isfinite(origin).all() or max(abs(v) for v in origin) > max_shift:
         raise ValueError('Local template origin is unreliable; use global alignment.')
+    fill = reference
+    if centring is not None:
+        # One resampling puts the mean on the output grid, whichever frame is the reference.
+        origin = centring.place(template, origin)
+        fill = centring.moved(reference)
     # Re-centring also resamples the detector footprint. Normalise partial
-    # coverage, and use the best observation in its original coordinates where
+    # coverage, and use the best observation in its own position on this grid where
     # the aligned mean has no data. Padding must not become a dark registration
     # feature, nor may the pre-fill reference be shifted as if it were the mean.
     observed = weight > 0
     anchored = pull(np.where(observed, template, 0.), origin)
     support = pull(observed, origin)
-    return np.divide(anchored, support, out=reference.copy(), where=support > 0)
+    return np.divide(anchored, support, out=np.array(fill), where=support > 0)
 
 
 @lru_cache(maxsize=8)

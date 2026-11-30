@@ -67,9 +67,10 @@ def run_smoke(directory: Path, device: str = "cpu") -> int:
                     raise RuntimeError("GPU smoke fell back instead of exercising CUDA")
                 assert win.last_result.n_used == 4 and not win.last_result.incomplete
                 assert win.last_result.image.shape == (*frame.shape, 3)
-                # Unshifted Bayer frames sample one colour per pixel; the other two are completed.
+                # Frames that never move leave some colours unsampled, which are completed.
                 filled = win.last_result.provenance['rgb_completion']['filled_channel_samples']
-                assert filled == 2*frame.size and win.last_result.validity.all()
+                assert filled > 0 and win.last_result.validity.all()
+                assert max(map(abs, win.last_result.provenance['centring']['residual_px'])) < .05
                 outcome['filled_colour_samples'] = filled
                 phase = 'resume'
                 win.resume_check.setChecked(True)

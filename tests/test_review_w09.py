@@ -36,6 +36,7 @@ def rotated_source(times, rate):
     return ArraySource(np.stack(frames), bit_depth=32, timestamps=np.asarray(times))
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_inferred_rate_uses_actual_sparse_sample_times():
     times = np.arange(21) * .1
     source = rotated_source(times, .3)
@@ -54,6 +55,7 @@ def test_inferred_exposure_warning_uses_estimated_rate():
     assert any("exposure_geometry_frozen" in warning for warning in result.warnings)
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_reference_epoch_does_not_move_to_exposure_midpoint():
     # Render at the actual exposure midpoint, reconstruct at the declared epoch.
     ref = FramePose(0., 0., 24., 24.)

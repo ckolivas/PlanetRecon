@@ -29,6 +29,7 @@ def config(**kwargs):
                                 local_alignment=True, fourier_weighting=False, **kwargs)
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('colour', [0, 8, 100])
 def test_standard_quality_weights_match_independent_sums(tmp_path, monkeypatch, colour):
     path = capture(tmp_path/'weights.ser', colour)

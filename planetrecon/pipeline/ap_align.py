@@ -394,11 +394,13 @@ def calibration_indices(indices):
     return indices
 
 
-def _within(shift, max_shift):
-    return bool(np.isfinite(shift).all()) and max(abs(v) for v in shift) <= max_shift
+def within_shift(shift, max_shift, offset=(0., 0.)):
+    """Whether a shift is finite and within ``max_shift`` of the reference frame, for a reference
+    moved to a grid at ``offset`` from that frame's (``centring.Centring.offset``)."""
+    return bool(np.isfinite(shift).all()) and max(abs(v - o) for v, o in zip(shift, offset)) <= max_shift
 
 
-def calibration_samples(indices, read_plane, correlate, reference, max_shift, *, plan=None):
+def calibration_samples(indices, read_plane, correlate, reference, max_shift, *, plan=None, offset=(0., 0.)):
     """(plane, global shift) of up to CALIBRATION_FRAMES of ``indices``, spread evenly.
 
     ``plan`` (optional) is told the reading order before the reads, e.g. to read ahead.
@@ -409,7 +411,7 @@ def calibration_samples(indices, read_plane, correlate, reference, max_shift, *,
     for index in indices:
         plane = read_plane(int(index))
         shift = correlate(reference, plane)
-        if _within(shift, max_shift):
+        if within_shift(shift, max_shift, offset):
             yield plane, shift
 
 
@@ -425,9 +427,9 @@ class FrameGroups:
         self.planes, self.backend, self.size = planes, backend, max(1, int(size))
         self.plan, self.should_cancel = plan, should_cancel
 
-    def aligned(self, reference, indices, max_shift, *, progress=None, message='cancelled'):
+    def aligned(self, reference, indices, max_shift, *, offset=(0., 0.), progress=None, message='cancelled'):
         """(indices, planes, global shifts) of each group, keeping frames whose shift is finite and within
-        ``max_shift``; ``progress(n)`` after each group of the n frames read so far."""
+        ``max_shift`` (about ``offset``, see ``within_shift``); ``progress(n)`` after each group of the n frames read so far."""
         import torch
         indices = np.asarray(indices, dtype=np.int64)
         if self.plan is not None:
@@ -440,7 +442,7 @@ class FrameGroups:
             shifts = self.backend.phase_correlations(reference, planes)
             if progress is not None:
                 progress(start + len(chunk))
-            keep = [k for k, shift in enumerate(shifts) if _within(shift, max_shift)]
+            keep = [k for k, shift in enumerate(shifts) if within_shift(shift, max_shift, offset)]
             if len(keep) < len(chunk):
                 planes = planes[torch.as_tensor(keep, device=planes.device, dtype=torch.long)]
             if keep:
@@ -448,7 +450,7 @@ class FrameGroups:
 
 
 def refined_reference(reference, indices, read_plane, correlate, max_shift, *, size, use_cuda=False,
-                      should_cancel=None, progress=None, plan=None, groups=None):
+                      should_cancel=None, progress=None, plan=None, groups=None, centring=None):
     """Average many frames twice: globally aligned, then locally aligned to that mean.
 
     A low-noise reference limits imprinting its noise on the matches. With CUDA,
@@ -456,8 +458,12 @@ def refined_reference(reference, indices, read_plane, correlate, max_shift, *, s
     The averages read the frames in capture order; ``plan`` (optional) is told
     each reading order first, e.g. to read ahead. ``groups`` (a ``FrameGroups``,
     CUDA only) reads, registers and aligns the frames in groups instead.
+    ``centring`` (optional, ``centring.Centring``) puts the first average, and so
+    everything aligned to it, on the centred output grid.
     """
+    from planetrecon.pipeline.centring import Centring
     from planetrecon.pipeline.local_align import build_template, pull
+    centring = Centring(False) if centring is None else centring
     total_steps = 2 * len(indices)
     ordered = np.sort(np.asarray(indices))
     plan = plan or (lambda order: None)
@@ -467,12 +473,12 @@ def refined_reference(reference, indices, read_plane, correlate, max_shift, *, s
             progress('Building alignment reference', step, total_steps)
     if groups is not None:
         return _grouped_reference(reference, indices, ordered, groups, correlate, max_shift, size=size,
-                                  should_cancel=should_cancel, progress=progress)
+                                  should_cancel=should_cancel, progress=progress, centring=centring)
     plan(ordered)
     if use_cuda:
         from planetrecon.backends.torch_ap import device_template
         template = device_template(reference, ordered, read_plane, correlate, max_shift,
-                                   should_cancel=should_cancel, progress=report)
+                                   should_cancel=should_cancel, progress=report, centring=centring)
     else:
         seen = [0]
 
@@ -480,11 +486,13 @@ def refined_reference(reference, indices, read_plane, correlate, max_shift, *, s
             seen[0] += 1
             report(seen[0])
             return read_plane(index)
-        template = build_template(reference, ordered, counted, correlate, max_shift, should_cancel)
+        template = build_template(reference, ordered, counted, correlate, max_shift, should_cancel,
+                                  centring=centring)
     matcher = AlignmentPoints(template, size=size, use_cuda=use_cuda, should_cancel=should_cancel)
     if not len(matcher.centres):
         return template
-    matcher.calibrate(calibration_samples(indices, read_plane, correlate, template, max_shift, plan=plan))
+    matcher.calibrate(calibration_samples(indices, read_plane, correlate, template, max_shift, plan=plan,
+                                          offset=centring.offset))
     if use_cuda:
         import torch
         from planetrecon.backends.torch_ap import sample
@@ -514,7 +522,7 @@ def refined_reference(reference, indices, read_plane, correlate, max_shift, *, s
         report(step)
         plane = read_plane(int(index))
         shift = correlate(template, plane)
-        if not _within(shift, max_shift):
+        if not within_shift(shift, max_shift, centring.offset):
             continue
         add(plane, matcher.displacement_tensor(plane, shift) if use_cuda else matcher.displacement(plane, shift))
     if use_cuda:
@@ -522,7 +530,8 @@ def refined_reference(reference, indices, read_plane, correlate, max_shift, *, s
     return np.divide(total, weight, out=template.copy(), where=weight > .5)
 
 
-def _grouped_reference(reference, indices, ordered, groups, correlate, max_shift, *, size, should_cancel, progress):
+def _grouped_reference(reference, indices, ordered, groups, correlate, max_shift, *, size, should_cancel, progress,
+                       centring):
     """``refined_reference`` with each pass's frames read, registered, aligned and pulled in CUDA groups."""
     from planetrecon.backends.torch_ap import device_template_groups, pulled_sums
     total_steps = 2 * len(indices)
@@ -534,17 +543,18 @@ def _grouped_reference(reference, indices, ordered, groups, correlate, max_shift
                 progress('Building alignment reference', offset + n, total_steps)
         return at
     template = device_template_groups(reference, groups.aligned(reference, ordered, max_shift, progress=report(0),
-                                                                message=message), correlate, max_shift)
+                                                                message=message), correlate, max_shift, centring)
     matcher = AlignmentPoints(template, size=size, use_cuda=True, should_cancel=should_cancel)
     if not len(matcher.centres):
         return template
     # Every later correlation is against the template: prepare it once.
     template = groups.backend.prepare_reference(template)
-    matcher.calibrate_groups(groups.aligned(template, calibration_indices(indices), max_shift, message=message))
+    matcher.calibrate_groups(groups.aligned(template, calibration_indices(indices), max_shift,
+                                            offset=centring.offset, message=message))
     total, weight = pulled_sums(
         (planes, matcher.displacements_tensor(planes, shifts))
-        for _, planes, shifts in groups.aligned(template, ordered, max_shift, progress=report(len(indices)),
-                                                message=message))
+        for _, planes, shifts in groups.aligned(template, ordered, max_shift, offset=centring.offset,
+                                                progress=report(len(indices)), message=message))
     if total is None:
         return np.array(template)
     total, weight = total.cpu().numpy(), weight.cpu().numpy()

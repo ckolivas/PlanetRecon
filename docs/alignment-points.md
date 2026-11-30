@@ -24,8 +24,8 @@ The method:
 
 1. A reference is averaged from up to 3000 of the best selected frames after
    global alignment, then averaged again after aligning those frames with
-   alignment points to the first mean. The origin stays anchored to the best
-   frame. (AutoStakkert!4 builds its reference from thousands of frames as
+   alignment points to the first mean. The target is centred on the frame, not
+   left where the best frame had it (`docs/centring.md`). (AutoStakkert!4 builds its reference from thousands of frames as
    well; the Saturn R session used 6,183.)
 2. Each frame is registered globally, then every point searches +/-6 px for its
    normalised cross-correlation peak on the band-passed proxy (Gaussian 1.5 px

@@ -27,7 +27,8 @@ from planetrecon.io.source import FrameSource
 from planetrecon.rank import laplacian_score
 from planetrecon.reconstruction import ReconstructionConfig
 from planetrecon.result import DeferredResult, ReconstructionResult
-from planetrecon.pipeline.baseline import (CHECKPOINT_INTERVAL_S, _alignment_plane, _normalise_stack, _saturated)
+from planetrecon.pipeline.baseline import (CHECKPOINT_INTERVAL_S, SetupProgress, _alignment_plane, _normalise_stack,
+                                          _saturated)
 from planetrecon.pipeline.provenance import capture_provenance
 from planetrecon.pipeline.colour import complete_bayer_rgb
 from planetrecon.pipeline.align import phase_correlation_shift, prepare_reference_spectrum
@@ -644,7 +645,7 @@ def _stack_source_geometry(
                                  + '. Correct the geometry or choose Motion model None for ordinary stacking.')
             if colour_retry:
                 diagnostics['registration_proxy'] = 'RGB luminance after unresolved green preflight'
-            ref_pose = _reference_pose(poses, config)
+            uncentred_pose = ref_pose = _reference_pose(poses, config)
             renderer = None
             if backend.name == 'cuda' and not isinstance(model, SaturnSceneModel):
                 from planetrecon.backends.torch_globe import TorchGlobeWarp
@@ -808,6 +809,8 @@ def _stack_source_geometry(
         except _UnresolvedMotion:
             if not bayer or colour_retry:
                 raise
+    from planetrecon.pipeline.centring import VERSION as CENTRING_VERSION, Centring, spread
+    centring = Centring(not config.surface_target)
     local_template = local_support = local_render = None
     local_selection = None
     # Device registration planes when surface or ring drift is tracked on CUDA.
@@ -999,6 +1002,11 @@ def _stack_source_geometry(
             local_matcher.use_cuda = False
             local_matcher.release_cuda()
         local_trust = local_matcher.trust_map()
+        # The stack follows the template, so its centre of brightness is the stack's. Moving the output
+        # pose moves every sample, moon and local-quality footprint with it, before anything is stacked.
+        view, seen = _output_view(local_template, deposit_model, anchor_pose, uncentred_pose)
+        centring.place(view, valid=seen > .5)
+        ref_pose = centring.pose(uncentred_pose)
         local_template_with_support = np.stack((local_template,local_support),axis=-1)
         if len(local_matcher.centres):
             local_selection, selection = _motion_local_quality(
@@ -1090,6 +1098,8 @@ def _stack_source_geometry(
         if config.moon_stacking and not config.surface_target:
             from planetrecon.pipeline.moons import VERSION as MOON_VERSION
             state_identity['moon_stacking_version'] = MOON_VERSION
+        if centring.enabled:
+            state_identity['centring_version'] = CENTRING_VERSION
     restored = None
     if resume_from is not None:
         restored = resume.load(resume_from, state_identity, accum.shape, n, bayer, geometry=True, bins=n_bins)
@@ -1102,6 +1112,116 @@ def _stack_source_geometry(
         warnings = list(dict.fromkeys(restored['warnings'] + warnings))
         execution_history = restored['execution_history']
         snapshot_provenance['resumed_from_frame'] = next_index
+        centring.restore(restored['centring'])
+
+    point_grid = None
+    if gpu_planes is not None and config.local_alignment:
+        from planetrecon.backends.torch_ap import PointGrid, predicted_local_coordinates_batch
+        point_grid = PointGrid((h, w), config.ap_size)
+        point_grid.set_trust(local_trust)
+
+    def deposit(calibrated, pose, sample_xy, layer_info=None):
+        """One frame on the output grid on the CPU: (signal, weight, push), where
+        ``push(samples, mask)`` deposits other samples the same way."""
+        sx,sy = (xg,yg) if sample_xy is None else sample_xy
+        xd, yd, valid, gain, misplaced, held = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True,
+                                                                       placement=True)
+        # Globe light the deposit map keeps far from its spin position counts less (geometry.limb).
+        placed = placement_share(misplaced, deposit_model.ring_light(sx, sy, pose)
+                                 if hasattr(deposit_model, 'ring_light') else None, held)
+        # Limb-darkening compensation scales each moved sample (geometry.limb).
+        calibrated = calibrated * (gain[..., None] if calibrated.ndim == 3 else gain)
+        if layer_info is not None:
+            valid &= ~layer_info['moon'] & ~layer_info['ring_degenerate']
+
+        def push(samples, mask=True):
+            return bilinear_push(samples, yd - 0.5, xd - 0.5, (h, w), valid=valid & mask, weights=placed)
+        if bayer:
+            signal, weights = np.zeros((h, w, 3)), np.zeros((h, w, 3))
+            for c, mask in cfa_channel_masks:
+                signal[..., c], weights[..., c] = push(calibrated, mask)
+            return signal, weights, push
+        if rgb and calibrated.ndim == 2:
+            raise ValueError("RGB source produced a 2-D frame")
+        return *push(calibrated), push
+
+    def pilot_stack():
+        """(accum, weight) of a spread sample of frames, placed and weighted as the stack's are;
+        None when cancelled."""
+        from concurrent.futures import ThreadPoolExecutor
+        indices = spread(np.arange(n) if selection is None else np.flatnonzero(selection.accepted))
+        pilot_accum, pilot_weight = np.zeros_like(accum), np.zeros_like(weight)
+        step = max(group, config.threads)
+
+        def placed(members):
+            """[(index, frame, drift-corrected pose, local sample positions or None)] of (index, frame)s."""
+            found = []
+            if gpu_planes is not None:
+                frames = [frame for _, frame in members]
+                _, _, colour_planes, planes = group_planes(frames)
+                shifts = group_displacements([index for index, _ in members], planes, frames)
+            else:
+                shifts = [frame_drift(index, frame) for index, frame in members]
+            for k, ((index, frame), (dx, dy)) in enumerate(zip(members, shifts)):
+                if np.isfinite([dx, dy]).all() and max(abs(dx), abs(dy)) <= config.max_shift_px:
+                    pose = poses[index]
+                    found.append((k, index, frame, replace(pose, cx=pose.cx + dx, cy=pose.cy + dy)))
+            if not config.local_alignment or not found:
+                return [(*item[1:], None) for item in found]
+            if gpu_planes is not None:
+                import torch
+                chosen = torch.as_tensor([k for k, *_ in found], device=colour_planes.device)
+                x, y = predicted_local_coordinates_batch(
+                    local_template_with_support, colour_planes[chosen], [pose for *_, pose in found], anchor_pose,
+                    renderer.__self__, point_grid)
+                x, y = x.double().cpu().numpy(), y.double().cpu().numpy()
+                return [(*item[1:], (x[j], y[j])) for j, item in enumerate(found)]
+            return [(index, frame, pose, local_coordinates(
+                local_template_with_support, local_plane(frame), pose, anchor_pose, local_render,
+                backend.name == 'cuda', should_cancel=should_cancel, ap_size=config.ap_size, trust=local_trust))
+                for _, index, frame, pose in found]
+
+        def contribution(item):
+            index, frame, pose, sample_xy = item
+            layers = model.classify_detector(xg, yg, pose) if isinstance(model, SaturnSceneModel) else None
+            if selection is not None:
+                score = max(selection.measurements[index, 0], 1e-12)
+            else:  # Saturn's masked score only re-weights unscreened frames a little: not worth repeating.
+                score = 1. if layers is not None else max(laplacian_score(_alignment_plane(frame, color)), 1e-12)
+            return score, *deposit(frame, pose, sample_xy, layers)[:2]
+        reader.expect(indices)
+        with ThreadPoolExecutor(config.threads, thread_name_prefix='planetrecon-pilot') as pool:
+            for start in range(0, len(indices), step):
+                if should_cancel is not None and should_cancel():
+                    return None
+                if on_event is not None and max(start - step, 0) // 25 != start // 25:
+                    on_event(SetupProgress, {'phase': 'Measuring the target centre', 'n_processed': start,
+                                             'n_total': len(indices), 'backend': backend.name})
+                members = []
+                for index in indices[start:start + step]:
+                    frame = usable_frame(reader.read_raw(int(index)))
+                    if frame is not None:
+                        members.append((int(index), frame))
+                items = [item for k in range(0, len(members), group) for item in placed(members[k:k + group])]
+                for (index, *_), (score, signal, weights) in zip(items, pool.map(contribution, items)):
+                    if local_selection is not None:
+                        score = score * local_selection.weights(index)
+                        score = score[..., None] if signal.ndim == 3 else score
+                    pilot_accum += score * signal
+                    pilot_weight += score * weights
+        return pilot_accum, pilot_weight
+
+    if resume_from is None and centring.needs_pilot:
+        sums = pilot_stack()
+        if sums is None:
+            cancelled = True
+        else:
+            centring.settle(_normalise_stack(*sums), sums[1])
+    ref_pose = centring.pose(uncentred_pose)
+    snapshot_provenance['centring'] = centring.report()
+    centring_warning = centring.warning((h, w))
+    if centring_warning and centring_warning not in warnings:
+        warnings = [*warnings, centring_warning]
 
     execution_history = list(dict.fromkeys([*execution_history, backend.name]))
     device_drift = ring_on_device or surface_tracker is not None or field_tracker is not None
@@ -1123,7 +1243,7 @@ def _stack_source_geometry(
         poses, ref_pose, anchor_pose, model, restored, snapshot_provenance, on_event, backend.name, h, w, rgb,
         color if bayer else None, read=lambda index: usable_frame(source.read_raw(index)),
         drift=lambda index, frame: frame_drift(index, frame), plane=lambda frame: _alignment_plane(frame, color),
-        should_cancel=should_cancel)
+        should_cancel=should_cancel, cancelled=cancelled)
 
     def moon_score(index, score):
         """A frame's scalar weight for its moon windows: outside the alignment points the global
@@ -1232,12 +1352,6 @@ def _stack_source_geometry(
     # Device groups whenever drift is tracked on CUDA and every per-frame step has a batched form.
     grouped = (gpu_planes is not None and gpu_accumulator is not None
                and (selection is not None or not isinstance(model, SaturnSceneModel)))
-    point_grid = None
-    if grouped and config.local_alignment:
-        from planetrecon.backends.torch_ap import PointGrid, predicted_local_coordinates_batch
-        point_grid = PointGrid((h, w), config.ap_size)
-        point_grid.set_trust(local_trust)
-
     def stack_group(members):
         """Accumulate (index, calibrated) frames together; returns (used, rejected)."""
         import torch
@@ -1297,13 +1411,14 @@ def _stack_source_geometry(
             'n_used': n_used, 'n_rejected': n_rejected, 'next_index': n_used + n_rejected,
             resume.FRAME_QUALITY: frame_quality,
             'execution_history': execution_history, 'warnings': warnings,
+            'centring': centring.state(),
             'moons': moon_state if moon_stack is None else {**moon_state, **moon_stack.state()},
             'moon_accum': None if moon_stack is None else moon_stack.accum,
             'moon_weight': None if moon_stack is None else moon_stack.weight}, geometry=True)
         last_checkpoint, dirty = time.monotonic(), False
 
     for indices, batch in reader.batches(order, config.batch_frames, should_cancel=should_cancel):
-        if should_cancel is not None and should_cancel():
+        if cancelled or (should_cancel is not None and should_cancel()):
             cancelled = True
             break
         dirty = True
@@ -1406,75 +1521,26 @@ def _stack_source_geometry(
                 else:
                     n_rejected += 1
                 continue
-            sx,sy = (xg,yg) if sample_xy is None else sample_xy
-            xd, yd, valid, gain, misplaced, held = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True,
-                                                                           placement=True)
-            # Globe light the deposit map keeps far from its spin position counts less (geometry.limb).
-            placed = placement_share(misplaced, deposit_model.ring_light(sx, sy, pose)
-                                     if hasattr(deposit_model, 'ring_light') else None, held)
-            # Limb-darkening compensation scales each moved sample (geometry.limb); moon
-            # windows sample the frame as recorded.
-            calibrated_raw = calibrated
-            calibrated = calibrated * (gain[..., None] if calibrated.ndim == 3 else gain)
-            if isinstance(model,SaturnSceneModel):
-                valid &= ~layer_info['moon'] & ~layer_info['ring_degenerate']
-            y_idx = yd - 0.5
-            x_idx = xd - 0.5
-            def push_samples(samples, yd, xd, shape, valid):
-                return bilinear_push(samples, yd, xd, shape, valid=valid, weights=placed)
-
-            if bayer:
-                rgb_add = np.zeros((h, w, 3), dtype=np.float64)
-                rgb_w = np.zeros((h, w, 3), dtype=np.float64)
-                for idx, mask in cfa_channel_masks:
-                    a, wt = push_samples(
-                        calibrated,
-                        y_idx,
-                        x_idx,
-                        (h, w),
-                        valid=valid & mask,
-                    )
-                    rgb_add[..., idx] = a
-                    rgb_w[..., idx] = wt
-                scale = score[..., None] if np.ndim(score) == 2 else score
-                accum += scale * rgb_add
-                weight += scale * rgb_w
-                frame_coverage = rgb_w
-            elif rgb:
-                if calibrated.ndim == 2:
-                    raise ValueError("RGB source produced a 2-D frame")
-                a, wt = push_samples(calibrated, y_idx, x_idx, (h, w), valid=valid)
-                scale = score[..., None] if np.ndim(score) == 2 else score
-                accum += scale * a
-                weight += scale * wt
-                frame_coverage = wt
-            else:
-                a, wt = push_samples(calibrated, y_idx, x_idx, (h, w), valid=valid)
-                accum += score * a
-                weight += score * wt
-                frame_coverage = wt
+            frame_sum, frame_coverage, push = deposit(
+                calibrated, pose, sample_xy, layer_info if isinstance(model, SaturnSceneModel) else None)
+            scale = score[..., None] if np.ndim(score) == 2 and frame_sum.ndim == 3 else score
+            accum += scale * frame_sum
+            weight += scale * frame_coverage
             if not np.any(frame_coverage > 0):
                 n_rejected += 1
                 continue
-            frame_sum = rgb_add if bayer else a
             for k, m in bins or ():
                 m = m[..., None] if frame_sum.ndim == 3 else m
                 bin_accum[k] += m * frame_sum
                 bin_weight[k] += m * frame_coverage
             if layer_labels is not None:
-                _ga, gw = push_samples(
-                    ones_hw, y_idx, x_idx, (h, w),
-                    valid=valid & (layer_labels == LAYER_GLOBE),
-                )
-                _ra, rw = push_samples(
-                    ones_hw, y_idx, x_idx, (h, w),
-                    valid=valid & ((layer_labels == LAYER_NEAR_RING) | (layer_labels == LAYER_FAR_RING)),
-                )
+                _ga, gw = push(ones_hw, layer_labels == LAYER_GLOBE)
+                _ra, rw = push(ones_hw, (layer_labels == LAYER_NEAR_RING) | (layer_labels == LAYER_FAR_RING))
                 globe_weight += score * gw
                 ring_weight += score * rw
             if frame_quality is not None:
                 frame_quality[index] = quality
-            add_moons([(index, calibrated_raw, pose, moon_score(index, quality))])
+            add_moons([(index, calibrated, pose, moon_score(index, quality))])
             n_used += 1
         if members:
             # Frames read before a cancellation still complete, so the checkpoint stays contiguous.
@@ -1549,8 +1615,20 @@ def _stack_source_geometry(
         if isinstance(model, SaturnSceneModel) else {},
     )
     complete_bayer_rgb(result)
+    result.provenance['centring'] = centring.report(result.image, weight)
     emit(result.stage, incomplete=result.incomplete)
     return result
+
+
+def _output_view(plane, model, pose, ref_pose):
+    """(image, support) of ``plane``, seen at ``pose``, as the stack shows it at ``ref_pose``.
+
+    Light the model leaves out of the stack (a tracked moon, unresolved rings) has no support.
+    """
+    stacked = np.stack((np.asarray(plane, dtype=np.float64), np.ones(np.shape(plane))), axis=-1)
+    view = render_observed(stacked, model, ref_pose, pose, gain_channels=1)
+    image, support = view[..., 0], view[..., 1]
+    return np.divide(image, support, out=np.zeros_like(image), where=support > 0), support
 
 
 def _sky_placement(model, ref_pose):
@@ -1578,7 +1656,7 @@ def _sky_placement(model, ref_pose):
 
 def _setup_moons(source, config, selection, local_selection, local_matcher, poses, ref_pose, anchor_pose, model,
                  restored, provenance, on_event, backend_name, h, w, rgb, bayer, *, read, drift, plane,
-                 should_cancel=None):
+                 should_cancel=None, cancelled=False):
     """(MoonStack or None, its checkpoint state or None, ``place(pose)``) for a motion-model stack.
 
     Moons are found and calibrated as in ordinary stacking (pipeline.moons), on output pixels:
@@ -1589,7 +1667,7 @@ def _setup_moons(source, config, selection, local_selection, local_matcher, pose
     """
     from planetrecon.pipeline import moons as moon_module
     place = _sky_placement(model, ref_pose)
-    if not config.moon_stacking:
+    if cancelled or not config.moon_stacking:
         provenance['moons'] = {'enabled': False}
         return None, None, place
     if config.surface_target:
@@ -1630,7 +1708,6 @@ def _setup_moons(source, config, selection, local_selection, local_matcher, pose
 
         def progress(phase, done, total):
             if on_event is not None:
-                from planetrecon.pipeline.baseline import SetupProgress
                 on_event(SetupProgress, {'phase': phase, 'n_processed': done, 'n_total': total,
                                          'backend': backend_name})
 

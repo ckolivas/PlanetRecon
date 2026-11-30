@@ -60,6 +60,7 @@ def test_shared_surface_tracks_drift_without_dark_limb_bias(rate, field_rate):
     assert np.linalg.norm(old) > 1.
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('colour', ['mono', 'RGB', 'RGGB', 'GRBG', 'GBRG', 'BGGR'])
 @pytest.mark.parametrize('field_rate', [0., .04])
 def test_visible_surface_matching_improves_noisy_unsharpened_stack(monkeypatch, colour, field_rate):

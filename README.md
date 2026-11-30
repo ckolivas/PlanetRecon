@@ -387,6 +387,11 @@ following its own noise. Moons in the glow of the planet or rings keep the plane
 alignment. With a motion model (Field, Surface, Combined, Saturn) each frame is placed as
 the model places the sky, field turn and camera drift included; see `docs/moons.md`.
 
+**Centring.** Every stack puts its target's centre of brightness at the centre of the frame
+or stacking region, whichever reference frame is used, with no extra resampling. The output
+keeps its size, so a target moved far leaves out part of one side of the frame, with a
+warning. See [centring](docs/centring.md).
+
 **Stacking region** stacks only part of the detector. Drag a box on the **Input** view
 (the whole first frame); drag inside it to move it and its edges or corners to resize it.
 It snaps to even pixels, so a colour filter pattern is unchanged. **Whole frame** clears

@@ -56,6 +56,7 @@ def test_no_moons_or_skipped_moon_stacking():
     assert moon_positions({'moons': {'enabled': False}}) == []
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_progress_previews_record_moon_positions(tmp_path):
     from planetrecon.io.ser import SERSource
     from planetrecon.pipeline.baseline import stack_source

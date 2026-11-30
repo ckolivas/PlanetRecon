@@ -83,6 +83,7 @@ def errors(monkeypatch, ring_tex):
     return error(turning), error(fixed)
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_spokes_turning_with_the_planet_stay_sharp(monkeypatch):
     turning, fixed = errors(monkeypatch, spokes)
     assert turning < .75*fixed

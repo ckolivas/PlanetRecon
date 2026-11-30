@@ -52,6 +52,7 @@ def test_gain_is_one_without_spin_or_power():
     np.testing.assert_allclose(ld_ratio(np.array([.1, .5]), np.array([.05, .25]), 1.), [1., 2.])
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('mode', ['surface', 'saturn'])
 def test_spin_with_late_frames_leaves_no_rind(mode):
     from planetrecon.geometry.rings import RingParams

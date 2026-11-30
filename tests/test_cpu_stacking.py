@@ -89,6 +89,7 @@ def test_sparse_selection_and_trailing_rejections_remain_exact(tmp_path):
         np.testing.assert_array_equal(result.coverage, serial.coverage)
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_cancel_during_active_frames_resumes_exactly(tmp_path, monkeypatch):
     from planetrecon.pipeline.ap_align import AlignmentPoints
     cfg = replace(config(ap_size=32), threads=4, batch_frames=8)

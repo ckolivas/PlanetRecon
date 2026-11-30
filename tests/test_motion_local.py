@@ -160,6 +160,7 @@ def test_cuda_local_resume_can_continue_on_cpu(tmp_path,monkeypatch):
         assert cpu.provenance['execution_history']==['cuda','cpu']
 
 
+@pytest.mark.usefixtures('reference_grid')
 @pytest.mark.parametrize('device',['cpu',pytest.param('gpu',marks=pytest.mark.hardware)])
 def test_each_run_reuses_its_own_prepared_motion_reference(monkeypatch,device):
     import planetrecon.pipeline.motion_local as motion

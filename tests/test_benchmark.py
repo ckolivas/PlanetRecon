@@ -1,9 +1,11 @@
 import json
 import numpy as np
+import pytest
 from planetrecon.benchmark import run, split_half_metric
 from planetrecon.io.ser import write_ser, COLOR_RGGB
 
 
+@pytest.mark.usefixtures('reference_grid')
 def test_private_bayer_benchmark_records_scope(tmp_path):
     yy,xx=np.indices((64,80))
     frame=(10+100*np.exp(-((yy-32)**2+(xx-40)**2)/80)).astype('u1')
