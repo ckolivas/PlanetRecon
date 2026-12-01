@@ -172,7 +172,7 @@ def _scatter(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, score_ptr, demo_ptr, c
                 weight = weight * share
             covered += weight
             if SCORE_MAP:
-                weighted = weight * tl.load(score_ptr + frame * plane + index, keep, other=0.)
+                weighted = weight * tl.load(score_ptr + frame * (H * W) + index, keep, other=0.)
             else:
                 weighted = weight * scalar
             add = keep & (weighted != 0.)
@@ -218,8 +218,8 @@ def _stage(x_ptr, y_ptr, valid_ptr, sw_ptr, values_ptr, cfa_ptr, stage_ptr, plan
     source = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     inside = source < plane
     frame = tl.program_id(1).to(tl.int64)
-    row = frame * plane
-    i = row + source
+    row = frame * (H * W)
+    i = frame * plane + source
     x = tl.load(x_ptr + i, inside, other=0.) - .5
     y = tl.load(y_ptr + i, inside, other=0.) - .5
     valid = (tl.load(valid_ptr + i, inside, other=0) != 0) & inside
@@ -332,7 +332,7 @@ STAGE_BYTES = 1 << 28
 
 
 def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=None, layer_sums=None,
-            layer_codes=(0, 0, 0), bins=None, sample_weight=None):
+            layer_codes=(0, 0, 0), bins=None, sample_weight=None, shape=None):
     """Accumulate frames (B, h, w) at mapped coordinates into resident sums.
 
     ``values`` is (B, hw, C); ``score`` (B,) per frame or (B, hw) in destination
@@ -342,6 +342,7 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
     ``bin_accum``/``bin_weight`` (k, ...) like ``accum``/``weight`` gets the frame
     weighted by its destination map instead of ``score``, from the same corners.
     ``sample_weight`` (B, hw), if given, scales each source sample's share in every sum.
+    ``shape`` is the destination (H, W), by default the source's; destination maps have its pixels.
     Returns the bilinear coverage of each frame.
 
     The main, demosaic and layer sums take each corner directly (they stay in cache).
@@ -354,6 +355,8 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
     n = values.shape[0]
     channels = values.shape[-1]
     plane = h * w
+    out_h, out_w = (h, w) if shape is None else shape
+    out_plane = out_h * out_w
     x = x.expand(n, h, w).contiguous()
     y = y.expand(n, h, w).contiguous()
     valid = valid.expand(n, h, w).contiguous()
@@ -370,7 +373,7 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
         dummy if demo is None else demo.contiguous(), dummy if cfa is None else cfa,
         dummy if labels is None else labels.contiguous(),
         accum, weight, dummy if demo_accum is None else demo_accum, dummy if demo_weight is None else demo_weight,
-        globe, ring, covered, plane, H=h, W=w, C=channels, SCORE_MAP=score.ndim == 2,
+        globe, ring, covered, plane, H=out_h, W=out_w, C=channels, SCORE_MAP=score.ndim == 2,
         CFA=cfa is not None, DEMO=demo is not None, LAYERS=labels is not None,
         GLOBE=layer_codes[0], NEAR=layer_codes[1], FAR=layer_codes[2], SW=sample_weight is not None, BLOCK=block,
         enable_fp_fusion=False)
@@ -381,15 +384,15 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
     slots, bin_stride = table.shape[1], bin_accum[0].numel()
     bin_maps = bin_maps.contiguous()
     columns = 6 if cfa is not None else channels + 1
-    chunk = max(1, STAGE_BYTES // (plane * columns * 8))
-    stage = torch.empty((min(n, chunk), plane, columns), device=x.device, dtype=torch.float64)
+    chunk = max(1, STAGE_BYTES // (out_plane * columns * 8))
+    stage = torch.empty((min(n, chunk), out_plane, columns), device=x.device, dtype=torch.float64)
     for begin in range(0, n, chunk):
         end = min(n, begin + chunk)
         part = stage[:end - begin]
         part.zero_()
         _stage[(triton.cdiv(plane, block), end - begin)](
             x[begin:end], y[begin:end], valid[begin:end], shares[begin:end] if sample_weight is not None else dummy,
-            values_c[begin:end], dummy if cfa is None else cfa, part, plane, H=h, W=w, C=channels,
+            values_c[begin:end], dummy if cfa is None else cfa, part, plane, H=out_h, W=out_w, C=channels,
             NS=columns, CFA=cfa is not None, SW=sample_weight is not None, BLOCK=block, enable_fp_fusion=False)
         pairs = sorted((int(k), f, s) for f, row in enumerate(table[begin:end]) for s, k in enumerate(row) if k >= 0)
         if not pairs:
@@ -402,9 +405,9 @@ def scatter(x, y, valid, values, score, sums, *, demo=None, cfa=None, labels=Non
         nr = len(runs)
         starts, bin_of = table_device[:nr + 1], table_device[nr + 1:2 * nr + 1]
         pair_frame, pair_slot = table_device[2 * nr + 1:2 * nr + 1 + len(pairs)], table_device[2 * nr + 1 + len(pairs):]
-        _bins[(triton.cdiv(plane, 128),)](
+        _bins[(triton.cdiv(out_plane, 128),)](
             part, starts, bin_of, pair_frame, pair_slot, bin_maps[begin:end], bin_accum, bin_weight,
-            nr, slots, bin_stride, plane, C=channels, NS=columns, CFA=cfa is not None, BLOCK=128, num_warps=4)
+            nr, slots, bin_stride, out_plane, C=channels, NS=columns, CFA=cfa is not None, BLOCK=128, num_warps=4)
     return covered
 
 

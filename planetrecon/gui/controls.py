@@ -5,7 +5,7 @@ from pathlib import Path
 
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout, QLabel,
-    QLineEdit, QPushButton, QScrollArea, QSpinBox, QTabWidget, QToolButton, QWidget,
+    QDoubleSpinBox, QLineEdit, QPushButton, QScrollArea, QSpinBox, QTabWidget, QToolButton, QWidget,
 )
 
 
@@ -79,6 +79,8 @@ class ConfigControls(QTabWidget):
         self._check(capture, 'transparency_compensation', 'Compensate variable transparency')
         self._check(capture, 'moon_stacking', 'Stack moons separately')
         self._check(capture, 'centre_target', 'Centre the target')
+        self._decimal(capture, 'drizzle', 'Drizzle', 1., 3., .1)
+        self.fields['drizzle'].setSpecialValueText('1.0 (off)')
         self._check(capture, 'normalise_brightness', 'Normalise brightness')
         self._integer(capture, 'normalise_percent', 'Normalise brightness (%)', 1, 100)
         self.fields['normalise_percent'].setEnabled(config.normalise_brightness)
@@ -316,6 +318,15 @@ class ConfigControls(QTabWidget):
         self.fields[key] = edit
         form.addRow(label, edit)
 
+    def _decimal(self, form, key, label, low, high, step):
+        edit = QDoubleSpinBox()
+        edit.setDecimals(1)
+        edit.setRange(low, high)
+        edit.setSingleStep(step)
+        edit.setValue(getattr(self.base, key))
+        self.fields[key] = edit
+        form.addRow(label, edit)
+
     def _check(self, form, key, label):
         edit = QCheckBox(label)
         edit.setChecked(getattr(self.base, key))
@@ -425,6 +436,9 @@ class ConfigControls(QTabWidget):
                 # the editor (for example through a shortcut or automation).
                 edit.interpretText()
                 value = edit.value()
+            elif isinstance(edit, QDoubleSpinBox):
+                edit.interpretText()
+                value = round(edit.value(), edit.decimals())
             elif isinstance(edit, QCheckBox):
                 value = edit.isChecked()
             elif key.endswith('_path'):

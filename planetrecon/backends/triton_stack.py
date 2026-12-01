@@ -21,19 +21,24 @@ BLOCK = 128
 
 
 @triton.jit
-def _pull(image_ptr, field_ptr, out_ptr, P, W, H,
+def _pull(image_ptr, field_ptr, grid_ptr, out_ptr, P, W, H, OW, OH,
           L00: tl.constexpr, L01: tl.constexpr, L10: tl.constexpr, L11: tl.constexpr,
           BAYER: tl.constexpr, SCALAR_FIELD: tl.constexpr, C: tl.constexpr, D: tl.constexpr, DP: tl.constexpr,
-          BLOCK: tl.constexpr):
+          DRIZZLE: tl.constexpr, BLOCK: tl.constexpr):
     p = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     inside = p < P
     b = tl.program_id(1).to(tl.int64)
     p64 = p.to(tl.int64)
     i = b * P + p64
-    y_i = p // W
-    x_i = p - y_i * W
-    y = y_i.to(tl.float64)
-    x = x_i.to(tl.float64)
+    y_i = p // OW
+    x_i = p - y_i * OW
+    if DRIZZLE:
+        scale = tl.load(grid_ptr)
+        y = tl.load(grid_ptr + 1 + y_i, inside, other=0.)
+        x = tl.load(grid_ptr + 1 + OH + x_i, inside, other=0.)
+    else:
+        y = y_i.to(tl.float64)
+        x = x_i.to(tl.float64)
     if SCALAR_FIELD:
         sx = tl.load(field_ptr + b * 2)
         sy = tl.load(field_ptr + b * 2 + 1)
@@ -52,15 +57,19 @@ def _pull(image_ptr, field_ptr, out_ptr, P, W, H,
     acc = tl.zeros((BLOCK, DP), dtype=tl.float64)
     for dy in tl.static_range(2):
         wy = fy if dy == 1 else 1. - fy
+        if DRIZZLE:
+            wy = tl.maximum(scale * wy - (scale - 1.), 0.)
         for dx in tl.static_range(2):
             wx = fx if dx == 1 else 1. - fx
+            if DRIZZLE:
+                wx = tl.maximum(scale * wx - (scale - 1.), 0.)
             yy = iy + dy
             xx = ix + dx
             keep = (yy >= 0) & (yy < H) & (xx >= 0) & (xx < W)
             weight = wy * wx * keep.to(tl.float64)
             yc = tl.minimum(tl.maximum(yy, 0), H - 1)
             xc = tl.minimum(tl.maximum(xx, 0), W - 1)
-            site = b * P + yc * W + xc
+            site = b * (H * W) + yc * W + xc
             if BAYER:
                 value = tl.load(image_ptr + site, inside & keep, other=0).to(tl.float64)
                 parity = (yc & 1) * 2 + (xc & 1)
@@ -76,10 +85,11 @@ def _pull(image_ptr, field_ptr, out_ptr, P, W, H,
     tl.store(out_ptr + i[:, None] * D + cols[None, :], acc, inside[:, None] & (cols[None, :] < D))
 
 
-def pull(images, fields, labels=None):
+def pull(images, fields, labels=None, grid=None):
     """Contributions (B, h, w, 2C) float64 of frames (B, h, w[, C]) of any numeric dtype pulled by fields
     (B, 2, h, w) or scalar (B, 2) (x, y). ``labels`` gives a Bayer frame's colour index (0 R, 1 G, 2 B)
-    at its (row % 2, column % 2) sites.
+    at its (row % 2, column % 2) sites. ``grid`` (``drizzle.OutputGrid``) gives (B, H, W, 2C) on its
+    output pixels, where ``fields`` are then given.
     """
     images = images.contiguous()
     scalar_field = fields.ndim == 2 or (fields.ndim == 4 and fields.stride(2) == 0 and fields.stride(3) == 0)
@@ -90,12 +100,14 @@ def pull(images, fields, labels=None):
     B, h, w = images.shape[:3]
     C = 3 if labels is not None else (images.shape[3] if images.ndim == 4 else 1)
     D = 2 * C
-    out = torch.empty((B, h, w, D), dtype=torch.float64, device=images.device)
-    P = h * w
+    oh, ow = (h, w) if grid is None else grid.shape
+    out = torch.empty((B, oh, ow, D), dtype=torch.float64, device=images.device)
+    P = oh * ow
     (l00, l01), (l10, l11) = labels if labels is not None else ((0, 0), (0, 0))
-    _pull[(triton.cdiv(P, BLOCK), B)](images, fields, out, P, w, h, l00, l01, l10, l11,
+    _pull[(triton.cdiv(P, BLOCK), B)](images, fields, fields if grid is None else grid.tensors(images.device)[2],
+                                      out, P, w, h, ow, oh, l00, l01, l10, l11,
                                       BAYER=labels is not None, SCALAR_FIELD=scalar_field,
-                                      C=C, D=D, DP=triton.next_power_of_2(D), BLOCK=BLOCK)
+                                      C=C, D=D, DP=triton.next_power_of_2(D), DRIZZLE=grid is not None, BLOCK=BLOCK)
     return out
 
 

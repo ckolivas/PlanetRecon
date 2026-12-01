@@ -447,7 +447,7 @@ def test_gui_heartbeat_under_full_cpu_load(gui, tmp_path):
 def test_new_runs_snapshot_every_processing_control(gui, tmp_path, monkeypatch):
     """All visible settings, including cleared values, reach each fresh job."""
     import planetrecon.gui.app as module
-    from PySide6.QtWidgets import QComboBox, QCheckBox, QSpinBox
+    from PySide6.QtWidgets import QComboBox, QCheckBox, QDoubleSpinBox, QSpinBox
     _, win = gui
     calls = []
     def start(path, cfg, **options):
@@ -462,7 +462,7 @@ def test_new_runs_snapshot_every_processing_control(gui, tmp_path, monkeypatch):
     edits = dict(device='gpu', threads=7, batch_frames=3, max_ram_bytes=None,
         max_vram_bytes=None, bayer_override='BGGR', endian_override='big',
         endian_convention='spec', recover_complete_frames=True, reject_saturated=False, 
-        transparency_compensation=True, moon_stacking=False, centre_target=False, normalise_brightness=True, normalise_percent=80, motion_reference='best',
+        transparency_compensation=True, moon_stacking=False, centre_target=False, drizzle=1.7, normalise_brightness=True, normalise_percent=80, motion_reference='best',
         stack_percent=25, frame_selection_mode='frame_count', reference_index=2, max_shift_px=9.5, cadence_s=.2, exposure_s=.1,
         ap_size=40, fourier_weighting=False, fourier_power=2.,  # This window stacks without alignment points.
         bias_path='bias.npy', dark_path='dark.npy', flat_path='flat.npy',
@@ -480,7 +480,7 @@ def test_new_runs_snapshot_every_processing_control(gui, tmp_path, monkeypatch):
         edit = win.controls.fields[key]
         if isinstance(edit, QComboBox):edit.setCurrentIndex(edit.findData(value))
         elif isinstance(edit, QCheckBox):edit.setChecked(value)
-        elif isinstance(edit, QSpinBox):
+        elif isinstance(edit, (QSpinBox, QDoubleSpinBox)):
             edit.setKeyboardTracking(False)
             edit.lineEdit().setText(str(value))  # Uncommitted keyboard input.
         elif key == 'region':

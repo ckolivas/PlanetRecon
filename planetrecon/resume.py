@@ -50,6 +50,9 @@ def identity(source,config,calibration,should_cancel=None):
     if config.centre_target or config.surface_target:
         settings.pop('centre_target')
         capture['config'].pop('centre_target')
+    if config.drizzle == 1:
+        settings.pop('drizzle')
+        capture['config'].pop('drizzle')
     # Fourier weighting settings only bind jobs that use it.
     if not config.fourier_active:
         for key in ('fourier_weighting', 'fourier_power'):
@@ -102,8 +105,8 @@ def save(path,identity,state,*,geometry=False,should_cancel=None):
         Path(tmp).unlink(missing_ok=True)
 
 
-def load(path,expected,shape,n_frames,bayer,*,geometry=False,bins=0):
-    """``bins``: number of quality-bin accumulators a Fourier-weighted job keeps (0 for none)."""
+def load(path,expected,shape,n_frames,bayer,*,geometry=False,bins=0,native=None):
+    """``native``: the reference's (h, w) when it differs from the sums'. ``bins``: number of quality-bin accumulators a Fourier-weighted job keeps (0 for none)."""
     allowed_arrays=(GEOMETRY_ARRAYS if geometry else ARRAYS)+BIN_ARRAYS
     with np.load(path,allow_pickle=False) as data:
         meta=json.loads(str(data['metadata']))
@@ -167,7 +170,8 @@ def load(path,expected,shape,n_frames,bayer,*,geometry=False,bins=0):
     state['warnings']=warnings
     for name,arr in ((name,state[name]) for name in allowed_arrays):
         if arr is None:continue
-        expected_shape=(shape[:2] if name in ('reference','globe_weight','ring_weight') else
+        expected_shape=(tuple(native) if native is not None and name=='reference' else
+                        shape[:2] if name in ('reference','globe_weight','ring_weight') else
                         (bins,)+tuple(shape) if name in BIN_ARRAYS else shape)
         if arr.shape!=expected_shape or arr.dtype!=np.float64 or not np.isfinite(arr).all():
             raise ValueError(f'invalid state checkpoint array {name}')

@@ -249,8 +249,8 @@ class TorchSaturnAccumulator(TorchGlobeAccumulator, TorchSaturnWarp):
     allocates resident sums. Only scoring's region mask returns to the CPU.
     """
     def __init__(self, shape, model, color, accum, weight, demosaic_accum, demosaic_weight,
-                 globe_weight, ring_weight, ref, device='cuda:0'):
-        super().__init__(shape,model,color,accum,weight,demosaic_accum,demosaic_weight,device)
+                 globe_weight, ring_weight, ref, device='cuda:0', grid=None):
+        super().__init__(shape,model,color,accum,weight,demosaic_accum,demosaic_weight,device,grid)
         self.globe_weight,self.ring_weight = self.tensor(globe_weight),self.tensor(ring_weight)
         self.prepared_pose,self.source_info = None,None
 

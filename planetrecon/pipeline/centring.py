@@ -28,7 +28,7 @@ CLIPPED = 'the target reaches the frame edge'
 NO_TARGET = 'no target stands out from the background'
 
 
-def brightness_centre(image, valid=None):
+def brightness_centre(image, valid=None, sigma=1.):
     """((x, y) pixel position, None) of the target's centre of brightness, or (None, reason).
 
     Brightness counts above a threshold, from zero there, over the largest connected bright
@@ -44,7 +44,7 @@ def brightness_centre(image, valid=None):
         return None, NO_TARGET
     if not usable.all():
         image = np.where(usable, image, np.percentile(image[usable], 10))
-    smooth = gaussian_filter(image, 1., mode='nearest')
+    smooth = gaussian_filter(image, sigma, mode='nearest')
     border = np.concatenate((smooth[0], smooth[-1], smooth[1:-1, 0], smooth[1:-1, -1]))
     sky = float(np.median(border))
     noise = 1.4826 * float(np.median(np.abs(border - sky)))
@@ -67,7 +67,7 @@ def brightness_centre(image, valid=None):
     return (float(x @ light) / total, float(y @ light) / total), None
 
 
-def stack_centre(image, weight):
+def stack_centre(image, weight, sigma=1.):
     """``brightness_centre`` of a stack from its samples' own (h, w[, 3]) weights.
 
     Each colour is smoothed by its weights, which keeps its light where it was deposited.
@@ -78,11 +78,11 @@ def stack_centre(image, weight):
     shares = (.25, .5, .25) if image.shape[2] == 3 else (1. / image.shape[2],) * image.shape[2]
     luminance, support = 0., np.inf
     for c, share in enumerate(shares):
-        held = gaussian_filter(weight[..., c], 1., mode='constant')
-        light = gaussian_filter(image[..., c] * weight[..., c], 1., mode='constant')
+        held = gaussian_filter(weight[..., c], sigma, mode='constant')
+        light = gaussian_filter(image[..., c] * weight[..., c], sigma, mode='constant')
         luminance = luminance + share * np.divide(light, held, out=np.zeros_like(light), where=held > 0)
         support = np.minimum(support, held)
-    return brightness_centre(luminance, support > .01 * support.max())
+    return brightness_centre(luminance, support > .01 * support.max(), sigma)
 
 
 def spread(indices, count=CENTRE_FRAMES):
@@ -99,9 +99,11 @@ class Centring:
     The uncentred grid is the reference frame's own (for motion models, the output pose's).
     ``step`` is the part of ``offset`` beyond the image frames register to: a recorded reference
     frame lies on the uncentred grid, a placed template already on the first centred one.
+    Everything is in capture pixels; stacks have ``scale`` times as many (``drizzle``).
     """
 
-    def __init__(self, enabled=True, surface=False):
+    def __init__(self, enabled=True, surface=False, scale=1.):
+        self.scale = scale
         self.enabled = bool(enabled) and not surface
         self.measured = False
         self.offset = self.step = (0., 0.)
@@ -132,13 +134,13 @@ class Centring:
 
     def settle(self, image, weight):
         """Move the grid by the distance of a pilot stack's centre of brightness from the centre."""
-        centre, reason = stack_centre(image, weight)
+        centre, reason = stack_centre(image, weight, self.scale)
         if centre is None:
             if not self.measured:
                 self.reason = reason
         else:
             h, w = image.shape[:2]
-            x, y = centre[0] - (w - 1) / 2, centre[1] - (h - 1) / 2
+            x, y = (centre[0] - (w - 1) / 2) / self.scale, (centre[1] - (h - 1) / 2) / self.scale
             self.offset = self.offset[0] + x, self.offset[1] + y
             self.step = self.step[0] + x, self.step[1] + y
         self.measured = True
@@ -204,10 +206,11 @@ class Centring:
             detail['method'] = ('brightness centre of the largest connected target in a pilot stack of up to '
                                 f'{CENTRE_FRAMES} frames; samples deposited on the centred grid, no extra resampling')
             if image is not None:
-                centre, _ = stack_centre(image, weight)
+                centre, _ = stack_centre(image, weight, self.scale)
                 if centre is not None:
                     h, w = image.shape[:2]
-                    detail['residual_px'] = [round(centre[0] - (w - 1) / 2, 4), round(centre[1] - (h - 1) / 2, 4)]
+                    detail['residual_px'] = [round((centre[0] - (w - 1) / 2) / self.scale, 4),
+                                             round((centre[1] - (h - 1) / 2) / self.scale, 4)]
         return detail
 
 

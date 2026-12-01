@@ -48,17 +48,26 @@ HALF_BLOCK = 32
 def half(index):
     """Half (0 or 1) of the capture-order block containing frame ``index``."""
     return (int(index) // HALF_BLOCK) % 2
-# Radial ring centres in cycles per pixel; cos^2 transitions between them.
-BAND_CENTRES = tuple(np.round(np.arange(0., .5001, .01), 2))
+
+
+def band_centres(scale=1.):
+    """Radial ring centres in cycles per capture pixel, up to the Nyquist frequency of a stack
+    drizzled by ``scale``; cos^2 transitions between them."""
+    return tuple(np.round(np.arange(0., .5 * scale + 1e-4, .01), 2))
+
+
+BAND_CENTRES = band_centres()
+MAX_GAPS = .01  # of the target a drizzled rank bin's half may miss and still be compared
 SMOOTH_BANDS = 1.5  # Gaussian smoothing of the measurements across neighbouring rings
 RANK_TREND_DEGREE = 2
 WINDOW_LEVEL = .1
 WINDOW_TAPER_PX = 8.
 
 
-def rank_bins(frames_per_point):
-    """Rank bins for points stacking ``frames_per_point`` frames; accumulator 2b + h holds bin b, half h."""
-    return int(np.clip(frames_per_point // MIN_BIN_FRAMES, 2, BINS))
+def rank_bins(frames_per_point, scale=1.):
+    """Rank bins for points stacking ``frames_per_point`` frames; accumulator 2b + h holds bin b, half h.
+    Drizzle spreads each frame over ``scale``^2 as many pixels, so bins need that many more frames."""
+    return int(np.clip(frames_per_point // (MIN_BIN_FRAMES * scale ** 2), 2, BINS))
 
 
 def band_filters(shape):
@@ -85,15 +94,15 @@ class Bands:
     ``lower + 1`` with ``1 - low`` (the raised-cosine bands overlap only in neighbours), so per-band
     sums and filters need no (bands, h, w) stack (6.6 GB for a 16-megapixel frame)."""
 
-    def __init__(self, shape, real=False, *, multiplicity=False):
+    def __init__(self, shape, real=False, *, multiplicity=False, scale=1.):
         """Bands over the (h, w) frequency plane, or with ``real`` over rfft2's half plane (h, w // 2 + 1).
         With ``multiplicity`` (for ``real=True``), ``sums`` weights half-plane columns by their
         conjugate multiplicity (1 at DC/Nyquist, 2 elsewhere) so sums match the full plane."""
         h, w = int(shape[0]), int(shape[1])
         fy = np.fft.fftfreq(h)[:, None]
         fx = (np.fft.rfftfreq(w) if real else np.fft.fftfreq(w))[None, :]
-        c = np.asarray(BAND_CENTRES)
-        r = np.minimum(np.hypot(fy, fx), c[-1])
+        c = np.asarray(band_centres(scale))
+        r = np.minimum(np.hypot(fy, fx) * scale, c[-1])
         lower = np.clip(np.searchsorted(c, r, side='right') - 1, 0, len(c) - 1)
         top = lower == len(c) - 1
         span = c[np.minimum(lower + 1, len(c) - 1)] - c[lower]
@@ -155,16 +164,16 @@ def luminance(image):
     return image @ np.array([.25, .5, .25]) if image.ndim == 3 else image
 
 
-def _normalise(accum, weight):
-    return np.divide(accum, weight, out=np.zeros_like(accum), where=weight > 0)
+def _normalise(accum, weight, fill=None):
+    return np.divide(accum, weight, out=np.zeros_like(accum) if fill is None else fill.copy(), where=weight > 0)
 
 
-def window(image):
+def window(image, scale=1.):
     """Tapered target support: bright pixels, eroded, then smoothed."""
     lum = luminance(image)
     mask = lum > WINDOW_LEVEL * lum.max()
-    mask = binary_erosion(mask, iterations=int(WINDOW_TAPER_PX))
-    return gaussian_filter(mask.astype(float), WINDOW_TAPER_PX)
+    mask = binary_erosion(mask, iterations=int(round(WINDOW_TAPER_PX * scale)))
+    return gaussian_filter(mask.astype(float), WINDOW_TAPER_PX * scale)
 
 
 def halves(bin_accum, bin_weight):
@@ -183,13 +192,16 @@ def _spectra(taper, *, real=False):
     return spectrum
 
 
-def measure(bin_accum, bin_weight):
+def measure(bin_accum, bin_weight, scale=1.):
     """(bins, bands) transfer T and incoherent residual V, and (bins,) window weight D, per rank bin."""
     a, w = halves(bin_accum, bin_weight)
     full_a, full_w = a.sum(1), w.sum(1)
     total_accum, total_weight = full_a.sum(0), full_w.sum(0)
-    taper = window(_normalise(total_accum, total_weight))
-    bands = Bands(taper.shape, real=True, multiplicity=True)
+    total = _normalise(total_accum, total_weight)
+    taper = window(total, scale)
+    bands = Bands(taper.shape, real=True, multiplicity=True, scale=scale)
+    # A drizzled bin's few missing samples take the stack's value, which adds nothing to compare.
+    fill, gaps = (None, 0.) if scale == 1 else (total, MAX_GAPS)
     spectrum = _spectra(taper, real=True)
     used = taper > 0
     taper_sum = float(np.sum(taper))
@@ -199,14 +211,16 @@ def measure(bin_accum, bin_weight):
     area = bands.sums(np.ones(bands.shape))
     T, V = np.full((K, B), np.nan), np.full((K, B), np.nan)
     for k in range(K):
-        if not all((lum_w[k][h][used] > 0).all() for h in (0, 1)):
+        if not all(np.count_nonzero(lum_w[k][h][used] <= 0) <= gaps * np.count_nonzero(used) for h in (0, 1)):
             continue  # A bin missing part of the target cannot be compared.
-        own = spectrum(_normalise(full_a[k], full_w[k]))
-        other = spectrum(_normalise(total_accum - full_a[k], total_weight - full_w[k]))
+        own = spectrum(_normalise(full_a[k], full_w[k], fill))
+        other = spectrum(_normalise(total_accum - full_a[k], total_weight - full_w[k], fill))
         power = np.abs(other) ** 2
         cross = np.real(own * np.conj(other))
         # spectrum is linear: one rfft2 of (half_0 - half_1) instead of two.
         diff = _normalise(a[k, 0], w[k, 0]) - _normalise(a[k, 1], w[k, 1])
+        if fill is not None:
+            diff[(w[k, 0] <= 0) | (w[k, 1] <= 0)] = 0.
         split = np.abs(spectrum(diff)) ** 2
         T[k] = bands.sums(cross) / np.maximum(bands.sums(power), 1e-300)
         # Half variances scale as 1/D_h; the full bin's is c / (D0 + D1).
@@ -285,13 +299,13 @@ def _row_bands(work, rows):
 _POOL = {}
 
 
-def combine(bin_accum, bin_weight, W, half=None):
+def combine(bin_accum, bin_weight, W, half=None, scale=1.):
     """Ordinary stack plus each band's weighted-bin difference from it; one half with ``half``."""
     a, w = halves(bin_accum, bin_weight)
     a, w = (a.sum(1), w.sum(1)) if half is None else (a[:, half], w[:, half])
     accum, weight = a.sum(0), w.sum(0)
     base = _normalise(accum, weight)
-    bands = Bands(base.shape, real=True)  # Real images: half spectra (rfft2), half the work.
+    bands = Bands(base.shape, real=True, scale=scale)  # Real images: half spectra (rfft2), half the work.
     out = base.copy()
     # Equal weights reproduce the ordinary stack.
     varying = [b for b in range(bands.count) if not np.allclose(W[:, b], W[0, b], rtol=1e-12, atol=0.)]
@@ -315,12 +329,12 @@ def combine(bin_accum, bin_weight, W, half=None):
             n, d = num[j].reshape(base.shape), den[j].reshape(base.shape)
 
             def rows(part):
-                # where(weight > 0, normalise(n, d) - base, 0) for these rows, into the reused buffer.
+                # where(d > 0, n / d - base, 0) (no change where no weighted bin has samples) for these rows, into the reused buffer.
                 buf = difference[part]
                 buf.fill(0.)
                 np.divide(n[part], d[part], out=buf, where=d[part] > 0)
                 buf -= base[part]
-                buf[~valid[part]] = 0.
+                buf[~valid[part] | (d[part] <= 0)] = 0.
             _row_bands(rows, base.shape[0])
             term = sfft.rfft2(difference, axes=(0, 1), workers=WORKERS)
             idx, wt = sparse[b]
@@ -332,17 +346,17 @@ def combine(bin_accum, bin_weight, W, half=None):
     return np.where(weight > 0, out, 0.)
 
 
-def ring_snr(bin_accum, bin_weight, W):
+def ring_snr(bin_accum, bin_weight, W, scale=1.):
     """Signal-to-noise power per band of the weighted stack, from its halves' Fourier ring correlation.
 
     Each half has half the frames, so the full stack's ratio is twice a half's.
     """
-    first, second = (combine(bin_accum, bin_weight, W, half) for half in (0, 1))
-    taper = window(first + second)
+    first, second = (combine(bin_accum, bin_weight, W, half, scale) for half in (0, 1))
+    taper = window(first + second, scale)
     spectrum = _spectra(taper, real=True)
     f0, f1 = spectrum(first), spectrum(second)
     cross, p0, p1 = np.real(f0 * np.conj(f1)), np.abs(f0) ** 2, np.abs(f1) ** 2
-    bands = Bands(taper.shape, real=True, multiplicity=True)
+    bands = Bands(taper.shape, real=True, multiplicity=True, scale=scale)
     denom = np.sqrt(bands.sums(p0) * bands.sums(p1))
     frc = np.divide(bands.sums(cross), denom, out=np.full(bands.count, np.nan), where=denom > 0)
     clipped = np.clip(frc, 0., 1 - 1e-12)
@@ -355,19 +369,19 @@ def effective_frames(bin_weight, W):
     return [float((np.sum(W[:, b] * n) ** 2) / (np.sum(n) * np.sum(W[:, b] ** 2 * n))) for b in range(W.shape[1])]
 
 
-def apply(bin_accum, bin_weight, power):
+def apply(bin_accum, bin_weight, power, scale=1.):
     """Fourier-weighted image and its diagnostics."""
-    T, V, D = measure(bin_accum, bin_weight)
+    T, V, D = measure(bin_accum, bin_weight, scale)
     W = weights(T, V, D, power)
-    image = combine(bin_accum, bin_weight, W)
+    image = combine(bin_accum, bin_weight, W, scale=scale)
     clean = lambda a: np.where(np.isfinite(a), np.asarray(a, dtype=float), None).tolist()  # JSON has no NaN
     return image, {
         'method': 'local-quality rank bins split into halves of alternate 32-frame blocks; per-ring transfer T '
                   'against the stack of the other bins and incoherent residual V from the difference of the halves; image weights T^p / V '
                   'after smoothing across rings and a non-increasing fit of T over rank',
-        'bins': len(T), 'power': power, 'band_centres_cycles_per_px': list(BAND_CENTRES),
+        'bins': len(T), 'power': power, 'band_centres_cycles_per_px': list(band_centres(scale)),
         'transfer': clean(T), 'residual': clean(V), 'weights': clean(W),
         'effective_frame_share': clean(effective_frames(bin_weight, W)),
-        'ring_snr': clean(ring_snr(bin_accum, bin_weight, W)),
-        'ordinary_ring_snr': clean(ring_snr(bin_accum, bin_weight, np.ones_like(W))),
+        'ring_snr': clean(ring_snr(bin_accum, bin_weight, W, scale)),
+        'ordinary_ring_snr': clean(ring_snr(bin_accum, bin_weight, np.ones_like(W), scale)),
     }

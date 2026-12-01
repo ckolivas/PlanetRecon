@@ -31,13 +31,16 @@ def moon_positions(provenance):
     """[(x, y, fwhm or None)] in detector pixel centres from a result's moon provenance."""
     moons = (provenance or {}).get('moons') or {}
     entries = moons.get('moons') or moons.get('positions_px') or []
+    # Positions are output pixels; widths are capture pixels.
+    scale = ((provenance or {}).get('drizzle') or {}).get('scale', 1.)
     out = []
     for entry in entries:
         position = entry.get('output_position_px')
         if position is None or len(position) != 2 or not np.all(np.isfinite(position)):
             continue
         y, x = (float(v) for v in position)
-        out.append((x + .5, y + .5, entry.get('planet_registered_fwhm_px')))
+        fwhm = entry.get('planet_registered_fwhm_px')
+        out.append((x + .5, y + .5, fwhm * scale if fwhm else fwhm))
     return out
 
 

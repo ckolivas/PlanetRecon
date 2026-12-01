@@ -793,14 +793,15 @@ def assign_bins(order, chosen, n_bins, global_mask, global_scores):
 
 def select_locally(matcher, frames, read_plane, correlate, reference, count, global_mask, should_cancel=None,
                    use_cuda=False, progress=None, n_bins=0, global_scores=None, plan=None, measure_group=None,
-                   group=1):
+                   group=1, grid=None):
     """Measure local quality for ``frames`` and keep each AP's best ``count``.
 
     With ``n_bins``, each point's chosen frames are also split into equal-count
     local-quality rank bins, best first; ``global_scores`` (capture length)
     ranks the frames of ``global_mask`` the same way for use outside the points.
     ``measure_group(indices)``, when given, returns the global shifts and point
-    scores of ``group`` frames at a time (e.g. together on the device).
+    scores of ``group`` frames at a time (e.g. together on the device). ``grid``
+    (``drizzle.OutputGrid``) puts the blended weights on its output pixels.
     """
     quality = LocalQuality(matcher, use_cuda=use_cuda)
     if plan is not None:
@@ -830,4 +831,5 @@ def select_locally(matcher, frames, read_plane, correlate, reference, count, glo
     bins = global_bins = None
     if n_bins:
         bins, global_bins = assign_bins(order, chosen, n_bins, global_mask, global_scores)
-    return LocalSelection(matcher, chosen, frames, global_mask, shifts, bins, global_bins)
+    return LocalSelection(matcher if grid is None else grid.placed(matcher), chosen, frames, global_mask, shifts,
+                          bins, global_bins)

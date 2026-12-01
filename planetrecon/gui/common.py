@@ -38,7 +38,7 @@ def read_widget_state(fields):
             state[key] = edit.currentData()
         elif isinstance(edit, QCheckBox):
             state[key] = edit.isChecked()
-        elif isinstance(edit, QSpinBox):
+        elif isinstance(edit, (QSpinBox, QDoubleSpinBox)):
             edit.interpretText()
             state[key] = edit.value()
         else:
@@ -63,6 +63,8 @@ def restore_widget_state(fields, state, *, skip=()):
             elif isinstance(edit, QCheckBox) and isinstance(value, bool):
                 edit.setChecked(value)
             elif isinstance(edit, QSpinBox) and type(value) is int:
+                edit.setValue(value)
+            elif isinstance(edit, QDoubleSpinBox) and type(value) in (int, float):
                 edit.setValue(value)
             elif isinstance(edit, QLineEdit) and isinstance(value, str):
                 edit.setText(value)

@@ -236,9 +236,10 @@ class TorchGlobeWarp:
                           placement=placement, constants=constants)
         return tuple(o[0] for o in out) if P.single else out
 
-    def corners(self, x, y, valid):
+    def corners(self, x, y, valid, shape=None):
         """Bilinear destination pixels and weights, flattened per frame (leading batch axes kept)."""
         lead = x.shape[:-2]
+        h, w = (self.h, self.w) if shape is None else shape
         x, y = x-.5, y-.5
         finite = torch.isfinite(x) & torch.isfinite(y)
         x, y = torch.where(finite,x,-2.), torch.where(finite,y,-2.)
@@ -249,8 +250,8 @@ class TorchGlobeWarp:
         for dy, wy in ((0,1-fy),(1,fy)):
             for dx, wx in ((0,1-fx),(1,fx)):
                 xx, yy = ix+dx, iy+dy
-                keep = valid & (xx >= 0) & (xx < self.w) & (yy >= 0) & (yy < self.h)
-                yield ((yy.clamp(0,self.h-1)*self.w+xx.clamp(0,self.w-1)).reshape(*lead, -1),
+                keep = valid & (xx >= 0) & (xx < w) & (yy >= 0) & (yy < h)
+                yield ((yy.clamp(0,h-1)*w+xx.clamp(0,w-1)).reshape(*lead, -1),
                        (wy*wx*keep).reshape(*lead, -1))
 
     def render_tensor(self, image, src, ref, *, per_pose=False, gain_channels=None):
@@ -321,8 +322,13 @@ class TorchGlobeWarp:
 
 
 class TorchGlobeAccumulator(TorchGlobeWarp):
-    def __init__(self, shape, model, color, accum, weight, demosaic_accum, demosaic_weight, device='cuda:0'):
+    def __init__(self, shape, model, color, accum, weight, demosaic_accum, demosaic_weight, device='cuda:0',
+                 grid=None):
+        """``grid`` (``drizzle.OutputGrid``): the sums and reference-geometry maps are on its output pixels."""
         super().__init__(shape,model,device)
+        self.grid = grid
+        self.out_shape = (self.h, self.w) if grid is None else grid.shape
+        self.out_pixels = self.out_shape[0]*self.out_shape[1]
         self.accum, self.weight = self.tensor(accum), self.tensor(weight)
         self.demosaic_accum = None if demosaic_accum is None else self.tensor(demosaic_accum)
         self.demosaic_weight = None if demosaic_weight is None else self.tensor(demosaic_weight)
@@ -369,7 +375,7 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                 rows.append(self.tensor(weight).reshape(-1))
             if len(entries) < slots:
                 if zero is None:
-                    zero = torch.zeros(self.h*self.w, dtype=torch.float64, device=self.device)
+                    zero = torch.zeros(self.out_pixels, dtype=torch.float64, device=self.device)
                 rows.extend([zero] * (slots - len(entries)))
         maps = torch.stack(rows).view(len(frame_bins), slots, -1)
         return (index, maps,
@@ -394,6 +400,8 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
         demo = None if demo is None else self.tensor(demo).reshape(*lead, -1, 3)
         n = lead[0] if batch else 1
         x, y, valid, *gain, placed = self.placed_sample_map(pose, ref, sample_xy)
+        if self.grid is not None:
+            x, y = self.grid.edges(x, 1), self.grid.edges(y, 0)
         if gain:
             # Limb-darkening compensation scales each moved sample (geometry.limb).
             gain = gain[0].reshape(n, -1, 1)
@@ -412,8 +420,8 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
             frame_bins = ((bins if batch else [bins]) if bins and self.bin_accum is not None else None)
             slots = max((len(b) for b in frame_bins or ()), default=0)
             # One pass adds each sample to the main sums and to every rank bin its frame falls in.
-            # The bin weight maps (frames, slots, h*w) are staged in bounded chunks of frames.
-            chunk = max(1, self.BIN_TABLE // max(1, slots*self.h*self.w*8)) if slots else n
+            # The bin weight maps (frames, slots, output pixels) are staged in bounded chunks of frames.
+            chunk = max(1, self.BIN_TABLE // max(1, slots*self.out_pixels*8)) if slots else n
             covered = []
             for begin in range(0, n, chunk):
                 part = slice(begin, min(n, begin + chunk))
@@ -428,7 +436,7 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                     demo=None if demo is None else demo[part], cfa=self.channels,
                     labels=None if labels is None else labels[part], layer_sums=layer_sums,
                     layer_codes=codes, bins=table,
-                    sample_weight=None if placed is None else placed.reshape(n, -1)[part]))
+                    sample_weight=None if placed is None else placed.reshape(n, -1)[part], shape=self.out_shape))
             covered = torch.cat(covered)
             return (covered > 0).tolist() if batch else bool(covered[0] > 0)
         members = {}  # accumulator -> ([frame positions], [weight maps])
@@ -437,14 +445,14 @@ class TorchGlobeAccumulator(TorchGlobeWarp):
                 members.setdefault(k, ([], []))
                 members[k][0].append(position)
                 members[k][1].append(weight)
-        corners = list(self.corners(x, y, valid))
+        corners = list(self.corners(x, y, valid, self.out_shape))
         if placed is not None:
             placed = placed.reshape(*lead, -1)
             corners = [(index, weight * placed) for index, weight in corners]
         covered = self._scatter_corners(corners, values, demo, score, lead,
                                         (self.accum, self.weight, self.demosaic_accum, self.demosaic_weight), True)
         for k, (positions, weights) in members.items():
-            maps = torch.zeros((n, self.h*self.w), dtype=torch.float64, device=self.device)
+            maps = torch.zeros((n, self.out_pixels), dtype=torch.float64, device=self.device)
             maps[positions] = torch.stack([self.tensor(m).reshape(-1) for m in weights])
             self._scatter_corners(corners, values, None, maps if batch else maps[0], lead,
                                   (self.bin_accum[k], self.bin_weight[k], None, None), False)

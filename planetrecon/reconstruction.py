@@ -34,6 +34,7 @@ class ReconstructionConfig:
     transparency_compensation: bool = False
     moon_stacking: bool = True
     centre_target: bool = True
+    drizzle: float = 1.0
     normalise_brightness: bool = False
     normalise_percent: int = 70
     stack_percent: int = 100
@@ -170,6 +171,11 @@ class ReconstructionConfig:
             raise ValueError('moon_stacking must be a bool')
         if type(self.centre_target) is not bool:
             raise ValueError('centre_target must be a bool')
+        if (type(self.drizzle) not in (int, float) or not .9 < self.drizzle < 3.1
+                or not 10 <= round(self.drizzle * 10) <= 30
+                or abs(self.drizzle * 10 - round(self.drizzle * 10)) > 1e-6):
+            raise ValueError('drizzle must be from 1.0 to 3.0 in steps of 0.1')
+        object.__setattr__(self, 'drizzle', round(float(self.drizzle), 1))
         if type(self.stack_percent) is not int or not 1 <= self.stack_percent <= 100:
             raise ValueError('stack_percent must be an integer from 1 to 100')
         if self.frame_selection_mode not in ('quality_range', 'frame_count'):

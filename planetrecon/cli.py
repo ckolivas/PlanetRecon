@@ -61,6 +61,9 @@ def main(argv: list[str] | None = None) -> int:
     st.add_argument('--centre-target', action=argparse.BooleanOptionalAction, default=True,
                     help='put the target\'s centre of brightness at the centre of the frame or stacking region '
                          '(default); --no-centre-target keeps the target where the capture has it')
+    st.add_argument('--drizzle', type=float, default=1.0,
+                    help='output scale, 1.0-3.0 in steps of 0.1 (default 1.0, off): drop samples onto a grid '
+                         'this many times finer than the capture')
     st.add_argument('--normalise-brightness', action=argparse.BooleanOptionalAction, default=False,
                     help='apply one output gain so the stack peak reaches the requested full-scale percentage')
     st.add_argument('--normalise-percent', type=int, default=70,
@@ -281,6 +284,7 @@ def main(argv: list[str] | None = None) -> int:
             transparency_compensation=args.transparency_compensation,
             moon_stacking=args.moon_stacking,
             centre_target=args.centre_target,
+            drizzle=args.drizzle,
             normalise_brightness=args.normalise_brightness,
             normalise_percent=args.normalise_percent,
             stack_percent=args.stack_percent,

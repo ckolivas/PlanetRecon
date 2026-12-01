@@ -64,7 +64,7 @@ def test_mid_job_cuda_failure_retains_sums_and_continues(monkeypatch):
     expected=stack_source(source,cfg)
     class Failing(Backend):
         name='cuda';precision='float64';calls=0
-        def backproject(self,raw,offset,color):
+        def backproject(self,raw,offset,color,grid=None):
             self.calls+=1
             if self.calls==2:raise RuntimeError('simulated CUDA out of memory')
             offsets=(-offset[1],-offset[0])

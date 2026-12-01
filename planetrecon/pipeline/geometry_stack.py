@@ -489,22 +489,27 @@ def _stack_source_geometry(
     bayer = is_bayer(color)
     demosaic = PreparedBilinearDemosaic((h, w), color) if bayer else None
     rgb = color in ("RGB", "BGR") or bayer
+    from planetrecon.pipeline.drizzle import OutputGrid
+    grid = OutputGrid((h, w), config.drizzle) if config.drizzle != 1 else None
+    out_h, out_w = (h, w) if grid is None else grid.shape
     if rgb:
-        accum = np.zeros((h, w, 3), dtype=np.float64)
-        weight = np.zeros((h, w, 3), dtype=np.float64)
+        accum = np.zeros((out_h, out_w, 3), dtype=np.float64)
+        weight = np.zeros((out_h, out_w, 3), dtype=np.float64)
         channel_order = "RGB"
     else:
-        accum = np.zeros((h, w), dtype=np.float64)
-        weight = np.zeros((h, w), dtype=np.float64)
+        accum = np.zeros((out_h, out_w), dtype=np.float64)
+        weight = np.zeros((out_h, out_w), dtype=np.float64)
         channel_order = "mono"
     demosaic_accum = None
     demosaic_weight = None
-    globe_weight = np.zeros((h, w), dtype=np.float64)
-    ring_weight = np.zeros((h, w), dtype=np.float64)
+    globe_weight = np.zeros((out_h, out_w), dtype=np.float64)
+    ring_weight = np.zeros((out_h, out_w), dtype=np.float64)
     # Fourier weighting keeps one accumulator pair per local-quality rank bin and half.
     from planetrecon.pipeline import fourier_weights
-    rank_bins = (fourier_weights.rank_bins(int(np.count_nonzero(selection.accepted)))
+    rank_bins = (fourier_weights.rank_bins(int(np.count_nonzero(selection.accepted)), config.drizzle)
                  if config.fourier_active and selection is not None else 0)
+    if grid is not None:
+        grid.check_memory(3 if rgb else 1, 2 * rank_bins, config)
 
     def cancelled_before_geometry():
         result = ReconstructionResult(
@@ -810,7 +815,7 @@ def _stack_source_geometry(
             if not bayer or colour_retry:
                 raise
     from planetrecon.pipeline.centring import VERSION as CENTRING_VERSION, Centring, spread
-    centring = Centring(config.centre_target, config.surface_target)
+    centring = Centring(config.centre_target, config.surface_target, config.drizzle)
     local_template = local_support = local_render = None
     local_selection = None
     # Device registration planes when surface or ring drift is tracked on CUDA.
@@ -1011,7 +1016,8 @@ def _stack_source_geometry(
         if len(local_matcher.centres):
             local_selection, selection = _motion_local_quality(
                 local_matcher, selection, reference_selection, observe, group, anchor_pose, ref_pose, model,
-                use_cuda=backend.name == 'cuda', should_cancel=should_cancel, n_bins=rank_bins)
+                use_cuda=backend.name == 'cuda', should_cancel=should_cancel, n_bins=rank_bins,
+                grid=grid)
         if backend.name == 'cuda':
             import torch
             # The reference stays fixed for this run; avoid rebuilding and
@@ -1063,6 +1069,8 @@ def _stack_source_geometry(
 
     snapshot_provenance = capture_provenance(source, requested_config, calibration)
     snapshot_provenance['scalar_frame_weight'] = 'linear quality'
+    if grid is not None:
+        snapshot_provenance['drizzle'] = grid.provenance()
     snapshot_provenance['motion_reference'] = reference_plan
     snapshot_provenance['frame_brightness'] = 'recorded detector values; explicit calibration only; no per-frame brightness normalisation'
     snapshot_provenance["preprocessing_cache"] = cache_status or {"status": "disabled"}
@@ -1126,6 +1134,8 @@ def _stack_source_geometry(
         sx,sy = (xg,yg) if sample_xy is None else sample_xy
         xd, yd, valid, gain, misplaced, held = deposit_model.src_to_ref(sx, sy, pose, ref_pose, gain=True,
                                                                        placement=True)
+        if grid is not None:
+            xd, yd = grid.edges(xd, 1), grid.edges(yd, 0)
         # Globe light the deposit map keeps far from its spin position counts less (geometry.limb).
         placed = placement_share(misplaced, deposit_model.ring_light(sx, sy, pose)
                                  if hasattr(deposit_model, 'ring_light') else None, held)
@@ -1135,9 +1145,9 @@ def _stack_source_geometry(
             valid &= ~layer_info['moon'] & ~layer_info['ring_degenerate']
 
         def push(samples, mask=True):
-            return bilinear_push(samples, yd - 0.5, xd - 0.5, (h, w), valid=valid & mask, weights=placed)
+            return bilinear_push(samples, yd - 0.5, xd - 0.5, (out_h, out_w), valid=valid & mask, weights=placed)
         if bayer:
-            signal, weights = np.zeros((h, w, 3)), np.zeros((h, w, 3))
+            signal, weights = np.zeros((out_h, out_w, 3)), np.zeros((out_h, out_w, 3))
             for c, mask in cfa_channel_masks:
                 signal[..., c], weights[..., c] = push(calibrated, mask)
             return signal, weights, push
@@ -1223,11 +1233,20 @@ def _stack_source_geometry(
     if centring_warning and centring_warning not in warnings:
         warnings = [*warnings, centring_warning]
 
+    accumulate_on = backend.name
+    if grid is not None and backend.name == 'cuda':
+        from planetrecon.pipeline.baseline import _device_sums_fit
+        if not _device_sums_fit((out_h, out_w), 3 if rgb else 1, n_bins, None)['fits']:
+            accumulate_on = 'cpu'
+            message = ('drizzle_on_cpu: the drizzled sums are too large for the available GPU memory, so frames are '
+                       'added on the CPU, which is slower')
+            if message not in warnings:
+                warnings = [*warnings, message]
     execution_history = list(dict.fromkeys([*execution_history, backend.name]))
     device_drift = ring_on_device or surface_tracker is not None or field_tracker is not None
     snapshot_provenance['execution_history'] = execution_history
     snapshot_provenance['geometry_execution'] = {
-        'projection_and_accumulation': backend.name,
+        'projection_and_accumulation': accumulate_on,
         'geometry_estimation': 'cpu',
         'drift_matching': 'cuda' if device_drift else 'cpu',
         'ring_reference_warps_and_correlations': backend.name if ring_registration is not None else 'unused',
@@ -1243,7 +1262,7 @@ def _stack_source_geometry(
         poses, ref_pose, anchor_pose, model, restored, snapshot_provenance, on_event, backend.name, h, w, rgb,
         color if bayer else None, read=lambda index: usable_frame(source.read_raw(index)),
         drift=lambda index, frame: frame_drift(index, frame), plane=lambda frame: _alignment_plane(frame, color),
-        should_cancel=should_cancel, cancelled=cancelled)
+        should_cancel=should_cancel, cancelled=cancelled, grid=grid)
 
     def moon_score(index, score):
         """A frame's scalar weight for its moon windows: outside the alignment points the global
@@ -1267,15 +1286,15 @@ def _stack_source_geometry(
             moon_stack.add(contribution, entry[3])
 
     gpu_accumulator = None
-    if backend.name == 'cuda':
+    if accumulate_on == 'cuda':
         if isinstance(model, SaturnSceneModel):
             from planetrecon.backends.torch_saturn import TorchSaturnAccumulator
             gpu_accumulator = TorchSaturnAccumulator((h,w),model,color,accum,weight,
-                None,None,globe_weight,ring_weight,ref_pose)
+                None,None,globe_weight,ring_weight,ref_pose,grid=grid)
         else:
             from planetrecon.backends.torch_globe import TorchGlobeAccumulator
             gpu_accumulator = TorchGlobeAccumulator((h,w),model,color,accum,weight,
-                                                   None,None)
+                                                   None,None,grid=grid)
         if n_bins:
             gpu_accumulator.enable_bins(bin_accum, bin_weight)
 
@@ -1352,6 +1371,9 @@ def _stack_source_geometry(
     # Device groups whenever drift is tracked on CUDA and every per-frame step has a batched form.
     grouped = (gpu_planes is not None and gpu_accumulator is not None
                and (selection is not None or not isinstance(model, SaturnSceneModel)))
+    # Frames whose output-sized weight maps are on the device together.
+    add_frames = max(1, int(FRAME_GROUP / config.drizzle ** 2))
+
     def stack_group(members):
         """Accumulate (index, calibrated) frames together; returns (used, rejected)."""
         import torch
@@ -1372,17 +1394,22 @@ def _stack_source_geometry(
         if not kept:
             return 0, len(members)
         chosen = torch.as_tensor(kept, device=stacked.device)
-        bins = [frame_bins(indices[k], s, True) for k, s in zip(kept, scores)] if n_bins else None
-        score = torch.as_tensor(scores, device=stacked.device, dtype=torch.float64)
-        if local_selection is not None:
-            # Blend of the alignment points that selected each frame, in reference geometry.
-            score = score[:, None, None] * torch.stack([local_selection.weights_tensor(indices[k]) for k in kept])
         sample_xy = None
         if config.local_alignment:
             sample_xy = predicted_local_coordinates_batch(local_template_with_support, colour_planes[chosen],
                                                           frame_poses, anchor_pose, renderer.__self__, point_grid)
-        covered = gpu_accumulator.add(stacked[chosen], frame_poses, ref_pose, score,
-                                      None, sample_xy, bins=bins)
+        covered = []
+        for start in range(0, len(kept), add_frames):
+            part = slice(start, start + add_frames)
+            bins = [frame_bins(indices[k], s, True) for k, s in zip(kept[part], scores[part])] if n_bins else None
+            score = torch.as_tensor(scores[part], device=stacked.device, dtype=torch.float64)
+            if local_selection is not None:
+                # Blend of the alignment points that selected each frame, in reference geometry.
+                score = score[:, None, None] * torch.stack(
+                    [local_selection.weights_tensor(indices[k]) for k in kept[part]])
+            covered += gpu_accumulator.add(
+                stacked[chosen[part]], frame_poses[part], ref_pose, score, None,
+                None if sample_xy is None else tuple(a[part] for a in sample_xy), bins=bins)
         add_moons([(indices[k], frames[k], pose, moon_score(indices[k], s),
                     None if colour_retry else planes[k])
                    for k, pose, s, ok in zip(kept, frame_poses, scores, covered) if ok])
@@ -1566,7 +1593,7 @@ def _stack_source_geometry(
     image = _normalise_stack(accum, weight)
     fourier_detail = None
     if n_bins and n_used:
-        image, fourier_detail = fourier_weights.apply(bin_accum, bin_weight, config.fourier_power)
+        image, fourier_detail = fourier_weights.apply(bin_accum, bin_weight, config.fourier_power, config.drizzle)
     if moon_stack is not None:
         image = moon_stack.composite(image)
         snapshot_provenance['moons']['moons'] = moon_stack.provenance()
@@ -1616,6 +1643,8 @@ def _stack_source_geometry(
     )
     complete_bayer_rgb(result)
     result.provenance['centring'] = centring.report(result.image, weight)
+    if grid is not None:
+        grid.report_gaps(result)
     emit(result.stage, incomplete=result.incomplete)
     return result
 
@@ -1656,7 +1685,7 @@ def _sky_placement(model, ref_pose):
 
 def _setup_moons(source, config, selection, local_selection, local_matcher, poses, ref_pose, anchor_pose, model,
                  restored, provenance, on_event, backend_name, h, w, rgb, bayer, *, read, drift, plane,
-                 should_cancel=None, cancelled=False):
+                 should_cancel=None, cancelled=False, grid=None):
     """(MoonStack or None, its checkpoint state or None, ``place(pose)``) for a motion-model stack.
 
     Moons are found and calibrated as in ordinary stacking (pipeline.moons), on output pixels:
@@ -1685,7 +1714,7 @@ def _setup_moons(source, config, selection, local_selection, local_matcher, pose
         stack = moon_module.MoonStack(
             [moon_module.Moon.from_dict(m) for m in restored['moons']['moons']], (h, w), channels, times, t_out,
             bayer=bayer, accum=restored['moon_accum'], weight=restored['moon_weight'],
-            counts=restored['moons'].get('counts'))
+            counts=restored['moons'].get('counts'), grid=grid)
         summary = restored['moons'].get('summary', {})
     else:
         placements = {}
@@ -1718,7 +1747,7 @@ def _setup_moons(source, config, selection, local_selection, local_matcher, pose
             np.flatnonzero(local_selection.global_mask if local_selection is not None else selection.accepted),
             read_placed, times, t_out, real_time=real_time, points=points, point_reach=.75 * config.ap_size,
             progress=progress, check_cancel=check_cancel)
-        stack = moon_module.MoonStack(found, (h, w), channels, times, t_out, bayer=bayer)
+        stack = moon_module.MoonStack(found, (h, w), channels, times, t_out, bayer=bayer, grid=grid)
     state = {**stack.state(), 'summary': summary}
     if not stack.moons:
         stack = None
@@ -1728,14 +1757,12 @@ def _setup_moons(source, config, selection, local_selection, local_matcher, pose
                          'and camera drift; windows sampled by translation'),
         'time_unit': 's' if real_time else 'frame', **summary,
         'stacked': len(stack.moons) if stack is not None else 0,
-        'positions_px': [] if stack is None else [
-            {'output_position_px': [round(m.y, 3), round(m.x, 3)],
-             'planet_registered_fwhm_px': m.detail.get('planet_registered_fwhm_px')} for m in stack.moons]}
+        'positions_px': [] if stack is None else stack.positions()}
     return stack, state, place
 
 
 def _motion_local_quality(matcher, selection, reference_selection, observe, group, anchor_pose, ref_pose, model, *,
-                          use_cuda, should_cancel, n_bins=0):
+                          use_cuda, should_cancel, n_bins=0, grid=None):
     """Per-point local quality with a motion model.
 
     Points live on the derotated anchor-geometry reference. Each frame is
@@ -1789,6 +1816,8 @@ def _motion_local_quality(matcher, selection, reference_selection, observe, grou
     ok &= np.isfinite(rx) & np.isfinite(ry)
     placed = SimpleNamespace(shape=matcher.shape, spacing=matcher.spacing,
                              centres=np.column_stack([np.where(ok, ry, rows) - .5, np.where(ok, rx, cols) - .5]))
+    if grid is not None:
+        placed = grid.placed(placed)
     bins = global_bins = None
     if n_bins:
         from planetrecon.pipeline.ap_align import assign_bins

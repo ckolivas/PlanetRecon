@@ -258,25 +258,35 @@ def _stack_source(
     colour_registration = config.local_alignment and bayer
     alignment_plane = partial(_colour_registration_plane, demosaic=demosaic) if colour_registration else _alignment_plane
     rgb = color in ("RGB", "BGR") or bayer
+    from planetrecon.pipeline.drizzle import OutputGrid
+    grid = OutputGrid((h, w), config.drizzle) if config.drizzle != 1 else None
+    out_h, out_w = (h, w) if grid is None else grid.shape
     if rgb:
-        accum = np.zeros((h, w, 3), dtype=np.float64)
-        weight = np.zeros((h, w, 3), dtype=np.float64)
+        accum = np.zeros((out_h, out_w, 3), dtype=np.float64)
+        weight = np.zeros((out_h, out_w, 3), dtype=np.float64)
         channel_order = "RGB"
     else:
-        accum = np.zeros((h, w), dtype=np.float64)
-        weight = np.zeros((h, w), dtype=np.float64)
+        accum = np.zeros((out_h, out_w), dtype=np.float64)
+        weight = np.zeros((out_h, out_w), dtype=np.float64)
         channel_order = "mono"
     # Fourier weighting keeps one accumulator pair per local-quality rank bin.
     from planetrecon.pipeline import fourier_weights
-    rank_bins = (fourier_weights.rank_bins(int(np.count_nonzero(selection.accepted)))
+    rank_bins = (fourier_weights.rank_bins(int(np.count_nonzero(selection.accepted)), config.drizzle)
                  if config.fourier_active else 0)
     n_bins = 2 * rank_bins
+    if grid is not None:
+        grid.check_memory(3 if rgb else 1, n_bins, config)
     bin_accum = np.zeros((n_bins,) + accum.shape) if n_bins else None
     bin_weight = np.zeros((n_bins,) + weight.shape) if n_bins else None
 
     from planetrecon.pipeline.ap_align import within_shift
     from planetrecon.pipeline.centring import VERSION as CENTRING_VERSION, Centring, spread
-    centring = Centring(config.centre_target, config.surface_target)
+    centring = Centring(config.centre_target, config.surface_target, config.drizzle)
+
+    def placed(shift):
+        """A registration pull as one onto the output grid."""
+        shift = centring.pulled(shift)
+        return shift if grid is None else grid.field(shift)
 
     def usable_frame(raw):
         """The calibrated frame, or None when it has non-finite samples or too many saturated ones."""
@@ -322,6 +332,8 @@ def _stack_source(
     if selection is not None:
         snapshot_provenance['preprocessing'] = selection.summary
     snapshot_provenance["registration"] = "Gaussian 1.5px amplitude correlation with subpixel peak fit"
+    if grid is not None:
+        snapshot_provenance['drizzle'] = grid.provenance()
     if memory_report is not None:
         snapshot_provenance['cuda_allocation_budget'] = memory_report
     next_index = 0
@@ -343,7 +355,8 @@ def _stack_source(
         if centring.enabled:
             state_identity['centring_version'] = CENTRING_VERSION
     if resume_from is not None:
-        restored = resume.load(resume_from, state_identity, accum.shape, n, bayer, bins=n_bins)
+        restored = resume.load(resume_from, state_identity, accum.shape, n, bayer, bins=n_bins,
+                               native=(h, w))
         centring.restore(restored['centring'])
         bin_accum, bin_weight = restored['bin_accum'], restored['bin_weight']
         accum, weight = restored["accum"], restored["weight"]
@@ -529,14 +542,15 @@ def _stack_source(
                                                  n_bins=rank_bins if n_bins else 0,
                                                  global_scores=selection.measurements[:, 0], plan=reader.expect,
                                                  measure_group=rank_group if cuda_ranking else None,
-                                                 group=setup_group)
+                                                 group=setup_group, grid=grid)
             except RuntimeError as exc:
                 cpu_fallback(exc)
                 local_selection = select_locally(local_matcher, screened, read_plane, backend.phase_correlation,
                                                  reference, count, selection.accepted.copy(), should_cancel,
                                                  progress=setup_progress,
                                                  n_bins=rank_bins if n_bins else 0,
-                                                 global_scores=selection.measurements[:, 0], plan=reader.expect)
+                                                 global_scores=selection.measurements[:, 0], plan=reader.expect,
+                                                 grid=grid)
             selection = replace(selection, accepted=local_selection.frames())
             detail['local_quality'] = {
                 'frames_per_point': count, 'ranked_frames': len(screened),
@@ -549,7 +563,7 @@ def _stack_source(
         snapshot_provenance['registration'] += ' + alignment points'
         resident = None
         if backend.name == 'cuda':
-            resident = _device_sums_fit((h, w), 3 if rgb else 1, n_bins, memory_report)
+            resident = _device_sums_fit((out_h, out_w), 3 if rgb else 1, n_bins, memory_report)
             if not resident['fits']:
                 # Large frames (e.g. a 16-megapixel lunar surface with rank bins): registration stays on
                 # CUDA, and each frame is added to the host sums, which are authoritative anyway.
@@ -562,9 +576,10 @@ def _stack_source(
                 # Every screened frame is selected: each frame weighs its score everywhere.
                 import torch
                 zeros = lambda *size: torch.zeros(size, dtype=torch.float64, device='cuda:0')
-                blend = zeros(h, 1), zeros(1, w), zeros(h * w), torch.ones(h * w, dtype=torch.float64, device='cuda:0')
-            device_sums = DeviceSums((h, w), 3 if rgb else 1, n_bins, blend)
-            group_frames = _group_frames(h * w, 6 if rgb else 2, memory_report)
+                blend = zeros(out_h, 1), zeros(1, out_w), zeros(out_h * out_w), torch.ones(
+                    out_h * out_w, dtype=torch.float64, device='cuda:0')
+            device_sums = DeviceSums((out_h, out_w), 3 if rgb else 1, n_bins, blend)
+            group_frames = _group_frames(out_h * out_w, 6 if rgb else 2, memory_report)
             detail['cuda_execution'].update(
                 frame_group=group_frames,
                 accumulation=('fused Triton backprojection and slot sums (footprints computed per pixel)'
@@ -711,13 +726,13 @@ def _stack_source(
             select = torch.as_tensor(rows, device='cuda:0')
             images = images[select]
             ncc_host = ncc_host[rows] if points else None
-        fields = centring.pulled(matcher.solve(ncc_host, [shifts[k] for k in rows]))
+        fields = placed(matcher.solve(ncc_host, [shifts[k] for k in rows]))
         if device_sums.kernels is not None:
             from planetrecon.detector import BAYER_PATTERNS
             labels = ([["RGB".index(c) for c in row] for row in BAYER_PATTERNS[color]] if bayer else None)
-            contributions = device_sums.kernels.pull(images, fields, labels)
+            contributions = device_sums.kernels.pull(images, fields, labels, grid)
         else:
-            contributions = backend.backproject_group(images, fields, color)
+            contributions = backend.backproject_group(images, fields, color, grid)
         indices, scores, pairs = [], [], []
         for f, k in enumerate(rows):
             index = kept[k][0]
@@ -737,7 +752,7 @@ def _stack_source(
                     score = score * float(local_selection.global_mask[index])
                 if score > 0:
                     pending_moons[index] = (followed[k], score)
-        return set(indices), (indices, contributions.reshape(len(rows), h * w, -1), pairs)
+        return set(indices), (indices, contributions.reshape(len(rows), out_h * out_w, -1), pairs)
 
     pinned = {}
 
@@ -753,7 +768,7 @@ def _stack_source(
         buffer = pinned.get('maps')
         if buffer is None or buffer.shape[0] < needed:
             # The selection map and this frame's rank bins (each frame falls in a bin's one half).
-            buffer = pinned['maps'] = torch.empty((needed, h, w), dtype=torch.float64, pin_memory=True)
+            buffer = pinned['maps'] = torch.empty((needed, out_h, out_w), dtype=torch.float64, pin_memory=True)
         buffer[0].copy_(local_selection.weights_tensor(index))
         if n_bins and order:
             # A few maps at a time keep the device's working set small beside the frame.
@@ -816,18 +831,20 @@ def _stack_source(
                 cpu_fallback(exc)
                 local_matcher.use_cuda = False
                 shift = local_matcher.displacement(plane, shift)
-        shift = centring.pulled(shift)
+        shift = placed(shift)
         projected = None
         if backend.name == 'cuda':
             try:
-                projected = backend.backproject(calibrated, shift, color)
+                projected = backend.backproject(calibrated, shift, color, grid)
             except RuntimeError as exc:
                 cpu_fallback(exc)
                 if hasattr(shift, 'detach'):
                     local_matcher.release_cuda()
                     local_matcher.use_cuda = False
-                    shift = centring.pulled(local_matcher.displacement(plane, global_shift))
-        if projected is None and local_matcher is not None:
+                    shift = placed(local_matcher.displacement(plane, global_shift))
+        if projected is None and grid is not None:
+            projected = grid.backproject(calibrated, shift, color)
+        elif projected is None and local_matcher is not None:
             projected = cpu_backproject(calibrated, shift, color)
         if projected is not None:
             if local_selection is not None and backend.name == 'cuda':
@@ -865,6 +882,7 @@ def _stack_source(
         _add_products(terms, config.threads)
 
     from planetrecon.pipeline.cpu_pool import CPUFramePool
+    out_shape = (out_h, out_w, *shape[2:])
 
     def pilot_stack():
         """(accum, weight) of a spread sample of frames, contributed as the stack's are; None when cancelled."""
@@ -898,7 +916,7 @@ def _stack_source(
             finally:
                 device_sums.discard()
         reader.expect(indices)
-        with CPUFramePool(config, shape, len(indices), enabled=backend.name == 'cpu',
+        with CPUFramePool(config, out_shape, len(indices), enabled=backend.name == 'cpu',
                           should_cancel=should_cancel) as pool:
             if local_matcher is not None and pool.workers > 1:
                 local_matcher.should_cancel = pool.stop.is_set
@@ -949,7 +967,7 @@ def _stack_source(
             moon_stack = moon_module.MoonStack(
                 [moon_module.Moon.from_dict(m) for m in restored['moons']['moons']], (h, w), channels, times,
                 t_out, bayer=color if bayer else None, accum=restored['moon_accum'], weight=restored['moon_weight'],
-                counts=restored['moons'].get('counts'))
+                counts=restored['moons'].get('counts'), grid=grid)
             moon_summary = restored['moons'].get('summary', {})
         else:
             def read_moon_plane(index):
@@ -985,7 +1003,7 @@ def _stack_source(
                 cpu_fallback(exc)
                 found, moon_summary = find_moons()
             moon_stack = moon_module.MoonStack(found, (h, w), channels, times, t_out,
-                                               bayer=color if bayer else None)
+                                               bayer=color if bayer else None, grid=grid)
         moon_state = {**moon_stack.state(), 'summary': moon_summary}
         if not moon_stack.moons:
             moon_stack = None
@@ -995,11 +1013,9 @@ def _stack_source(
             'stacked': len(moon_stack.moons) if moon_stack is not None else 0,
             # Output positions (pixel indices, y then x) known before stacking, so progress
             # previews can point to the moons too.
-            'positions_px': [] if moon_stack is None else [
-                {'output_position_px': [round(m.y, 3), round(m.x, 3)],
-                 'planet_registered_fwhm_px': m.detail.get('planet_registered_fwhm_px')} for m in moon_stack.moons]}
+            'positions_px': [] if moon_stack is None else moon_stack.positions()}
 
-    with CPUFramePool(config, shape, n-next_index, enabled=backend.name == 'cpu',
+    with CPUFramePool(config, out_shape, n-next_index, enabled=backend.name == 'cpu',
                       should_cancel=should_cancel) as pool:
         if backend.name == 'cpu':
             report.frame_workers = pool.workers
@@ -1126,7 +1142,7 @@ def _stack_source(
     image = _normalise_stack(accum, weight)
     fourier_detail = None
     if n_bins and n_used:
-        image, fourier_detail = fourier_weights.apply(bin_accum, bin_weight, config.fourier_power)
+        image, fourier_detail = fourier_weights.apply(bin_accum, bin_weight, config.fourier_power, config.drizzle)
     if moon_stack is not None:
         image = moon_stack.composite(image)
         snapshot_provenance['moons']['moons'] = moon_stack.provenance()
@@ -1165,6 +1181,8 @@ def _stack_source(
     )
     complete_bayer_rgb(result)
     result.provenance['centring'] = centring.report(result.image, cov)
+    if grid is not None:
+        grid.report_gaps(result)
     emit(result.stage, incomplete=result.incomplete)
     return result
 
@@ -1235,7 +1253,9 @@ def _add_products(terms, threads):
 def _device_sums_fit(shape, channels, n_bins, memory_report):
     """Whether alignment points' resident CUDA sums (ordinary plus every rank bin, float64) fit
     in half of the free device memory, or of the CUDA allocation budget; a report either way."""
+    import gc
     import torch
+    gc.collect()  # An earlier stack's closures are cycles that still hold its sums.
     h, w = shape
     needed = (n_bins + 1) * h * w * 2 * channels * 8
     room = torch.cuda.mem_get_info()[0] + torch.cuda.memory_reserved() - torch.cuda.memory_allocated()

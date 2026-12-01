@@ -563,13 +563,15 @@ class MoonStack:
     """Per-moon windows accumulated on each moon's own position."""
 
     def __init__(self, moons, shape, channels, times, t_out, *, bayer=None, accum=None, weight=None,
-                 counts=None):
+                 counts=None, grid=None):
+        """``grid`` (``drizzle.OutputGrid``): windows are its output pixels; moons stay in capture pixels."""
+        self.grid, self.scale = grid, 1. if grid is None else grid.scale
         self.moons = list(moons)
         self.times, self.t_out = times, float(t_out)
         self.bayer = bayer
         self.shape = tuple(shape[:2])
         fwhm = max([m.detail.get('planet_registered_fwhm_px', 6.) for m in self.moons] or [6.])
-        self.radius = window_radius(fwhm)
+        self.radius = int(np.ceil(window_radius(fwhm) * self.scale))
         n = 2 * self.radius + 1
         tail = () if channels == 1 else (channels,)
         self.window_shape = (n, n) + tail
@@ -581,8 +583,18 @@ class MoonStack:
         self.modelled = np.array(counts.get('modelled', [0] * len(self.moons)), dtype=np.int64)
         self.masks = self._masks()
 
+    def position(self, moon):
+        """A moon's output pixel (y, x)."""
+        return (moon.y, moon.x) if self.grid is None else (self.grid.output(moon.y, 0), self.grid.output(moon.x, 1))
+
+    def positions(self):
+        """Provenance known before stacking."""
+        return [{'output_position_px': [round(v, 3) for v in self.position(m)],
+                 'planet_registered_fwhm_px': m.detail.get('planet_registered_fwhm_px')} for m in self.moons]
+
     def _origin(self, moon):
-        return int(round(moon.y)) - self.radius, int(round(moon.x)) - self.radius
+        y, x = self.position(moon)
+        return int(round(y)) - self.radius, int(round(x)) - self.radius
 
     def _masks(self):
         r = self.radius
@@ -591,13 +603,15 @@ class MoonStack:
         for k, moon in enumerate(self.moons):
             oy, ox = self._origin(moon)
             gy, gx = yy + oy + r, xx + ox + r
-            d = np.hypot(gy - moon.y, gx - moon.x)
+            y, x = self.position(moon)
+            d = np.hypot(gy - y, gx - x)
             u = np.clip((.95 * r - d) / (.25 * r), 0., 1.)
             mask = u * u * (3 - 2 * u)
             for j, other in enumerate(self.moons):
-                if j != k and np.hypot(other.y - moon.y, other.x - moon.x) < 2 * r:
-                    dj = np.hypot(gy - other.y, gx - other.x)
-                    mask = mask / (1 + np.exp(-(dj - d) / NEIGHBOUR_SOFTNESS))
+                oy, ox = self.position(other)
+                if j != k and np.hypot(oy - y, ox - x) < 2 * r:
+                    dj = np.hypot(gy - oy, gx - ox)
+                    mask = mask / (1 + np.exp(-(dj - d) / (NEIGHBOUR_SOFTNESS * self.scale)))
             masks.append(mask)
         return np.asarray(masks)
 
@@ -708,6 +722,8 @@ class MoonStack:
         bilinearly (``detector.cfa_accumulate`` restricted to the window, with cached colour masks)."""
         r = self.radius
         n = 2 * r + 1
+        if self.grid is not None:
+            return [self._drizzled(frame, moon, y, x) for frame, y, x in zip(calibrated, sy, sx)]
         fy, fx = round(moon.y) - r + sy, round(moon.x) - r + sx
         iy, ix = np.floor(fy).astype(int), np.floor(fx).astype(int)
         out = [(None, None)] * len(sy)
@@ -732,6 +748,17 @@ class MoonStack:
         for j, f in enumerate(keep):
             out[f] = (add[j], wt[j])
         return out
+
+    def _drizzled(self, frame, moon, sy, sx):
+        y, x = (self.grid.capture(origin + np.arange(2 * self.radius + 1.), axis) + shift
+                for axis, (origin, shift) in enumerate(zip(self._origin(moon), (sy, sx))))
+        if any(not p[0] >= 0 or p[-1] >= size - 1 for p, size in zip((y, x), frame.shape)):
+            return None, None
+        masks = None
+        if self.bayer is not None:
+            from planetrecon.pipeline.local_align import _cfa_masks
+            masks = _cfa_masks(frame.shape, self.bayer)
+        return self.grid.sample(np.asarray(frame), y[:, None], x[None, :], masks)
 
     def _cfa_masks(self, size, py, px):
         """(size, size, 3) colour masks of a window whose origin has row and column parity (py, px)."""
@@ -780,9 +807,9 @@ class MoonStack:
             plane = np.divide(self.accum[k], w, out=np.zeros_like(w), where=w > 0)
             if plane.ndim == 3:
                 plane = plane.mean(-1)
-            fwhm = _fwhm(plane, self.radius, self.radius, min(20, self.radius)) if w.any() else None
-            moons.append({**moon.detail, 'output_position_px': [round(moon.y, 3), round(moon.x, 3)],
-                          'stacked_fwhm_px': None if fwhm is None else round(fwhm, 2),
+            fwhm = _fwhm(plane, self.radius, self.radius, min(int(round(20 * self.scale)), self.radius)) if w.any() else None
+            moons.append({**moon.detail, 'output_position_px': [round(v, 3) for v in self.position(moon)],
+                          'stacked_fwhm_px': None if fwhm is None else round(fwhm / self.scale, 2),
                           'frames_following_measured_tilt': int(self.followed[k]),
                           'frames_on_drift_model': int(self.modelled[k])})
         return moons

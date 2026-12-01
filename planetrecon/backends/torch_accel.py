@@ -129,38 +129,44 @@ class TorchBackend(Backend):
     PULL_BAND_BYTES = 1 << 27
 
     @classmethod
-    def _pull_many(cls, images, shift_xy):
+    def _pull_many(cls, images, shift_xy, grid=None):
         """Share displacement upload and each corner across signal and support.
 
         ``images`` may include ``SUPPORT`` for the pulled support of an all-ones
         plane. Only one corner's indices and weights are alive at a time.
+        ``grid`` (``drizzle.OutputGrid``) pulls onto its output pixels, where the shift is given.
         """
         image = next(value for value in images if value is not cls.SUPPORT)
         h, w = image.shape[:2]
-        if np.ndim(shift_xy[0]) or np.ndim(shift_xy[1]):
+        if grid is not None or np.ndim(shift_xy[0]) or np.ndim(shift_xy[1]):
+            oh, ow = (h, w) if grid is None else grid.shape
             sx = torch.as_tensor(shift_xy[0], device=image.device, dtype=torch.float64)
             sy = torch.as_tensor(shift_xy[1], device=image.device, dtype=torch.float64)
-            if sx.shape != (h, w) or sy.shape != (h, w):
+            if grid is not None and sx.ndim == sy.ndim == 0:
+                sx, sy = sx.expand(oh, ow), sy.expand(oh, ow)
+            if sx.shape != (oh, ow) or sy.shape != (oh, ow):
                 raise ValueError('dense displacement must match the detector shape')
             if not bool(torch.isfinite(sx).all() & torch.isfinite(sy).all()):
                 raise ValueError('dense displacement must be finite')
-            results = [torch.zeros((h, w), dtype=torch.float64, device=image.device) if value is cls.SUPPORT
-                       else torch.zeros_like(value) for value in images]
+            results = [torch.zeros((oh, ow) + (() if value is cls.SUPPORT else tuple(value.shape[2:])),
+                                   dtype=torch.float64 if value is cls.SUPPORT else value.dtype,
+                                   device=image.device) for value in images]
             # Bands of rows bound the coordinate, index and gather temporaries (a 16-megapixel
             # frame would otherwise need several GiB at once); each pixel's arithmetic is unchanged.
             channels = max(value.shape[-1] if value is not cls.SUPPORT and value.ndim == 3 else 1 for value in images)
-            band = max(1, cls.PULL_BAND_BYTES // (w * 8 * (6 + channels)))
-            x_base = torch.arange(w, device=image.device, dtype=torch.float64)[None, :]
-            for top in range(0, h, band):
-                rows = slice(top, min(h, top + band))
-                y = torch.arange(rows.start, rows.stop, device=image.device, dtype=torch.float64)[:, None] + sy[rows]
+            band = max(1, cls.PULL_BAND_BYTES // (ow * 8 * (6 + channels)))
+            y_base, x_base = cls._positions(h, w, grid, image.device)
+            x_base = x_base[None, :]
+            for top in range(0, oh, band):
+                rows = slice(top, min(oh, top + band))
+                y = y_base[rows, None] + sy[rows]
                 x = x_base + sx[rows]
                 iy, ix = torch.floor(y).long(), torch.floor(x).long()
                 fy, fx = y-iy, x-ix
                 for dy, wy in ((0, 1-fy), (1, fy)):
                     for dx, wx in ((0, 1-fx), (1, fx)):
                         yy, xx = iy+dy, ix+dx
-                        weight = wy*wx*((yy >= 0) & (yy < h) & (xx >= 0) & (xx < w))
+                        weight = cls._drop(wy, grid)*cls._drop(wx, grid)*((yy >= 0) & (yy < h) & (xx >= 0) & (xx < w))
                         yy, xx = yy.clamp(0, h-1), xx.clamp(0, w-1)
                         for value, result in zip(images, results):
                             if value is cls.SUPPORT:
@@ -187,6 +193,18 @@ class TorchBackend(Backend):
                         else:
                             result[dst] += value[src] * wt
         return results
+
+    @staticmethod
+    def _positions(h, w, grid, device):
+        """Capture rows and columns of the output pixels."""
+        if grid is not None:
+            return grid.tensors(device)[:2]
+        return tuple(torch.arange(n, device=device, dtype=torch.float64) for n in (h, w))
+
+    @staticmethod
+    def _drop(weight, grid):
+        """A bilinear weight as that of a drop one output pixel wide (``pipeline.drizzle``)."""
+        return weight if grid is None else (grid.scale*weight-(grid.scale-1)).clamp_min(0.)
 
     @classmethod
     def _neighbors(cls, image):
@@ -251,20 +269,20 @@ class TorchBackend(Backend):
             return .5*image[...,1]+.25*image[...,0]+.25*image[...,2]
         return image
 
-    def backproject_tensors(self, raw, shift_xy, color):
+    def backproject_tensors(self, raw, shift_xy, color, grid=None):
         """Device contributions (signal, weight, None, support); Bayer CFA sites give their own weight."""
         from planetrecon.detector import BAYER_PATTERNS
         image=self._to_device(raw)
         image=image if image.dtype==torch.float64 else image.to(torch.float64)
         if color in BAYER_PATTERNS:
             self._bayer(image.shape,color)
-            return (*self._pull_many((image[...,None]*self._mask_weights,self._mask_weights),shift_xy),None,None)
-        add,support=self._pull_many((image,self.SUPPORT),shift_xy)
+            return (*self._pull_many((image[...,None]*self._mask_weights,self._mask_weights),shift_xy,grid),None,None)
+        add,support=self._pull_many((image,self.SUPPORT),shift_xy,grid)
         if image.ndim==3:
             support=support[...,None].expand_as(add).contiguous()
         return add,support,None,None
 
-    def backproject_group(self, images, fields, color):
+    def backproject_group(self, images, fields, color, grid=None):
         """Contributions of frames (B, h, w[, 3]) pulled by dense fields (B, 2, h, w): (B, h, w, 2C)
         float64, the C signal channels then their C weights (CFA sites for Bayer, else the support).
 
@@ -275,7 +293,8 @@ class TorchBackend(Backend):
         images=images if images.dtype==torch.float64 else images.to(torch.float64)
         B,h,w=images.shape[:3]
         fields=torch.as_tensor(fields,device='cuda:0',dtype=torch.float64)
-        if fields.shape!=(B,2,h,w):
+        oh,ow=(h,w) if grid is None else grid.shape
+        if fields.shape!=(B,2,oh,ow):
             raise ValueError('dense displacement must match the detector shape')
         if not bool(torch.isfinite(fields).all()):
             raise ValueError('dense displacement must be finite')
@@ -286,17 +305,18 @@ class TorchBackend(Backend):
             values=torch.cat((images[...,None]*masks,masks.expand(B,h,w,3)),-1)
         else:
             values=images if images.ndim==4 else images[...,None]
-        y=torch.arange(h,device='cuda:0',dtype=torch.float64)[None,:,None]+fields[:,1]
-        x=torch.arange(w,device='cuda:0',dtype=torch.float64)[None,None,:]+fields[:,0]
+        rows,cols=self._positions(h,w,grid,'cuda:0')
+        y=rows[None,:,None]+fields[:,1]
+        x=cols[None,None,:]+fields[:,0]
         iy,ix=torch.floor(y).long(),torch.floor(x).long()
         fy,fx=y-iy,x-ix
         frame=torch.arange(B,device='cuda:0')[:,None,None]
-        total=torch.zeros(values.shape,dtype=torch.float64,device='cuda:0')
-        support=None if bayer else torch.zeros((B,h,w),dtype=torch.float64,device='cuda:0')
+        total=torch.zeros((B,oh,ow,values.shape[-1]),dtype=torch.float64,device='cuda:0')
+        support=None if bayer else torch.zeros((B,oh,ow),dtype=torch.float64,device='cuda:0')
         for dy,wy in ((0,1-fy),(1,fy)):
             for dx,wx in ((0,1-fx),(1,fx)):
                 yy,xx=iy+dy,ix+dx
-                weight=wy*wx*((yy>=0)&(yy<h)&(xx>=0)&(xx<w))
+                weight=self._drop(wy,grid)*self._drop(wx,grid)*((yy>=0)&(yy<h)&(xx>=0)&(xx<w))
                 yy,xx=yy.clamp(0,h-1),xx.clamp(0,w-1)
                 total+=values[frame,yy,xx]*weight[...,None]
                 if support is not None:
@@ -305,6 +325,6 @@ class TorchBackend(Backend):
             return total
         return torch.cat((total,support[...,None].expand(*total.shape)),-1)
 
-    def backproject(self, raw, shift_xy, color):
+    def backproject(self, raw, shift_xy, color, grid=None):
         """CUDA mono/RGB/CFA contributions; CPU retains authoritative sums."""
-        return tuple(None if v is None else v.cpu().numpy() for v in self.backproject_tensors(raw, shift_xy, color))
+        return tuple(None if v is None else v.cpu().numpy() for v in self.backproject_tensors(raw, shift_xy, color, grid))

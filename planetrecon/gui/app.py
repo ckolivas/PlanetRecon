@@ -1585,6 +1585,13 @@ class MainWindow:
             if self.view.currentText() == 'Input' and self.applied_region is not None:
                 ox, oy, w, h = self.applied_region
                 extent = (h, w)
+            grid = None
+            drizzle = (self.preview.provenance.get('drizzle')
+                       if self.view.currentText() != 'Input' and self.preview is not None else None)
+            if drizzle:
+                from planetrecon.pipeline.drizzle import OutputGrid
+                grid = OutputGrid(drizzle['capture_shape'], drizzle['scale'])
+                extent = grid.native
             motion_key = (
                 extent, config.geometry_mode, config.field_center_x, config.field_center_y,
                 config.equatorial_radius_px, config.flattening, config.pole_pa_rad,
@@ -1604,6 +1611,8 @@ class MainWindow:
 
             def point(x, y):
                 # Detector pixel centres onto the strided preview, then the pixmap.
+                if grid is not None:
+                    x, y = grid.edges(x, 1), grid.edges(y, 0)
                 return QPointF(((x + ox - .5) / stride + .5) * sx, ((y + oy - .5) / stride + .5) * sy)
             painter = get_painter()
             head = max(8., .03 * min(pixmap.width(), pixmap.height()))

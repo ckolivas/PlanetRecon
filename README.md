@@ -394,6 +394,13 @@ keeps its size, so a target moved far leaves out part of one side of the frame, 
 warning. Turn it off for captures framed off centre on purpose: the target then stays
 where the reference frame or motion model's output pose has it. See [centring](docs/centring.md).
 
+**Drizzle** (`--drizzle`, 1.0 to 3.0 in steps of 0.1; 1.0, the default, is off) drops each
+recorded sample once onto an output grid that many times finer than the capture. It can
+recover detail from undersampled captures whose frames move by fractions of a pixel, but
+needs many frames: pixels no sample reaches stay missing, with a warning. Time and memory
+grow with the square of the scale. All other settings stay in capture pixels. See
+[drizzle](docs/drizzle.md).
+
 **Stacking region** stacks only part of the detector. Drag a box on the **Input** view
 (the whole first frame); drag inside it to move it and its edges or corners to resize it.
 It snaps to even pixels, so a colour filter pattern is unchanged. **Whole frame** clears

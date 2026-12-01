@@ -63,6 +63,9 @@ def test_settings_roundtrip_and_new_capture(tmp_path):
     fields = win.controls.fields
     assert 'quality_weighting' not in fields
     fields['moon_stacking'].setChecked(False)
+    assert fields['drizzle'].text() == '1.0 (off)'
+    for _ in range(7):
+        fields['drizzle'].stepUp()
     fields['device'].setCurrentText('gpu')
     fields['geometry_mode'].setCurrentIndex(fields['geometry_mode'].findData('saturn'))
     fields['ring_inner_radius_px'].setText('120.25')
@@ -88,6 +91,7 @@ def test_settings_roundtrip_and_new_capture(tmp_path):
     assert restored.encoding.currentText() == 'png16'
     assert restored.save_gamma.text() == '1.2'
     assert not restored.controls.configuration().moon_stacking
+    assert restored.controls.configuration().drizzle == 1.7
     assert restored.quality_plot.absolute_control.isChecked()
     assert restored.quality_plot.log_control.isChecked()
     other = MainWindow(tmp_path / 'Jup.ser', settings_path=path)
