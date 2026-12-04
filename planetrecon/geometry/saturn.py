@@ -10,7 +10,7 @@ from planetrecon.geometry.coords import detector_to_sky, detector_xy_grids, sky_
 from planetrecon.geometry.fit import fit_disc_ellipse
 from planetrecon.geometry.globe import (GlobeParams, body_to_obs_matrix, body_to_sky, field_rotate_sky, globe_hit,
                                         render_globe_texture)
-from planetrecon.geometry.limb import LIMB_TAPER_MU, ld_ratio
+from planetrecon.geometry.limb import LIMB_TAPER_MU, PLACEMENT_PX, ld_ratio
 from planetrecon.geometry.model import FieldOnlyModel, OblateGlobeModel, SceneModel
 from planetrecon.geometry.pose import FramePose
 from planetrecon.geometry.rings import (
@@ -223,6 +223,21 @@ class SaturnSceneModel(SceneModel):
         # Only the near half lies in front of the disc; the far half is hidden behind it.
         return (1.0 - _smoothstep((beyond - lo) / (hi - lo))) * (z >= 0)
 
+    def front_ring_hold(self, sx, sy, dsx, dsy, *, _coords=None):
+        """``front_ring_cover`` where moving by the field-free sky offset (dsx, dsy) would carry ring
+        light across the ring's edges by PLACEMENT_PX (smoothstep between them); numpy or torch.
+        At low openings spin runs along the near ring, so the globe's alignment serves both."""
+        if self.edge_on:
+            return 0.0 * sx
+        coords = self._ring_plane_coords(sx, sy) if _coords is None else _coords
+        _z, xb, yb, _r2, r = coords
+        rt, (px, py) = self.ring_body, self.ring_plane
+        dxb = (rt[0, 0] + rt[0, 2] * px) * dsx + (rt[0, 1] + rt[0, 2] * py) * dsy
+        dyb = (rt[1, 0] + rt[1, 2] * px) * dsx + (rt[1, 1] + rt[1, 2] * py) * dsy
+        cross = abs(xb * dxb + yb * dyb) / r.clip(1.0, None) * self.ring_foreshortening
+        lo, hi = PLACEMENT_PX
+        return self.front_ring_cover(sx, sy, _coords=coords) * _smoothstep((cross - lo) / (hi - lo))
+
     def front_ring_inside(self, sx, sy, *, _coords=None):
         """Share (0..1) of ring light where the near ring crosses the globe: 1 from
         RING_FRONT_INSIDE_PX inside its edges, 0 outside them; numpy or torch. Zero for edge-on rings."""
@@ -334,8 +349,12 @@ class SaturnSceneModel(SceneModel):
         dx = fx + blend*np.where(blend > 0, gx-fx, 0.)
         dy = fy + blend*np.where(blend > 0, gy-fy, 0.)
         coords = None if self.edge_on else self._ring_plane_coords(sx, sy)
-        # The near ring in front of the globe keeps ring alignment, not the globe's spin.
-        keep = 1. - self.front_ring_cover(sx, sy, _coords=coords)
+        # The near ring in front of the globe keeps ring alignment where spin would move it across its edges.
+        dsx, dsy = dx - fx, fy - dy
+        if self.apply_field:
+            dsx, dsy = field_rotate_sky(dsx, dsy, -ref.field_angle_rad)
+        keep = 1. - self.front_ring_hold(sx, sy, dsx, dsy, _coords=coords)
+        ring_in = self.front_ring_inside(sx, sy, _coords=coords)
         dx, dy = fx + keep*(dx - fx), fy + keep*(dy - fy)
         if self.ring_motion:
             # Ring points turn about the pole; zero weight on and near the globe.
@@ -354,11 +373,11 @@ class SaturnSceneModel(SceneModel):
         else:
             ratio = ld_ratio(np.asarray(mu_ref, dtype=np.float64), np.asarray(info['mu'], dtype=np.float64),
                              self.ld_power)
-            scale = 1. + keep*(blend*np.where(blend > 0, ratio - 1., 0.))
+            scale = 1. + (1. - ring_in)*keep*(blend*np.where(blend > 0, ratio - 1., 0.))
         if not placement:
             return dx, dy, valid, scale
         # Globe light deposited at fx + keep*blend*(g - f) belongs at g.
-        spin = np.where(use, np.hypot(gx - fx, gy - fy), 0.) * (1. - self.front_ring_inside(sx, sy, _coords=coords))
+        spin = np.where(use, np.hypot(gx - fx, gy - fy), 0.) * (1. - ring_in)
         return dx, dy, valid, scale, (1. - keep*blend) * spin, (1. - keep) * blend * spin
 
 

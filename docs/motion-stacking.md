@@ -120,8 +120,9 @@ partly derotated: at most about 3 px of residual motion at the ends of a
 10-minute Jupiter capture, where limb darkening and blur already dominate.
 
 **Placement weight (long spans).** The limb taper, and Saturn's near ring over
-the globe (which keeps ring alignment, with globe spin fading back in 1-4 px
-beyond its edges), hold some globe light off its spin position. Within one
+the globe (which keeps ring alignment where spin would carry it across its
+edges, with globe spin fading back in 1-4 px beyond them), hold some globe light
+off its spin position. Within one
 capture that is under a pixel or two. A capture set spanning half an hour turns
 Saturn about 9 degrees, about 14 px at the disc centre, so frames from its first
 and last captures put that light up to 6 px from where it belongs at the limb and

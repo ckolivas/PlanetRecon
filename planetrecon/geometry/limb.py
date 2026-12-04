@@ -123,6 +123,8 @@ def placement_weight(error, ring=None, held=None):
     else:
         limb = _spread(_lost(error - held), PLACEMENT_SPREAD_PX)
         beside = _spread(_lost(error), RING_SPREAD_PX)
+        # Per frame of a batch: a frame holding nothing beside a ring spreads as the limb.
+        beside = beside * (held > 0).reshape(*held.shape[:-2], -1).any(-1)[..., None, None]
         lost = np.maximum(limb, beside) if isinstance(limb, np.ndarray) else limb.maximum(beside)
     return 1. - (lost if ring is None else lost * (1. - ring))
 

@@ -15,13 +15,13 @@ SATURN_RATE = 1.6378e-4
 H, W, CX, CY, R = 200, 320, 160.3, 100.2, 60.
 
 
-def globe():
-    return GlobeParams(equatorial_radius_px=R, flattening=.1, pole_pa_rad=-.05, sub_obs_lat_rad=-.13,
+def globe(lat=-.13):
+    return GlobeParams(equatorial_radius_px=R, flattening=.1, pole_pa_rad=-.05, sub_obs_lat_rad=lat,
                        sub_obs_lon0_rad=0., surface_rate_rad_s=SATURN_RATE, reference_epoch_s=0.)
 
 
-def saturn():
-    return SaturnSceneModel(globe(), RingParams(1.5*R, 2.25*R, .35, None, None), apply_field=True,
+def saturn(lat=-.13):
+    return SaturnSceneModel(globe(lat), RingParams(1.5*R, 2.25*R, .35, None, None), apply_field=True,
                             apply_surface=True, ld_power=.5)
 
 
@@ -49,25 +49,32 @@ def test_half_an_hour_drops_the_limb_band_gradually():
     assert max(np.abs(np.diff(weight, axis=0)).max(), np.abs(np.diff(weight, axis=1)).max()) < .2
 
 
-def test_saturn_ring_light_over_the_globe_is_not_misplaced_globe_light():
-    model = saturn()
+@pytest.mark.parametrize('lat', [-.13, -.45])
+def test_saturn_ring_light_over_the_globe_is_not_misplaced_globe_light(lat):
+    model = saturn(lat)
     src = FramePose(900., 0., CX, CY)  # Field-free sky offsets are then x - CX, CY - y.
-    *_, error, _held = deposit(model, 900., src)
+    *_, error, held = deposit(model, 900., src)
     x, y = detector_xy_grids(H, W)
     sx, sy = x - CX, CY - y
     on_globe = model.classify_detector(x, y, src)['on_globe']
     inside = model.front_ring_inside(sx, sy)
     cover = model.front_ring_cover(sx, sy)
     assert np.all(error[on_globe & (inside == 1)] == 0)
-    # Globe light the ring alignment holds beside the ring's edges is misplaced by the spin.
-    beside = on_globe & (inside == 0) & (cover > .99) & (np.hypot(sx, sy) < .6*R)
-    assert beside.any() and error[beside].min() > PLACEMENT_PX[1]
+    # Ring alignment holds globe light beside the ring only where spin would carry ring light
+    # across its edges: never near the central meridian, where spin runs along the ring.
+    beside = on_globe & (inside == 0) & (cover > .99)
+    assert beside.any() and held[beside & (abs(sx) < .2*R)].max() < PLACEMENT_PX[0]
+    weight = placement_weight(error, model.ring_light(x, y, src), held)
+    if lat == -.13:  # At a low opening the globe beside the ring keeps every frame.
+        assert weight[beside & (np.hypot(sx, sy) < .35*R)].min() > .99  # Clear of the limb band.
+    else:
+        assert (held[beside] > PLACEMENT_PX[1]).any()
 
 
 def test_a_long_span_keeps_every_frame_in_the_ring_and_drops_only_a_strip_beside_it():
     # Ring light over the globe is placed correctly by every frame, and the loss beside the
     # ring spreads only a few pixels: the limb's wider spread made a band ~40 px deep.
-    model = saturn()
+    model = saturn(-.45)
     src = FramePose(900., 0., CX, CY)
     *_, error, held = deposit(model, 900., src)
     x, y = detector_xy_grids(H, W)
@@ -75,7 +82,7 @@ def test_a_long_span_keeps_every_frame_in_the_ring_and_drops_only_a_strip_beside
     ring = model.ring_light(x, y, src)
     weight = placement_weight(error, ring, held)
     on_globe = model.classify_detector(x, y, src)['on_globe']
-    centre = on_globe & (np.hypot(sx, sy) < .5*R)
+    centre = on_globe & (np.hypot(sx, sy) < .8*R)
     assert np.all(weight[centre & (ring == 1)] == 1.)
     beside = centre & (held > PLACEMENT_PX[1]) & (ring == 0)
     assert beside.any() and weight[beside].max() < .05
@@ -84,9 +91,9 @@ def test_a_long_span_keeps_every_frame_in_the_ring_and_drops_only_a_strip_beside
     far = distance_transform_edt(~(held > 0)) > 12
     inner = on_globe & (np.hypot(sx, sy) < .35*R)  # Clear of the limb band's own spread.
     assert (inner & far).any() and weight[inner & far].min() > .99
-    # Without the narrow spread beside the ring, the same rows would lose frames.
+    # Without the narrow spread beside the ring, rows near the held strip would lose more frames.
     from planetrecon.geometry.limb import PLACEMENT_SPREAD_PX
-    assert placement_weight(error, ring)[inner & far].min() < .9 and PLACEMENT_SPREAD_PX[0] > 3
+    assert ((weight - placement_weight(error, ring))[on_globe] > .1).any() and PLACEMENT_SPREAD_PX[0] > 3
 
 
 @pytest.mark.skipif('gpu' not in devices(), reason='CUDA unavailable')

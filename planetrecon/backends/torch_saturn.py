@@ -143,6 +143,7 @@ class TorchSaturnWarp(TorchGlobeWarp):
         from planetrecon.backends import triton_warp as K
         from planetrecon.geometry.saturn import (RING_FRONT_EDGE_PX, RING_FRONT_INSIDE_PX, RING_MOTION_CLEAR_PX,
                                                  RING_MOTION_EDGE_PX, RING_MOTION_FADE_PER_SHIFT)
+        from planetrecon.geometry.limb import PLACEMENT_PX
         model, g = self.model, self.model.globe
         P = self.poses(src, ref)
         moving = [model.apply_surface and g.surface_rate_rad_s*(s.t_s-r.t_s) != 0 for s, r in zip(P.srcs, P.refs)]
@@ -171,7 +172,7 @@ class TorchSaturnWarp(TorchGlobeWarp):
                 v, sunward = clearance[k] if k < len(clearance) else ((0., 0.), False)
                 constants += [float(v[0]), float(v[1]), float(sunward)]
             constants += [*RING_FRONT_EDGE_PX, *RING_MOTION_EDGE_PX, *RING_MOTION_CLEAR_PX, RING_MOTION_FADE_PER_SHIFT,
-                          RING_FRONT_INSIDE_PX]
+                          RING_FRONT_INSIDE_PX, *PLACEMENT_PX]
             constants_t = torch.tensor(constants, device=self.device, dtype=torch.float64)
             self._saturn_constants_cache[ckey] = constants_t
         params_t = torch.as_tensor(params.reshape(-1), device=self.device)
@@ -211,14 +212,16 @@ class TorchSaturnWarp(TorchGlobeWarp):
         if model.apply_field:
             sx, sy = self.rotate(sx, sy, P.angles([-p.field_angle_rad for p in P.srcs]))
         coords = model._ring_plane_coords(sx, sy)
-        keep = 1.-model.front_ring_cover(sx, sy, _coords=coords)
-        rest = [1.+keep*(gain-1.) for gain in rest]
-        ring_in = None
+        dsx, dsy = out_x-fx, fy-out_y
+        if model.apply_field:
+            dsx, dsy = self.rotate(dsx, dsy, P.angles([-r.field_angle_rad for r in P.refs]))
+        keep = 1.-model.front_ring_hold(sx, sy, dsx, dsy, _coords=coords)
+        ring_in = model.front_ring_inside(sx, sy, _coords=coords)
+        globe = 1.-ring_in
+        rest = [1.+globe*keep*(gain-1.) for gain in rest]
         if place is not None:
-            ring_in = model.front_ring_inside(sx, sy, _coords=coords)
-            globe = 1.-ring_in
             place = (globe*place[0], globe*keep*place[1], globe*(1.-keep)*place[1])
-        return fx+keep*(out_x-fx), fy+keep*(out_y-fy), rest, place, ring_in
+        return fx+keep*(out_x-fx), fy+keep*(out_y-fy), rest, place, ring_in if place is not None else None
 
     def ring_motion(self, src, ref, out_x, out_y, x=None, y=None):
         """Add the rings' turn with the planet (SaturnSceneModel.src_to_ref) to mapped coordinates."""

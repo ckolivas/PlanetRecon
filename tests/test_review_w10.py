@@ -48,7 +48,8 @@ def test_exposed_far_ring_is_classified_by_depth():
 
 
 def test_near_ring_over_the_globe_keeps_ring_alignment_and_observed_samples():
-    """The ring in front of the globe does not move with the globe's spin; the rest of the disc does."""
+    """The ring in front of the globe does not move with the globe's spin where that would carry
+    it across its edges; the rest of the disc does."""
     model = setup(spin=1.2)
     x, y = detector_xy_grids(48, 64)
     source = FramePose(1., .2, 32., 24.)
@@ -58,13 +59,17 @@ def test_near_ring_over_the_globe_keeps_ring_alignment_and_observed_samples():
     xd, yd, valid = model.src_to_ref(x, y, source, reference)
     gx, gy, gv = model.globe_model.src_to_ref(x, y, source, reference)
     fx, fy, _ = model.field_model.src_to_ref(x, y, source, reference)
-    assert overlap.any() and valid[overlap].all()
-    np.testing.assert_allclose(xd[overlap], fx[overlap], atol=1e-12)
-    np.testing.assert_allclose(yd[overlap], fy[overlap], atol=1e-12)
     from planetrecon.geometry.coords import detector_to_sky
     from planetrecon.geometry.globe import body_to_sky, field_rotate_sky
     _,_,_,mu_ref = body_to_sky(info['lon'],info['lat'],model.globe,reference.t_s)
     sx, sy = field_rotate_sky(*detector_to_sky(x, y, source.cx, source.cy), -source.field_angle_rad)
+    from planetrecon.geometry.limb import PLACEMENT_PX
+    def radius(px, py):
+        return model._ring_plane_coords(*detector_to_sky(px, py, reference.cx, reference.cy))[4]
+    across = abs(radius(xd, yd) - radius(fx, fy)) * model.ring_foreshortening
+    held = np.isclose(xd, fx, atol=1e-12) & np.isclose(yd, fy, atol=1e-12)
+    assert overlap.any() and valid[overlap].all() and held[overlap].any()
+    assert across[overlap].max() < PLACEMENT_PX[1] + .1
     clear = info['on_globe'] & (model.front_ring_cover(sx, sy) == 0) & (info['mu'] >= .4) & (mu_ref >= .4)
     assert clear.any()
     np.testing.assert_allclose(xd[clear],gx[clear],atol=1e-12)

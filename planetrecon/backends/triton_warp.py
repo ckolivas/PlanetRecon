@@ -653,13 +653,30 @@ def _saturn_extras(x_ptr, y_ptr, in_x, in_y, in_gain, out_x, out_y, out_gain, in
         lo = tl.load(constants_ptr + 18)
         hi = tl.load(constants_ptr + 19)
         cover = (1. - _smoothstep((beyond - lo) / (hi - lo))) * (z >= 0).to(tl.float64)
+        # Held only where the applied spin would carry ring light across the ring's edges.
+        dsx = ox - fx
+        dsy = fy - oy
+        if FIELD:
+            c = tl.load(p + 8)
+            s = tl.load(p + 9)
+            rx = c * dsx + s * dsy
+            dsy = c * dsy - s * dsx
+            dsx = rx
+        dxb = ((tl.load(constants_ptr + 0) + tl.load(constants_ptr + 2) * px) * dsx
+               + (tl.load(constants_ptr + 1) + tl.load(constants_ptr + 2) * py) * dsy)
+        dyb = ((tl.load(constants_ptr + 3) + tl.load(constants_ptr + 5) * px) * dsx
+               + (tl.load(constants_ptr + 4) + tl.load(constants_ptr + 5) * py) * dsy)
+        cross = tl.abs(xb * dxb + yb * dyb) / tl.maximum(r, 1.) * tl.load(constants_ptr + 10)
+        lo = tl.load(constants_ptr + 26)
+        hi = tl.load(constants_ptr + 27)
+        cover = cover * _smoothstep((cross - lo) / (hi - lo))
         keep = 1. - cover
+        near = tl.minimum(r - inner, outer - r) * tl.load(constants_ptr + 10)
+        ring_in = _smoothstep(near / tl.load(constants_ptr + 25)) * (z >= 0).to(tl.float64)
+        globe = 1. - ring_in
         if GAIN:
-            tl.store(out_gain + i, 1. + keep * (tl.load(in_gain + i, inside, other=1.) - 1.), inside)
+            tl.store(out_gain + i, 1. + globe * keep * (tl.load(in_gain + i, inside, other=1.) - 1.), inside)
         if PLACE:
-            near = tl.minimum(r - inner, outer - r) * tl.load(constants_ptr + 10)
-            ring_in = _smoothstep(near / tl.load(constants_ptr + 25)) * (z >= 0).to(tl.float64)
-            globe = 1. - ring_in
             applied = globe * tl.load(in_moved + i, inside, other=0.)
             tl.store(out_spin + i, globe * tl.load(in_spin + i, inside, other=0.), inside)
             tl.store(out_moved + i, keep * applied, inside)

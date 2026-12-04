@@ -147,6 +147,16 @@ ring with the globe and left a seam along the limb across the ring, which
 sharpening turned into ringing. The globe's zonal bands seen through the ring
 change little under spin.
 
+Ring alignment is now held only where the globe's spin would carry ring light
+across the ring's edges (radially, by 0.5–1.5 px: `SaturnSceneModel.front_ring_hold`).
+At low openings spin runs along the near ring: on 2026-12-03 (3.6 degrees) a
+6-minute capture moved ring light at most 0.19 px across its edges, while holding
+ring alignment kept the globe beside the ring off its spin position and the
+placement weight left only 41% of the frames there. In 10:38, whose best seeing
+came in the first and last 30 s, that mix change along the ring became lines
+after sharpening. Where spin crosses the ring (high openings, the limb, long
+capture sets) ring alignment is kept as before.
+
 With CUDA the Surface path runs on the device: registration planes (green
 proxy, demosaic, luminance), camera-drift tracking (predicted reference,
 support and visibility mask, erosion, masked correlation and the distinct-peak
