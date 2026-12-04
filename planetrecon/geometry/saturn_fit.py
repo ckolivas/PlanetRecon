@@ -21,21 +21,26 @@ def _inner_ring_edge(radii, profiles, contrast, outer):
     A faint inner band or illumination gradient can be resolved on just one
     side. Choosing each side's first peak independently then compares different
     structures. Keep the existing contrast gates, but require a corresponding
-    radial peak on the opposite side and use the innermost matched pair.
+    radial peak on the opposite side and use the strongest matched pair: finely
+    sampled rings also resolve the fainter C ring's inner edge in both ansae.
+    The sides may differ by 3% of the outer radius (the ansae are a few pixels
+    apart, as the centre is), and never less than 1.5 samples.
     """
-    candidates = []
+    candidates, strengths = [], []
     for profile in profiles:
         gradient = np.gradient(gaussian_filter1d(profile, 2), radii)
         peaks, _ = find_peaks(gradient, height=.25*gradient.max(), prominence=.12*gradient.max())
         if not len(peaks) or gradient.max() < .008*contrast:
             raise ValueError('Inner ring edge is not resolved in both ansae.')
         candidates.append(radii[peaks])
+        strengths.append(gradient[peaks])
     left, right = np.meshgrid(*candidates, indexing='ij')
-    matches = abs(left-right) <= max(1.5, .02*outer)
+    matches = abs(left-right) <= max(1.5, .03*outer)
     if not matches.any():
         raise ValueError('Inner ring edges disagree between ansae.')
     pairs = np.column_stack((left[matches], right[matches]))
-    pair = pairs[np.argmin(pairs.mean(axis=1))]
+    strength = np.minimum(*np.meshgrid(*strengths, indexing='ij'))[matches]
+    pair = pairs[np.argmax(strength)]
     return float(pair.mean()), pair.tolist()
 
 

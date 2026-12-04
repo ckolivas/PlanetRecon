@@ -249,3 +249,15 @@ def test_gui_preprocess_none_then_switch_to_saturn_and_run(tmp_path, monkeypatch
         window._finish_job()
         window.window.close()
         app.processEvents()
+
+
+def test_inner_ring_edge_is_the_strong_one_when_a_faint_ring_shows_in_both_ansae():
+    """Finely sampled ansae (a stacking region) resolve a faint C-ring edge inside the B ring's,
+    and their edges lie a few pixels apart, as the 2026-12-03 Saturn captures did."""
+    import numpy as np
+    from planetrecon.geometry.saturn_fit import _inner_ring_edge
+    radii = np.arange(30., 82., .2)
+    step = lambda edge, height: height / (1 + np.exp(-(radii - edge) / .6))
+    profiles = [10 + step(54.0, 6.) + step(64.6, 60.), 10 + step(57.0, 6.) + step(66.8, 60.)]
+    inner, sides = _inner_ring_edge(radii, profiles, 100., 96.7)
+    assert abs(inner - 65.7) < .2 and abs(sides[1] - sides[0] - 2.2) < .2
