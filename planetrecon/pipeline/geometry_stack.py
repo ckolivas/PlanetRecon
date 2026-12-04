@@ -543,6 +543,11 @@ def _stack_source_geometry(
     from planetrecon.pipeline.motion_reference import motion_reference_plan
     reference_selection = selection if reference_selection is None else reference_selection
     reference_plan = motion_reference_plan(source, config, reference_selection)
+    from planetrecon.pipeline.preprocess import transparency_gain
+    transparency = transparency_gain(selection)
+
+    def frame_gain(index):
+        return 1. if transparency is None else float(transparency[0][index])
     chosen_reference = reference_plan['anchor_index']
     # An uncached capture has not yet had invalid/saturated frames screened.
     # Move the automatic anchor to another usable candidate, not an arbitrary
@@ -1072,7 +1077,15 @@ def _stack_source_geometry(
     if grid is not None:
         snapshot_provenance['drizzle'] = grid.provenance()
     snapshot_provenance['motion_reference'] = reference_plan
-    snapshot_provenance['frame_brightness'] = 'recorded detector values; explicit calibration only; no per-frame brightness normalisation'
+    snapshot_provenance['frame_brightness'] = (
+        'recorded detector values; explicit calibration only; no per-frame brightness normalisation'
+        if transparency is None else
+        {'method': 'each frame divided by its transparency about the median sky and weighted by it, '
+                   'so uniform weights sum frames as recorded',
+         'transparency': 'disc brightness above the sky relative to the capture median, running median '
+                         'over 151 measured frames',
+         'percentiles_1_50_99': [round(float(v), 4) for v in np.percentile(transparency[0], (1, 50, 99))],
+         'sky': transparency[1]})
     snapshot_provenance["preprocessing_cache"] = cache_status or {"status": "disabled"}
     if config.local_alignment:
         snapshot_provenance['local_alignment'] = diagnostics['local_alignment']
@@ -1267,6 +1280,7 @@ def _stack_source_geometry(
     def moon_score(index, score):
         """A frame's scalar weight for its moon windows: outside the alignment points the global
         frame selection applies."""
+        score = score * frame_gain(index)
         if local_selection is not None:
             score = score * float(local_selection.global_mask[int(index)])
         return score
@@ -1393,6 +1407,7 @@ def _stack_source_geometry(
             scores.append(score)
         if not kept:
             return 0, len(members)
+        weighted = [s * frame_gain(indices[k]) for k, s in zip(kept, scores)]
         chosen = torch.as_tensor(kept, device=stacked.device)
         sample_xy = None
         if config.local_alignment:
@@ -1401,8 +1416,8 @@ def _stack_source_geometry(
         covered = []
         for start in range(0, len(kept), add_frames):
             part = slice(start, start + add_frames)
-            bins = [frame_bins(indices[k], s, True) for k, s in zip(kept[part], scores[part])] if n_bins else None
-            score = torch.as_tensor(scores[part], device=stacked.device, dtype=torch.float64)
+            bins = [frame_bins(indices[k], s, True) for k, s in zip(kept[part], weighted[part])] if n_bins else None
+            score = torch.as_tensor(weighted[part], device=stacked.device, dtype=torch.float64)
             if local_selection is not None:
                 # Blend of the alignment points that selected each frame, in reference geometry.
                 score = score[:, None, None] * torch.stack(
@@ -1461,6 +1476,11 @@ def _stack_source_geometry(
             if calibrated is None:
                 n_rejected += 1
                 continue
+            if transparency is not None:
+                # Divided by its transparency and weighted by it, a frame adds what it recorded,
+                # so uniformly weighted sums keep their noise, but the weight maps that change
+                # with time (spin, limbs, near ring, points, moons) no longer follow the haze.
+                calibrated = (calibrated - transparency[1]) / frame_gain(index) + transparency[1]
             if grouped:
                 members.append((index, calibrated))
                 if len(members) == group:
@@ -1525,6 +1545,7 @@ def _stack_source_geometry(
                 n_rejected += 1
                 continue
             quality = score
+            score = score * frame_gain(index)
             bins = frame_bins(index, score, gpu_accumulator is not None)
             if local_selection is not None:
                 # Blend of the alignment points that selected this frame, in reference geometry.

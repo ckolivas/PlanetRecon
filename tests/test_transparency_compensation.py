@@ -8,7 +8,8 @@ from scipy.stats import spearmanr
 
 from planetrecon.io.ser import SERSource, write_ser
 from planetrecon.pipeline.preprocess import (FrameSelection, LAPLACIAN_NOISE_GAIN, N_MEASUREMENTS, measure_frame,
-                                             noise_residual, relative_brightness, transparency_compensated)
+                                             noise_residual, relative_brightness, transparency_compensated,
+                                             transparency_gain)
 from planetrecon.pipeline.preprocess_cache import (effective_selection, load_cache, preprocess_source, quality_plot_data,
                                                    save_cache, selection_digest)
 from planetrecon.pipeline.baseline import stack_source
@@ -64,6 +65,18 @@ def test_compensated_quality_ranks_by_seeing_not_transparency():
     assert abs(bias(compensated.measurements[:, 0])) < .05 and bias(normalised) > .15
     # Brightness relative to the median follows the transparency.
     assert spearmanr(relative_brightness(selection_of(m)), transparency).statistic > .8
+
+
+def test_transparency_gain_follows_haze_not_single_frames():
+    n = 600
+    haze = np.where(np.arange(n) < 300, 1., .7)
+    m = np.ones((n, N_MEASUREMENTS))
+    m[:, 5] = 2.
+    m[:, 4] = 2 + 50 * haze * (1 + .03 * np.random.default_rng(1).standard_normal(n))
+    m[10] = np.nan
+    gain, sky = transparency_gain(selection_of(m))
+    assert sky == 2 and np.isfinite(gain).all() and gain[:250].std() < .01
+    assert abs(np.median(gain[:250]) / np.median(gain[350:]) - 1 / .7) < .02
 
 
 def test_noise_measurement_matches_the_quality_filter_on_white_noise():

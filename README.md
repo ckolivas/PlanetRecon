@@ -378,7 +378,9 @@ scores lower, as its signal-to-noise ratio is lower. With the option, frame
 quality is the disc's sharpness less its measured photon and read noise, per
 squared disc brightness (down to half the capture median), so screening,
 selection and weights follow seeing rather than transparency. Frames are still
-summed as recorded. Caches made before the brightness and noise measurements
+summed as recorded (motion stacking divides each frame by its transparency and
+weights it by it, whether or not the option is on; docs/motion-stacking.md).
+Caches made before the brightness and noise measurements
 are preprocessed again when the option is on. The quality graph's **Disc
 brightness** overlay shows the transparency; see `docs/preprocessing.md`.
 

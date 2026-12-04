@@ -56,8 +56,18 @@ points measure residual seeing against that prediction, using only
 fully observed reference/search footprints. The residual field is inverted and
 composed with the geometric mapping before the original detector samples are
 scattered once. Missing or unreliable AP measurements retain the model motion.
-There is no added output filter or per-frame brightness normalization. Cached
-quality weights apply to motion stacking too.
+There is no added output filter. Motion stacking weights each output pixel by
+time-varying maps (spin taper at the limbs, the near ring over the globe, ring
+turning, alignment points, moons), so a pixel can average a different span of
+the capture from its neighbour. Through changing haze that span's brightness
+differs, and sharpening turned it into bands (2026-12-03 10:32 to 10:44, ±20%
+transparency). Each frame is therefore divided by its transparency (disc
+brightness above the median sky relative to the capture median, a running
+median over 151 measured frames) and its weight multiplied by it: where every
+frame is weighted alike the sums are as recorded, with no extra noise, and
+elsewhere the weights no longer follow the haze. Captures without cached
+brightness measurements are summed as recorded. Cached quality weights apply
+to motion stacking too.
 
 Surface, Combined and Saturn run projection, accumulation and alignment points
 on CUDA. Field-only motion currently runs on CPU. The reference

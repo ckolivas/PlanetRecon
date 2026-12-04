@@ -65,7 +65,7 @@ def test_stack_motion_reference_cutoff_and_resume(tmp_path, mode):
         assert result.n_used == 5
         assert float(result.reference_epoch) == .75
         assert result.provenance['local_alignment']['method'] == 'alignment_points'
-        assert 'no per-frame brightness normalisation' in result.provenance['frame_brightness']
+        assert result.provenance['frame_brightness']['percentiles_1_50_99'][1] == 1
         # Local quality is brightness-normalised, so the points choose identical normal
         # frames over the brighter copy; their stack keeps the recorded brightness.
         expected = source.read_raw(0).astype(float)

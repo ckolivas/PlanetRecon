@@ -9,7 +9,7 @@ from contextlib import contextmanager
 from functools import partial
 
 import numpy as np
-from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter, label, laplace
+from scipy.ndimage import binary_dilation, binary_erosion, gaussian_filter, label, laplace, median_filter
 
 from planetrecon.calibration import apply_calibration
 from planetrecon.detector import is_bayer
@@ -548,6 +548,24 @@ def relative_brightness(selection):
     if not valid.any():
         return None
     return np.where(valid, contrast / np.median(contrast[valid]), np.nan)
+
+
+TRANSPARENCY_WINDOW = 151
+
+
+def transparency_gain(selection):
+    """Per-frame transparency (running median of relative_brightness over TRANSPARENCY_WINDOW
+    measured frames: seeing moves single levels a few percent, haze over seconds) and the
+    median sky, or None without measurements."""
+    brightness = None if selection is None else relative_brightness(selection)
+    if brightness is None:
+        return None
+    measured = np.flatnonzero(range_frames(selection) & np.isfinite(brightness))
+    if not measured.size:
+        return None
+    level = median_filter(brightness[measured], TRANSPARENCY_WINDOW, mode='nearest')
+    return (np.interp(np.arange(len(brightness)), measured, level),
+            float(np.median(selection.measurements[measured, 5])))
 
 
 def range_frames(selection):

@@ -356,7 +356,10 @@ weights, the automatic reference frame and the graph all use the compensated
 scores, recomputed from the cached measurements; the cache and its digest are
 unchanged. Frames are still summed as recorded: for photon-limited data equal
 raw weights already make the best use of a dim frame's photons, and scaling it
-up would amplify its noise. Alignment-point ranking is unaffected: local
+up would amplify its noise. Motion stacking, with or without the option,
+divides each frame by its transparency and weights it by the same factor, which
+keeps those sums and stops time-varying weight maps from following the haze
+(docs/motion-stacking.md). Alignment-point ranking is unaffected: local
 quality has always been normalised by local brightness. Caches made before
 these measurements still load with compensation off; with it on, **Stack**
 preprocesses again and **Preprocess** refreshes them.
