@@ -46,7 +46,7 @@ def test_one_button_restores_all_calculated_values_and_disables_itself(gui):
     assert c.configuration().reference_epoch_s == 180.
 
 
-def test_fresh_preprocessing_replaces_saved_manual_values_and_pole_flip(gui):
+def test_fresh_preprocessing_replaces_saved_manual_values_keeping_the_pole_flip(gui):
     _, win = gui
     c = win.controls
     state = c.settings_state()
@@ -58,10 +58,10 @@ def test_fresh_preprocessing_replaces_saved_manual_values_and_pole_flip(gui):
     assert c.calculated_values_button.isEnabled()
     c.flip_pole_button.click()
     win._set_preprocessing(report(), replace_manual=True)
-    assert c.configuration().pole_pa_rad == pytest.approx(np.deg2rad(179.734))
+    assert c.configuration().pole_pa_rad == pytest.approx(np.deg2rad(359.734))
     assert c.configuration().reference_epoch_s == 180.
     assert c.configuration().field_center_x == 349.96
-    assert not c.pole_flipped and not c.calculated_values_button.isEnabled()
+    assert c.pole_flipped and not c.calculated_values_button.isEnabled()
 
 
 def test_non_geometry_edits_do_not_enable_calculated_values(gui):

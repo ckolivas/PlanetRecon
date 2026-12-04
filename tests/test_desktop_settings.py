@@ -39,8 +39,9 @@ def test_clearing_saved_saturn_geometry_is_safe_during_field_signals(tmp_path, s
             controls.clear_geometry_estimate()
             active = controls
         assert not active.geometry_auto and not active.calculated_geometry
-        assert active.geometry_manual == {'pole_pa_rad'}
-        assert active.fields['pole_pa_rad'].text() == '173'
+        # Without the saved capture, nothing typed for it carries over.
+        assert active.geometry_manual == (set() if startup else {'pole_pa_rad'})
+        assert active.fields['pole_pa_rad'].text() == ('0.0' if startup else '173')
         for key in ('field_center_x', 'field_center_y', 'equatorial_radius_px',
                     'ring_inner_radius_px', 'ring_outer_radius_px', 'sub_obs_lat_rad'):
             assert active.fields[key].text() == ''
@@ -96,7 +97,9 @@ def test_settings_roundtrip_and_new_capture(tmp_path):
     assert restored.quality_plot.log_control.isChecked()
     other = MainWindow(tmp_path / 'Jup.ser', settings_path=path)
     assert other.controls.fields['equatorial_radius_px'].text() == ''
-    assert other.controls.fields['pole_pa_rad'].text() == '180.34'
+    assert other.controls.fields['ring_inner_radius_px'].text() == ''
+    assert other.controls.fields['pole_pa_rad'].text() == '0.0'
+    assert not other.controls.geometry_manual
     assert not other.resume_check.isChecked()
     assert not other.checkpoint_path.text()
     for w in (win, restored, other):

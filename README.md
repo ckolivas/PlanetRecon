@@ -188,15 +188,20 @@ overrides wherever a calculated value is available. The Geometry tab's
 **Use calculated values** button restores all available calculations together,
 including the output midpoint and Saturn ring radii. It is greyed out until a
 calculated value has been overridden, and disables itself after restoring them.
-Ordinary cache loading retains edits; unavailable measurements are not invented.
+Reloading a capture's cache retains edits; unavailable measurements are not invented.
+Opening another capture, and each Batch capture, starts every Geometry value from its
+default and fills in that capture's calculated values: only **Flip pole** and
+**Reverse preset rotation direction** carry over.
 
 If preprocessing identifies the opposite pole, use **Flip pole 180° (north / south)**
 beside the pole position angle in Geometry. This changes the pole orientation for
-the next run while retaining the selected rotation rate. The correction is a manual
-override until Preprocess or Use calculated values restores the calculation;
-clicking again restores the
-original orientation. The button stays checked and reads **Pole flipped 180° — Undo flip**
-while active, including after restarting the GUI or moving through a batch.
+the next run while retaining the selected rotation rate. The flip applies to every
+calculated pole until it is undone: through Preprocess, Use calculated values, other
+captures and Batch. A pole measured only as an axis (from the silhouette or the rings)
+first takes the end preprocessing chooses with default settings (pole angle between
+−90° and 90°), so a flip means the same whichever end was measured. Clicking again
+restores the original orientation. The button stays checked and reads **Pole flipped 180° — Undo flip**
+while active, including after restarting the GUI.
 Typing a new pole angle clears the indicator and establishes a new starting angle.
 It works with measured rates and planet presets.
 

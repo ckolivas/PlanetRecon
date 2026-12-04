@@ -548,7 +548,7 @@ class MainWindow:
                 # Restore preferences, but only open a capture explicitly chosen
                 # by the user (or supplied as a launch argument).
                 if self.path is None or str(self.path) != last_path:
-                    self.controls.clear_geometry_estimate()
+                    self.controls.reset_geometry()
                 else:
                     self.controls.capture_planet_path = str(self.path)
                 for key in ('encoding', 'zoom', 'channel'):
@@ -704,10 +704,10 @@ class MainWindow:
             self._save_settings()
             self._buttons()
             return
-        # Each file starts from the user's chosen controls, without carrying
-        # measured sizes, centre, epoch or a filename-selected planet forward.
+        # Each file starts from the user's chosen controls with its own calculated geometry: of the
+        # geometry, only Flip pole and the preset's rotation direction carry forward.
         self.controls.restore_settings(self.batch_controls)
-        self.controls.clear_geometry_estimate()
+        self.controls.reset_geometry()
         self.preprocessing_info = {}
         self._refresh_preprocessing()
         self.path = item.source
@@ -796,7 +796,7 @@ class MainWindow:
         name = self.open_captures(names) if names else None
         if name:
             self._clear_batch()
-            self.controls.clear_geometry_estimate()
+            self.controls.reset_geometry()
             self.preprocessing_info = {}
             self._refresh_preprocessing()
             self.path = Path(name)

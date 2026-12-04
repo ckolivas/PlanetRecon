@@ -13,6 +13,8 @@ from planetrecon.gui.common import read_widget_state, restore_widget_state
 from planetrecon.gui.help import CONTROL_HELP
 
 # Line-edit keys whose edits are tracked as manual geometry overrides.
+GEOMETRY_HELP = ('Preprocess applies calculated geometry. Manual edits apply until the next Preprocess, '
+                 'Use calculated values or capture; only Flip pole and Reverse preset rotation direction carry over.')
 _GEOMETRY_EDIT_KEYS = frozenset({
     'reference_epoch_s', 'field_angle0_rad', 'field_rate_rad_s', 'surface_rate_rad_s',
     'field_center_x', 'field_center_y', 'equatorial_radius_px', 'flattening',
@@ -127,7 +129,7 @@ class ConfigControls(QTabWidget):
         self._number(cal, 'saturate_adu', 'Saturation threshold (ADU)')
         cal.addRow(QLabel('Blank gain preserves ADU / approximate noise.'))
         geo = self._tab('Geometry')
-        self.geometry_estimate_text = 'Preprocess applies calculated geometry. Manual edits apply until the next Preprocess or Use calculated values.'
+        self.geometry_estimate_text = GEOMETRY_HELP
         self._choice(geo, 'geometry_mode', 'Motion model', list(MOTION_MODELS))
         for index, label in enumerate(MOTION_MODELS.values()):
             self.fields['geometry_mode'].setItemText(index, label)
@@ -164,9 +166,9 @@ class ConfigControls(QTabWidget):
                 self.flip_pole_button.setToolTip(
                     'Add 180° to the pole position angle, wrapped to 0–360°, when '
                     'preprocessing identifies the opposite pole. Uses the existing '
-                    'surface rate, including manual overrides. Applies to the next run '
-                    'until Preprocess or Use calculated values restores calculated geometry. '
-                    'The checked button says Pole flipped while the flip is active. '
+                    'surface rate, including manual overrides. The flip stays on for '
+                    'calculated values, Preprocess, new captures and Batch until it is '
+                    'undone. The checked button says Pole flipped while the flip is active. '
                     'Click again to restore the original orientation. Typing a new '
                     'pole angle clears the flip indicator and sets a new starting angle.')
                 self.flip_pole_button.clicked.connect(self._flip_pole)
@@ -355,8 +357,7 @@ class ConfigControls(QTabWidget):
             old = self.geometry_auto.get(key)
             if old is not None and self.fields[key].text() == old:
                 self.geometry_auto.pop(key)
-                default = getattr(defaults, key)
-                self.fields[key].setText('' if default is None else str(math.degrees(default) if key in self.angular else default))
+                self._reset(key, defaults)
 
     def _mode_changed(self):
         if (self.fields['geometry_mode'].currentData() == 'saturn'
@@ -489,6 +490,43 @@ class ConfigControls(QTabWidget):
             self.geometry_manual.discard('reference_epoch_s')
         self._update_calculated_button()
 
+    def _fill(self, key, text):
+        """Set a geometry value as calculated or default; only typing clears the pole flip."""
+        flipped = self.pole_flipped
+        self.fields[key].setText(text)
+        self._show_pole_flip(flipped)
+
+    def _reset(self, key, defaults):
+        """Set a geometry value to its default; a flipped default pole stays replaceable by a calculated one."""
+        value = getattr(defaults, key)
+        if key == 'pole_pa_rad' and self.pole_flipped:
+            value = self._oriented_pole({}, value)
+        text = '' if value is None else str(math.degrees(value) if key in self.angular else value)
+        self._fill(key, text)
+        if key == 'pole_pa_rad' and self.pole_flipped:
+            self.geometry_auto[key] = text
+
+    def _oriented_pole(self, estimate, value):
+        """A calculated pole with the persistent flip. A pole read from an axis has no direction: it takes
+        the end preprocessing with default settings chooses, whichever end it was measured with."""
+        if (estimate.get('orientation_origin', '').startswith(('silhouette', 'measured ring major axis'))
+                and math.cos(value) < 0):
+            value += math.pi
+        return value + (math.pi if self.pole_flipped else 0.)
+
+    def reset_geometry(self):
+        """A new capture: every geometry value returns to its default, ready for that capture's calculated
+        values. Flip pole and the preset's rotation direction persist; nothing else does."""
+        from planetrecon.reconstruction import ReconstructionConfig
+        defaults = ReconstructionConfig()
+        self.calculated_geometry.clear()
+        self.geometry_auto.clear()
+        self.geometry_manual.clear()
+        for key in sorted(_GEOMETRY_EDIT_KEYS):
+            self._reset(key, defaults)
+        self._update_calculated_button()
+        self._set_geometry_help(GEOMETRY_HELP)
+
     def _show_pole_flip(self, flipped):
         self.pole_flipped = flipped
         self.flip_pole_button.setChecked(flipped)
@@ -510,12 +548,10 @@ class ConfigControls(QTabWidget):
     def use_calculated_values(self):
         for key, text in self.calculated_geometry.items():
             self.geometry_manual.discard(key)
-            self.fields[key].setText(text)
+            self._fill(key, text)
             self.geometry_auto[key] = text
-        if 'pole_pa_rad' in self.calculated_geometry:
-            self._show_pole_flip(False)
         self._update_calculated_button()
-        self._set_geometry_help('Calculated geometry applied. Manual edits apply until the next Preprocess or Use calculated values.')
+        self._set_geometry_help('Calculated geometry applied. ' + GEOMETRY_HELP.split('. ', 1)[1])
 
     def _flip_pole(self):
         edit = self.fields['pole_pa_rad']
@@ -528,15 +564,22 @@ class ConfigControls(QTabWidget):
             self._set_geometry_help('Enter a finite pole position angle before flipping it.')
             return
         flipped = not self.pole_flipped
-        self.geometry_manual.add('pole_pa_rad')
-        self.geometry_auto.pop('pole_pa_rad', None)
-        edit.setText(format((angle + 180.) % 360., '.12g'))
+        text = format((angle + 180.) % 360., '.12g')
+        calculated = self.calculated_geometry.get('pole_pa_rad')
+        if calculated:
+            self.calculated_geometry['pole_pa_rad'] = format((float(calculated) + 180.) % 360., '.10g')
+        if self.geometry_auto.get('pole_pa_rad') == edit.text():
+            # A calculated pole stays calculated: later estimates are flipped too.
+            self.geometry_auto['pole_pa_rad'] = text
+        else:
+            self.geometry_manual.add('pole_pa_rad')
+            self.geometry_auto.pop('pole_pa_rad', None)
+        edit.setText(text)
         self._show_pole_flip(flipped)
         self._update_calculated_button()
         self._set_geometry_help(
             ('Pole direction flipped by 180°. ' if flipped else 'Pole flip undone. ')
-            + 'This manual orientation applies to the next run '
-            'until Preprocess or Use calculated values restores the calculated geometry.')
+            + 'The flip carries over to calculated values, Preprocess, new captures and Batch until undone.')
 
     def _centre_region(self, *_):
         """A typed size is centred, wherever the region was dragged before."""
@@ -620,9 +663,8 @@ class ConfigControls(QTabWidget):
         self.geometry_auto.clear()
         for key, text in automatic.items():
             if key not in self.geometry_manual and self.fields[key].text() == text:
-                value = getattr(defaults, key)
-                self.fields[key].setText('' if value is None else str(math.degrees(value) if key in self.angular else value))
-        self._set_geometry_help('Preprocess applies calculated geometry. Manual edits apply until the next Preprocess or Use calculated values.')
+                self._reset(key, defaults)
+        self._set_geometry_help(GEOMETRY_HELP)
 
     def _set_geometry_help(self, text):
         self.geometry_estimate_text = text
@@ -665,6 +707,8 @@ class ConfigControls(QTabWidget):
                 continue
             if not allow_prefill or key not in allowed or not math.isfinite(value):
                 continue
+            if key == 'pole_pa_rad':
+                value = self._oriented_pole(estimate, value) % (2 * math.pi)
             new_text = format(math.degrees(value) if key in self.angular else value, '.10g')
             self.calculated_geometry[key] = new_text
             if replace_manual:
@@ -682,7 +726,7 @@ class ConfigControls(QTabWidget):
                 current = math.radians(current)
             if text != self.geometry_auto.get(key) and current != getattr(defaults, key):
                 continue
-            edit.setText(new_text)
+            self._fill(key, new_text)
             self.geometry_auto[key] = new_text
             applied.append(key)
         if replace_manual and allow_prefill:

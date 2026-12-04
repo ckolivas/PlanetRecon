@@ -1,5 +1,6 @@
 """Real sequential batch jobs, exports, isolation and cancellation."""
 import numpy as np
+import pytest
 import tifffile
 
 from planetrecon.gui.batch import make_queue
@@ -124,7 +125,7 @@ def test_cancel_stops_pending_batch_files(gui, tmp_path):
     assert not any(i.output.exists() for i in win.batch_items)
 
 
-def test_batch_clears_automatic_values_but_retains_manual_overrides(gui, tmp_path, monkeypatch):
+def test_batch_starts_each_capture_from_its_calculated_geometry(gui, tmp_path, monkeypatch):
     _, win = gui
     import threading
     from types import SimpleNamespace
@@ -139,6 +140,10 @@ def test_batch_clears_automatic_values_but_retains_manual_overrides(gui, tmp_pat
     win.controls.fields['reference_epoch_s'].setText('45')
     win.controls.geometry_auto['reference_epoch_s'] = '45'
     win.controls.suggest_capture_planet('old-Jup.ser')
+    win.controls.fields['reverse_rotation'].setChecked(True)
+    for key, text in (('field_center_x', '70'), ('ring_transmission', '0.6')):
+        win.controls.fields[key].setText(text)
+        win.controls.fields[key].textEdited.emit(text)
     small_frames(win)
     assert win.start_batch([tmp_path / 'Sat.ser', tmp_path / 'Mars.ser'], tmp_path)
     assert calls[-1].equatorial_radius_px is None
@@ -146,12 +151,20 @@ def test_batch_clears_automatic_values_but_retains_manual_overrides(gui, tmp_pat
     assert calls[-1].pole_pa_rad == np.pi
     assert win.controls.flip_pole_button.isChecked()
     assert calls[-1].rotation_planet == 'saturn'
+    # Only Flip pole and the rotation direction carry over; typed geometry does not.
+    assert calls[-1].field_center_x is None and calls[-1].ring_transmission == .35
+    assert calls[-1].reverse_rotation
+    # Calculated geometry fills in, flipped.
+    win.controls.prefill_geometry({'suggestions': {'pole_pa_rad': .2, 'field_center_x': 31.}})
+    assert win.controls.configuration().pole_pa_rad == pytest.approx(.2 + np.pi)
+    assert win.controls.configuration().field_center_x == 31.
     win._finish_job()
     win.batch_current.status = 'saved'
     win._next_batch()
     assert calls[-1].rotation_planet == 'mars'
     assert win.controls.flip_pole_button.isChecked()
-    assert calls[-1].equatorial_radius_px is None
+    assert calls[-1].equatorial_radius_px is None and calls[-1].field_center_x is None
+    assert calls[-1].pole_pa_rad == np.pi and calls[-1].reverse_rotation
     win._shutdown()
 
 

@@ -11,7 +11,7 @@ from planetrecon.reconstruction import ReconstructionConfig
 from test_w14 import gui
 
 
-def test_flip_preserves_manual_direction_through_cache_refresh(gui):
+def test_flip_persists_through_cache_refresh_and_new_captures(gui):
     _, window = gui
     controls = window.controls
     estimate = {'suggestions': {'pole_pa_rad': np.deg2rad(12.5)}}
@@ -20,15 +20,21 @@ def test_flip_preserves_manual_direction_through_cache_refresh(gui):
     assert controls.flip_pole_button.isChecked()
     assert 'Pole flipped' in controls.flip_pole_button.text()
     assert controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(192.5))
-    assert 'pole_pa_rad' in controls.geometry_manual
-    controls.prefill_geometry(estimate)
-    controls.clear_geometry_estimate()
+    assert 'pole_pa_rad' not in controls.geometry_manual  # Still calculated, as later poles are.
+    controls.prefill_geometry({'suggestions': {'pole_pa_rad': np.deg2rad(13.)}})
+    assert controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(193.))
+    controls.reset_geometry()  # Another capture, before its estimate.
     assert controls.flip_pole_button.isChecked()
-    assert controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(192.5))
+    assert controls.configuration().pole_pa_rad == pytest.approx(np.pi)
+    # An axis measured from either end is the same pole.
+    for measured in (40., 220.):
+        controls.prefill_geometry({'suggestions': {'pole_pa_rad': np.deg2rad(measured)},
+                                   'orientation_origin': 'measured ring major axis (pole branch preserved)'})
+        assert controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(220.))
     controls.flip_pole_button.click()
     assert not controls.flip_pole_button.isChecked()
     assert 'Pole flip undone' in controls.fields['geometry_mode'].toolTip()
-    assert controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(12.5))
+    assert controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(40.))
     assert controls.flip_pole_button.toolTip()
 
 
@@ -127,7 +133,7 @@ def test_calculated_values_action_cannot_reuse_unavailable_estimate(gui, invalid
     controls.flip_pole_button.click()
     before = controls.configuration().pole_pa_rad
     if invalidate == 'new_capture':
-        controls.clear_geometry_estimate()
+        controls.reset_geometry()
     else:
         controls.prefill_geometry({
             'suggestions': {} if invalidate == 'unresolved' else
@@ -136,20 +142,22 @@ def test_calculated_values_action_cannot_reuse_unavailable_estimate(gui, invalid
         }, allow_prefill=invalidate != 'checkpoint')
     assert not controls.calculated_values_button.isEnabled()
     controls.calculated_values_button.click()
-    assert controls.configuration().pole_pa_rad == before
+    # A capture without a pole, and an estimate without one, leave the flipped default.
+    assert controls.configuration().pole_pa_rad == pytest.approx(
+        np.pi if invalidate in ('new_capture', 'unresolved') else before)
     assert controls.pole_flipped
 
 
-def test_calculated_values_clear_flip_and_preserve_unmeasured_overrides(gui):
+def test_calculated_values_keep_flip_and_preserve_unmeasured_overrides(gui):
     _, window = gui
     controls = window.controls
     controls.prefill_geometry({'suggestions': {'pole_pa_rad': .1}})
     controls.fields['field_rate_rad_s'].setText('0.5')
     controls.fields['field_rate_rad_s'].textEdited.emit('0.5')
     controls.flip_pole_button.click()
-    controls.calculated_values_button.click()
-    assert controls.configuration().pole_pa_rad == pytest.approx(.1)
-    assert not controls.pole_flipped
+    controls.use_calculated_values()
+    assert controls.configuration().pole_pa_rad == pytest.approx(.1 + np.pi)
+    assert controls.pole_flipped
     assert controls.fields['field_rate_rad_s'].text() == '0.5'
     assert controls.geometry_manual == {'field_rate_rad_s'}
 
@@ -190,16 +198,18 @@ def test_preprocessing_started_by_stack_keeps_the_pole_flip(gui, tmp_path, monke
     window._complete_event(JobEvent('job', 1, 'completed', _preprocessed(52.85)))
     assert not window.error.text(), window.error.text()
     assert window.controls.pole_flipped
-    assert window.controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(232.89))
+    assert window.controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(232.85))
     stack, options = configs[-1]
     assert not options.get('preprocess_only') and not options.get('inspect_only')
-    assert stack.pole_pa_rad == pytest.approx(np.deg2rad(232.89))
-    # Preprocess on request still restores the calculated geometry.
-    window._finish_job()
-    window.job = SimpleNamespace(close=lambda: None)
-    window._complete_event(JobEvent('job', 2, 'completed', _preprocessed(52.85)))
-    assert not window.controls.pole_flipped
-    assert window.controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(52.85))
+    assert stack.pole_pa_rad == pytest.approx(np.deg2rad(232.85))
+    # Preprocess on request restores calculated geometry, still flipped; measured from the
+    # flipped end, the axis is the same pole.
+    for measured in (52.85, 232.85):
+        window._finish_job()
+        window.job = SimpleNamespace(close=lambda: None)
+        window._complete_event(JobEvent('job', 2, 'completed', _preprocessed(measured)))
+        assert window.controls.pole_flipped
+        assert window.controls.configuration().pole_pa_rad == pytest.approx(np.deg2rad(232.85))
 
 
 def oblate_capture(n=24):
