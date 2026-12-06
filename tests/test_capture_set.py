@@ -159,6 +159,10 @@ def test_turned_captures_are_matched_before_stacking(tmp_path, device, monkeypat
     found = [m['orientation_offset_deg'] for m in report['members']]
     np.testing.assert_allclose(found, turns, atol=.1)
     assert all(m['correlation'] > .99 for m in report['members'])
+    from planetrecon.gui.batch import quality_tag
+    from planetrecon.pipeline.stack_quality import describe
+    assert '36 frames stacked' in describe(matched.provenance['stack_quality'])
+    assert quality_tag(matched.provenance['stack_quality']).startswith('-n36-q')
     import types
     import planetrecon.pipeline.capture_set_stack as capture_set_stack
     monkeypatch.setattr(capture_set_stack, 'minimize', lambda cost, start, **_: types.SimpleNamespace(x=start))

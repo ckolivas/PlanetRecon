@@ -508,22 +508,46 @@ def _combine(source, config, calibration, results, configs, epochs, reference):
 
 
 def _set_quality(results):
-    """Stack-quality summary of the set: frames summed, means weighted by frames, SNR root-sum-square."""
+    """``stack_quality.summarise``'s summary for the set: counts summed over captures, qualities weighted
+    by frames, SNR root-sum-square (each capture's stack is independent)."""
     summaries = [r.provenance.get('stack_quality') or {} for r in results]
-    frames = [s.get('frames_stacked', r.n_used) for s, r in zip(summaries, results)]
-    total = max(sum(frames), 1)
-    quality = {key: sum(f * s['quality'][key] for f, s in zip(frames, summaries)) / total
-               for key in ('mean', 'weighted_mean') if all(key in s.get('quality', {}) for s in summaries)}
-    out = {'frames_stacked': int(sum(frames)), 'quality': quality,
-           'method': 'capture set: frames summed over captures, means weighted by frames, SNR root-sum-square'}
-    if all('estimated_snr' in s for s in summaries):
-        out['estimated_snr'] = float(np.sqrt(sum(s['estimated_snr'] ** 2 for s in summaries)))
+    frames = [int(s.get('frames_stacked', r.n_used)) for s, r in zip(summaries, results)]
+    total = sum(frames)
+    weighting = list(dict.fromkeys(s.get('weighting', 'linear quality') for s in summaries))
+    out = {'frames_stacked': total, 'weighting': weighting[0] if len(weighting) == 1 else ', '.join(weighting),
+           'method': 'capture set: counts summed over captures, qualities weighted by frames, SNR root-sum-square'}
+    if not total or not all('quality' in s for s in summaries):
+        return out
+
+    def weighted(values, counts):
+        return float(sum(c * v for c, v in zip(counts, values)) / max(sum(counts), 1))
+    q = [s['quality'] for s in summaries]
+    quality = {'mean': weighted([v['mean'] for v in q], frames),
+               'weighted_mean': weighted([v['weighted_mean'] for v in q], frames),
+               'minimum': min(v['minimum'] for v in q), 'maximum': max(v['maximum'] for v in q)}
+    if all('screened_frames' in v for v in q):
+        screened = [v['screened_frames'] for v in q]
+        quality.update(screened_frames=int(sum(screened)),
+                       screened_mean=weighted([v['screened_mean'] for v in q], screened))
+    out['quality'] = quality
+    out['effective_frames'] = float(sum(s['effective_frames'] for s in summaries))
+    effective = out['effective_frames']
     if all(s.get('alignment_points') for s in summaries):
         points = [s['alignment_points'] for s in summaries]
+
+        def summed(key):
+            return {stat: float(sum(p[key][stat] for p in points)) for stat in ('median', 'minimum', 'maximum')}
         out['alignment_points'] = {
-            'frames_per_point': {'median': float(sum(p['frames_per_point']['median'] for p in points))},
-            'weighted_quality': {'median': float(sum(f * p['weighted_quality']['median']
-                                                     for f, p in zip(frames, points)) / total)}}
+            'points': max(p['points'] for p in points), 'frames_per_point': summed('frames_per_point'),
+            'effective_frames': summed('effective_frames'),
+            'weighted_quality': {stat: weighted([p['weighted_quality'][stat] for p in points], frames)
+                                 for stat in ('median', 'minimum', 'maximum')}}
+        effective = out['alignment_points']['effective_frames']['median']
+    out['snr_gain'] = float(np.sqrt(effective))
+    if all('estimated_snr' in s for s in summaries):
+        out['estimated_snr'] = float(np.sqrt(sum(s['estimated_snr'] ** 2 for s in summaries)))
+        out['single_frame'] = {'snr': out['estimated_snr'] / out['snr_gain'],
+                               'origin': "the captures' combined SNR over the set's SNR gain"}
     return out
 
 
