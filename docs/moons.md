@@ -80,8 +80,9 @@ continues the same moons. Checkpoints written before moon stacking existed do no
 
 A motion model maps each frame to the output by its pose: the planet's centre (camera
 drift included) and, for the sky around the planet, a turn about that centre by the
-difference between the frame's field angle and the output's (field rotation, and a
-capture set's orientation offsets; none when the model applies no field angle). Moons
+difference between the frame's field angle and the output's (field rotation; none when
+the model applies no field angle). A capture set stacks moons capture by capture and moves
+each capture's moon windows to the output epoch by their drift (docs/capture-sets.md). Moons
 use the same mapping, as a placement per frame (output pixels to detector pixels: a turn
 and a translation) in place of ordinary stacking's translation:
 

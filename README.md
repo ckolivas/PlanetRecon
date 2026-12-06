@@ -349,8 +349,8 @@ trusted on its header, timestamps and calibration, and results record it as unve
 
 Selecting several captures of one target in **Open capture** opens them as a
 **capture set** (`*.planetrecon-set`, also `python3 -m planetrecon capture-set`):
-their frames are derotated into one stack at the set's midpoint, after each capture's
-base orientation on the detector is matched to the reference capture. See
+each capture is stacked at its own midpoint, then the stacks are registered to the
+reference capture, derotated to the set's midpoint and combined. See
 [capture sets](docs/capture-sets.md).
 
 The **Run** button has been retired in favour of **Stack**, which enables cached

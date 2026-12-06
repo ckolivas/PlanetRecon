@@ -568,10 +568,7 @@ def _stack_source_geometry(
         unscreened.accepted[chosen_reference] = False
         reference_plan = motion_reference_plan(source, config, unscreened)
         chosen_reference = reference_plan['anchor_index']
-    capture_set = hasattr(source, 'member_ranges')
-    # A capture set estimates geometry within its reference capture, as that capture alone;
-    # the other captures are matched to it below.
-    lo, hi = (source.member_ranges()[int(source.member_of(chosen_reference))] if capture_set else (0, n))
+    lo, hi = 0, n
     candidates = sorted({lo, (lo + hi) // 2, hi - 1, chosen_reference})
     if selection is not None:
         accepted_indices = np.flatnonzero(selection.accepted[lo:hi]) + lo
@@ -606,7 +603,6 @@ def _stack_source_geometry(
                 break
     if not sample_planes:
         raise ValueError("no usable frames remain for geometry estimation")
-    orientation = None
     # Frames whose drift no feature resolves are rejected and reported (see required_displacement).
     unresolved = set()
     # Try all observed colours only when green cannot authorize the run. The
@@ -622,27 +618,6 @@ def _stack_source_geometry(
                 viewing_record=viewing_record,
             )
             diagnostics['motion_reference'] = reference_plan
-            if capture_set:
-                if orientation is None:
-                    from planetrecon.pipeline.capture_orientation import capture_orientations
-                    anchor = diagnostics['reference_index']
-                    extent = (model.rings.outer_radius_px * 1.05 + 4 if isinstance(model, SaturnSceneModel)
-                              else diagnostics['radius'] * 1.05 + 4)
-                    def orientation_plane(index):
-                        frame = usable_frame(source.read_raw(int(index)))
-                        return None if frame is None else _alignment_plane(frame, color)
-                    orientation = capture_orientations(
-                        source, selection if selection is not None else FrameSelection(
-                            np.ones(n, dtype=bool), np.ones((n, 4)), {}),
-                        poses, model, anchor, sample_planes[sample_idx.index(anchor)], orientation_plane,
-                        extent_px=extent, should_cancel=should_cancel, threads=config.threads)
-                    geo_warnings.extend(orientation['warnings'])
-                offsets = orientation['offsets_rad'][source.member_of(np.arange(n))]
-                poses = [replace(p, field_angle_rad=p.field_angle_rad + float(o)) if o else p
-                         for p, o in zip(poses, offsets)]
-                if np.any(offsets) and isinstance(model, OblateGlobeModel) and not model.apply_field:
-                    model.apply_field = True  # Surface derotation follows each capture's orientation.
-                diagnostics['capture_set'] = orientation['report']
             deposit_model = deposition_model(model)
             if deposit_model is not model:
                 diagnostics['limb_taper'] = {'mu': deposit_model.limb_taper_mu, 'applies_to': 'sample deposition',
@@ -669,9 +644,8 @@ def _stack_source_geometry(
                 # Device camera-drift tracking; same decisions as surface_displacement.
                 from planetrecon.backends.torch_surface import TorchSurfaceTracker
                 surface_tracker = TorchSurfaceTracker(renderer.__self__, anchor_plane, anchor_pose)
-            turned = capture_set and bool(np.any(orientation['offsets_rad']))
             static_attitude = (diagnostics['surface_rate_rad_s'] == 0 or config.geometry_mode == 'field') and (
-                diagnostics['field_rate_rad_s'] == 0 or config.geometry_mode == 'surface') and not turned
+                diagnostics['field_rate_rad_s'] == 0 or config.geometry_mode == 'surface')
             # Whole-frame Saturn predictions have visibility holes during rotation.
             # Static layers can share generic translation tracking; rotating layers use
             # exposed rings below. Moon tracks retain absolute detector coordinates.
@@ -690,24 +664,6 @@ def _stack_source_geometry(
                     from planetrecon.pipeline.ring_align import RingRegistration
                 ring_registration = RingRegistration(anchor_plane, anchor_pose.cx, anchor_pose.cy,
                     model.globe.equatorial_radius_px, model.rings.outer_radius_px)
-            member_rings = {}
-
-            def rings_for(index):
-                """Ring registration in this frame's capture orientation (stationary field)."""
-                if not turned:
-                    return ring_registration
-                member = int(source.member_of(index))
-                offset = float(orientation['offsets_rad'][member])
-                if not offset:
-                    return ring_registration
-                if member not in member_rings:
-                    # The anchor turned to the capture's orientation about the anchor centre.
-                    turned_anchor = render_observed(anchor_plane, FieldOnlyModel(),
-                        FramePose(0., offset, anchor_pose.cx, anchor_pose.cy),
-                        FramePose(0., 0., anchor_pose.cx, anchor_pose.cy))
-                    member_rings[member] = type(ring_registration)(turned_anchor, anchor_pose.cx, anchor_pose.cy,
-                        model.globe.equatorial_radius_px, model.rings.outer_radius_px)
-                return member_rings[member]
             track_surface = (isinstance(model, OblateGlobeModel)
                              and diagnostics['surface_rate_rad_s'] != 0)
             track_field = (config.geometry_mode == 'field' and not static_attitude
@@ -755,7 +711,7 @@ def _stack_source_geometry(
                     return 0., 0.
                 pose = poses[index]
                 if ring_registration is not None:
-                    displacement = (rings_for(index).displacement(plane)
+                    displacement = (ring_registration.displacement(plane)
                                     if diagnostics['field_rate_rad_s'] == 0 else
                                     ring_registration.displacement_at_pose(plane, pose, anchor_pose))
                     feature = 'exposed rings'
@@ -852,14 +808,7 @@ def _stack_source_geometry(
             chosen = planes[torch.as_tensor(todo, device=planes.device)]
             frame_poses = [poses[indices[k]] for k in todo]
             if ring_registration is not None and diagnostics['field_rate_rad_s'] == 0:
-                # Frames of one capture share its orientation: one fixed reference per capture.
-                found = [None] * len(todo)
-                trackers = [rings_for(indices[k]) for k in todo]
-                for tracker in dict.fromkeys(trackers):
-                    which = [j for j, t in enumerate(trackers) if t is tracker]
-                    for j, displacement in zip(which, tracker.displacements(
-                            chosen[torch.as_tensor(which, device=chosen.device)])):
-                        found[j] = displacement
+                found = ring_registration.displacements(chosen)
             elif ring_registration is not None:
                 found = ring_registration.displacements_at_poses(chosen, frame_poses, anchor_pose)
             elif field_tracker is not None:

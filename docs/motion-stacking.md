@@ -123,7 +123,9 @@ partly derotated: at most about 3 px of residual motion at the ends of a
 the globe (which keeps ring alignment where spin would carry it across its
 edges, with globe spin fading back in 1-4 px beyond them), hold some globe light
 off its spin position. Within one
-capture that is under a pixel or two. A capture set spanning half an hour turns
+capture that is under a pixel or two. Capture sets are now stacked capture by capture
+and the stacks derotated (docs/capture-sets.md); the set figures here are from when a
+set's frames were moved straight to its epoch. A capture set spanning half an hour turns
 Saturn about 9 degrees, about 14 px at the disc centre, so frames from its first
 and last captures put that light up to 6 px from where it belongs at the limb and
 14 px beside the ring. On the 2026-11-24 L3 set (five 6-minute captures) that

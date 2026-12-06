@@ -2,15 +2,14 @@
 
 A capture set is a small JSON file (``*.planetrecon-set``) naming its member
 captures. Opening it gives one ``FrameSource`` whose frames are the members'
-frames in time order, with their recorded timestamps, so preprocessing, the
-motion models and stacking treat the set as a single long observation.
+frames in time order, with their recorded timestamps, so preprocessing and
+best-frame selection treat the set as a single long observation. Stacking
+stacks each member at its own midpoint and combines the derotated stacks
+(``pipeline.capture_set_stack``).
 
 Members must share the detector interpretation (frame shape, colour mode, bit
 depth, units) and record frame times on the same clock. Each member keeps its
-own preprocessing cache; the set adds its own geometry estimate. Members taken
-after repositioning may be turned slightly on the detector: the motion stack
-measures one orientation per member against the reference member
-(``pipeline.capture_orientation``).
+own preprocessing cache; the set adds its own geometry estimate.
 """
 from __future__ import annotations
 

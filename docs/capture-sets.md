@@ -36,54 +36,70 @@ It becomes stale when any member capture is preprocessed again.
 Best-frame selection (**Best frames %**) ranks all the set's screened frames together,
 so a capture with poorer seeing contributes fewer frames.
 
-## The reference capture
+## Stacking: each capture, then the derotated stacks
 
-Geometry is estimated on the **reference capture**: the capture nearest the set's
-midpoint (or holding a manual reference frame). Its motion reference frame, centre,
-radius, rings, pole and field rate are found exactly as when that capture is
-processed alone, so its own preprocessing and the set agree. The alignment-point
-template is built from the reference capture's best frames. The output epoch is the
-set's midpoint unless another is chosen.
+A set is stacked capture by capture. Each capture is stacked at its own midpoint, exactly as
+when it is opened alone (its own centre from its own preprocessing, its own motion reference
+frame and alignment-point template), with the set's settings and the frames best-frame
+selection chose across the set. The planet's geometry (radius, flattening, pole, rings,
+rates) is the set's, which preprocessing measures on the capture nearest the set's midpoint;
+only each capture's centre is its own. The stacks are then combined on the **reference
+capture's** grid (the capture whose stack is nearest the output epoch, by default the set's
+midpoint):
 
-## Matching each capture's orientation
+1. **Registration.** Each stack is registered to the reference capture's stack by a shift
+   and a turn (repositioning the camera can turn the planet slightly on the detector even
+   on an equatorial mount), fitted by least squares after the planet's spin is applied.
+   With Saturn's rings the fit uses only light that does not spin (the rings, the limb
+   zone and the halo around the planet), since its bands barely pin a shift along them;
+   a globe without rings uses the whole derotated planet. A field rotation between the
+   captures' epochs is the fit's starting turn.
+2. **Derotation.** Each output pixel takes the capture's light from where that point of
+   the globe was at the capture's epoch, with limb darkening (L(mu) = mu^power, the
+   reference capture's fitted power) moved with it.
+3. **Limb and near ring.** A stack's limb, near ring and ring shadow are blurred over many
+   pixels, and that blur stays with the sky, not the surface. So within 1.75 blurs of the
+   limb and of the near ring a stack is used as captured, crossfading to derotated by
+   3.75 blurs (limb) and 3.5 blurs (near ring). The blur is each stack's own: the second
+   moment of its limb's edge profile where the limb is clear of the rings (6.9-7.0 px on
+   the 2026-12-03 L3 stacks, so 12 px and 26 px). Near the limb, a derotated stack also
+   takes its broad brightness (a Gaussian of 0.45 blurs) from its captured light, fading
+   out between mu 0.6 and 0.9, so only finer texture moves there.
+4. **Combination.** Every capture keeps one weight everywhere: its median sample weight
+   (the stack's summed frame weights per pixel), divided by the brightness scale that
+   matches its stack to the reference capture's (transparency differs between captures).
+   The weight never changes from pixel to pixel, so neither does the mix of captures.
 
-Repositioning the camera between captures can turn the planet slightly on the
-detector even on an equatorial mount, where there is no field rotation. In the
-2026-11-24 Saturn L3 captures the last two are turned about 0.63° from the first
-three: 2.3 px at the ring ansae, which smears the rings and limb if ignored.
+Within the zones of step 3 texture is not derotated. Saturn's spin moves it almost
+along its bands, which are unaffected; a compact spot there smears along its band by
+the spin between the captures (up to about 8 px at 26 px inside the limb and 11 px
+beside the near ring at the disc centre over the 30-minute 2026-12-03 set).
 
-Before stacking, each capture's **base orientation** is measured once against the
-reference capture and added to its frames' field angles, so the motion model, drift
-tracking, alignment points and accumulation all see one consistent sky:
+Moving every frame of the set straight to its epoch, as sets were first stacked, put
+frames up to 15 minutes of spin away beside the limb and the near ring, where the motion
+model holds their light off its spin position. Dropping or holding those frames changed
+the mix of captures within a few pixels, and sharpening drew it as an arc inside the
+limb and a striped box where the near ring crosses the globe (2026-12-03 L3 set, five
+6-minute captures). Combining the stacks with full-weight captures and value crossfades,
+those structures fell from 0.5-1.4% of the peak (averaged along the limb and the ring
+after sharpening) to the 0.15-0.25% noise of that measure; a modelled limb blur fitted
+the stacks poorly, and tapering the spin towards the limb squeezed the limb's blur into
+an arc of its own.
 
-1. In six windows spread over each capture (the reference capture included), the
-   best 32 screened frames within 60 s are registered by translation and averaged.
-2. One reference image, the same kind of average around the motion reference frame,
-   is predicted at each window's time by the motion model (spin, rings and any known
-   field rotation), so only the base orientation and a translation remain.
-3. The turn and translation are fitted by maximising the normalised correlation over
-   the planet and rings (cubic interpolation, the model's own field-rotation
-   convention), after a coarse ±10° search in 0.5° steps.
-4. A capture's offset is its median window turn less the reference capture's median,
-   so the reference image's own error cancels. The window spread (robust standard
-   deviation, typically 0.03–0.05° on these captures) is reported with each offset.
+Moons are stacked by each capture on its own positions. Each capture's moon windows are
+left out of the combination and moved, with their drift, to the moons' positions at the
+output epoch, where the captures that stacked them are combined with their weights.
 
-Image scale is not fitted: refocusing changes it by less than seeing and noise allow
-measuring (about 0.1% on these captures, with inconsistent sign). Translation needs
-no offset: drift tracking already follows each frame. Saturn ring tracking uses the
-reference rings turned to each capture's orientation; with Surface derotation the
-globe model applies the turned field angles. A capture that does not correlate with
-the reference capture (below 0.9), or turned to the edge of the search, stops the run;
-a turn above 3° is warned about, in case the camera was rotated deliberately.
+Provenance `geometry.capture_set` records the method, the zones and, per capture: its
+epoch and offset from the output epoch, frames, weight, brightness scale, shift, turn
+(`orientation_offset_deg`), correlation with the reference stack, blur and zone widths,
+and its stack quality and warnings. A warning every capture gives is reported once;
+the others are prefixed with the capture's name. Results also record every member
+capture's file identity.
 
-Provenance `geometry.capture_set` records, per capture: its frames, the offset, each
-window's epoch, turn, translation and correlation (with the correlation at the same
-shift without the turn), and the spread. Results also record every member capture's
-file identity, and checkpoints bind every member's contents.
-
-On the 2026-11-24 Saturn L3 captures (every 25th frame), the offsets were +0.068°,
-+0.044°, 0 (reference, 11:02:6), +0.642° and +0.614°, each from six windows with a
-spread of 0.030–0.047°; measuring them took 31 s on 32 threads.
+A cancelled set keeps the captures it finished: with a state checkpoint, each finished
+capture's stack is saved, and resuming starts at the next capture (the capture in
+progress is stacked again). Checkpoints bind every member's contents.
 
 ## Frames that cannot be tracked
 
@@ -101,7 +117,7 @@ itself is then in doubt.
 
 - A set needs a motion model; **Motion model None** refuses it (Field with a field
   rate of 0 stacks a still target with orientation matching).
-- Captures should be of the same filter: frames are summed as recorded, and the
-  stacked brightness is a frame-weighted mean of the captures.
+- Captures should be of the same filter: each capture's stack is scaled to the
+  reference capture's brightness, which corrects transparency, not a filter change.
 - Moons are stacked on their own positions across the set (docs/moons.md); a set of 10
   minutes or more fits each moon's orbital drift with a quadratic.

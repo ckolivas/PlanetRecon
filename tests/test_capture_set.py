@@ -158,15 +158,10 @@ def test_turned_captures_are_matched_before_stacking(tmp_path, device, monkeypat
     assert report['reference_member'] == 1
     found = [m['orientation_offset_deg'] for m in report['members']]
     np.testing.assert_allclose(found, turns, atol=.1)
-    assert all(m['windows'] >= 2 for m in report['members'])
-    import planetrecon.pipeline.capture_orientation as orientation
-    measured = orientation.capture_orientations
-
-    def unturned(*args, **kwargs):
-        result = measured(*args, **kwargs)
-        result['offsets_rad'][:] = 0.
-        return result
-    monkeypatch.setattr(orientation, 'capture_orientations', unturned)
+    assert all(m['correlation'] > .99 for m in report['members'])
+    import types
+    import planetrecon.pipeline.capture_set_stack as capture_set_stack
+    monkeypatch.setattr(capture_set_stack, 'minimize', lambda cost, start, **_: types.SimpleNamespace(x=start))
     with open_source(path) as source:
         unmatched = stack_source(source, globe_config(device=device))
     assert matched.n_used == unmatched.n_used == 36
@@ -237,3 +232,22 @@ def test_opening_several_captures_in_the_gui_opens_their_set(tmp_path):
         assert read_capture_set(opened) == [b, a]
     finally:
         window._shutdown()
+
+
+def test_a_cancelled_set_resumes_at_the_next_capture(tmp_path):
+    path, _ = write_globe_set(tmp_path, [0., 0., 0.], frames=6)
+    state = tmp_path/'set-state.npz'
+    with open_source(path) as source:
+        whole = stack_source(source, globe_config())
+    started = []
+
+    def cancel():
+        return any('(2/3)' in label for label in started)
+    with open_source(path) as source:
+        partial = stack_source(source, globe_config(), state_checkpoint=state, should_cancel=cancel,
+                               on_event=lambda result, info: started.append(info.get('capture') or ''))
+    assert partial.incomplete and state.exists()
+    with open_source(path) as source:
+        resumed = stack_source(source, globe_config(), resume_from=state, state_checkpoint=state)
+    assert not resumed.incomplete and resumed.n_used == whole.n_used == 18
+    np.testing.assert_allclose(resumed.image, whole.image, rtol=1e-9, atol=1e-9)

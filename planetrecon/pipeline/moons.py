@@ -811,7 +811,10 @@ class MoonStack:
             moons.append({**moon.detail, 'output_position_px': [round(v, 3) for v in self.position(moon)],
                           'stacked_fwhm_px': None if fwhm is None else round(fwhm / self.scale, 2),
                           'frames_following_measured_tilt': int(self.followed[k]),
-                          'frames_on_drift_model': int(self.modelled[k])})
+                          'frames_on_drift_model': int(self.modelled[k]),
+                          'window_radius_px': self.radius,
+                          'drift_px_s': [round(float(np.polyval(np.polyder(c), 0.)) * self.scale, 6)
+                                         if len(c) > 1 else 0. for c in (moon.coef_y, moon.coef_x)]})
         return moons
 
     def state(self):

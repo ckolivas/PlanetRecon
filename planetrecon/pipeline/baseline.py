@@ -216,6 +216,14 @@ def _stack_source(
                 raise ValueError('reference_index is outside the capture')
             if config.reference_index and not reference_mask.accepted[config.reference_index]:
                 raise ValueError('selected reference frame was rejected by preprocessing or best-frame selection; choose a retained frame or automatic reference 0')
+    if config.geometry_mode != "none" and hasattr(source, 'member_ranges'):
+        from planetrecon.pipeline.capture_set_stack import stack_capture_set
+        result = stack_capture_set(source, config, calibration=calibration, on_event=on_event,
+                                   should_cancel=should_cancel, resume_from=resume_from,
+                                   state_checkpoint=state_checkpoint, selection=selection, cache_status=cache_status,
+                                   reference_selection=reference_selection, verify_cache=verify_cache)
+        result.warnings = fallback_warnings + list(result.warnings)
+        return result
     if config.geometry_mode != "none":
         from planetrecon.pipeline.geometry_stack import stack_source_geometry
 
